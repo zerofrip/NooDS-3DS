@@ -1,9 +1,9 @@
-# NooDS-3DS: ARM9/ARM7 JIT, milestone M1 design (revision 3)
+# NooDS-3DS: ARM9/ARM7 JIT, milestone M1 design (revision 4)
 
 Status: proposal. Labels: FACT = read in this tree or measured on the owner's New 3DS; INFERENCE = derived, not measured; UNVERIFIED = open;
 CHOICE = a parameter picked here, to be tuned.
 Scope: dynamic recompiler from ARM state (guest ARMv5TE / ARMv4T) to ARM state (host ARM11, ARMv6K: CLZ and the DSP multiplies exist, UBFX/BFC/MOVW do not)
-inside the NooDS core. Thumb (M2), DSi mode and GBA mode are out of scope. Revision 3 answers the second review (section 7).
+inside the NooDS core. Thumb (M2), DSi mode and GBA mode are out of scope. Revision 4 answers the third review (section 7).
 
 ## 1. Facts
 
@@ -54,15 +54,16 @@ If the CPU is in Thumb state `runSlice` interprets single instructions (`runOpco
 
 Instruction classes per milestone (everything else is interpreted):
 - M1b: AND EOR SUB RSB ADD ADC SBC RSC TST TEQ CMP CMN ORR MOV BIC MVN (all nine shifter forms, including register-specified shifts, S forms that do not write PC), MUL, MLA, UMULL, UMLAL, SMULL, SMLAL,
-  B, BL, conditions on all of them. Non-S data-processing with Rd = R15 (`mov pc, lr`, `add pc, ...`): the value is computed into s1, the block exits to the dispatcher with target s1 & ~3 (no interworking on these).
+  B, BL, conditions on all of them. UMULL/UMLAL/SMULL/SMLAL read four registers; when more than three of them are spilled guest registers (r9-r12, sp, lr) the instruction is interpreted
+  (only three scratch registers exist). Non-S data-processing with Rd = R15 (`mov pc, lr`, `add pc, ...`): the value is computed into s1, the block exits to the dispatcher with target s1 & ~3 (no interworking on these).
 - M1c: LDR STR LDRB STRB LDRH STRH LDRSB LDRSH with immediate or register offsets, pre/post indexing and writeback, Rd and Rn not R15 (LDR with Rd = R15 stays interpreted: ARM9 bit-0 interworking and the cost 5).
 - M1d: LDM, STM (no R15, no `^`), LDRD, STRD, CLZ, SMULxy, SMULWy, SMLALxy (no Q effect; they exist on the ARMv6K host). 
 - Interpreted in M1 and never translated here: CP15 `mcr/mrc`, SWI, MSR/MRS, SWP, coprocessor, undefined, BX, BLX (both forms), LDR with Rd = R15, `ldm/stm` with R15 or `^`, S forms writing PC, condition 0xF,
   and the Q-setting operations QADD QSUB QDADD QDSUB SMLAxy SMLAWy (the host Q flag is not the guest Q flag).
 Fallback for one instruction: write the state back, set R15 to the instruction address, `flushPipeline()`, call `runOpcode()` (condition evaluation, PC increment and pipeline are the interpreter's own); the same path is the reference in tests.
 Forward progress: if the remaining budget is smaller than the cost of the next block, `runSlice` interprets single instructions until the stop test fires.
-Pipeline difference (excluded case): the interpreter executes the two instruction words it already prefetched even if a store changes them; JIT exits and fallbacks refetch after `flushPipeline()`. They differ only when a store modifies one of the
-next two instruction words. This case is excluded from the equality criteria; the self-modifying test (3.4) writes at distance >= 3 instructions.
+Pipeline difference (excluded case): the interpreter executes the two instruction words it already prefetched even if a store changes them; JIT exits and fallbacks refetch after `flushPipeline()`. They differ only when any writer (a store, a DMA transfer, the other CPU) modifies one of the
+next two instruction words at the resume point. This case is excluded from the equality criteria; the tests of 3.4 (self-modifying, DMA, mirror) keep every write at least 3 instructions and one slice boundary away from the next instruction to execute.
 
 ### 2.3 Registers and flags
 | host | use |
@@ -124,16 +125,16 @@ in Azahar a wrap fails the test; on the console G1 must pass first.
 3.1 Opcode tests (console and Azahar): per translated class, random operands, flags and conditions; JIT block against `runOpcode()` from the same state (registers, flags, memory); `jitCost()` against `runOpcode()`. Mutation check: flip a condition
 code or a shift type in the translator, the test must fail.
 3.2 Exactness references. T-A: B(1) equals A on frames 1..600 (CRC of both screens and the state trace) - this validates the slice loop itself (M1a). T-J: J(Q) equals B(Q) with the same Q (registers and cycles of both CPUs at every scheduler event,
-CRC of main RAM, WRAM and VRAM at every frame end, for frames 1..600). Primary method: record the trace of B(Q) to a file (per event a 64-bit hash of R0-R15, CPSR and cycles of both CPUs; per frame the RAM CRCs; about 3 MB per ROM) and compare J(Q)'s run
+CRC of main RAM, WRAM and VRAM at every frame end, for frames 1..600). Primary method: record the trace of B(Q) to a file (per event a 64-bit hash of R0-R15, CPSR and cycles of both CPUs; per frame the RAM CRCs; 10 MB per ROM or more (INFERENCE, section 4)) and compare J(Q)'s run
 against it; the first difference prints the block address and the guest instruction. A two-core lock step is optional (UNVERIFIED: memory). 3.3 Quantum effect, reported only: B(Q) against A for Q = 64..1024, frame CRCs and first difference.
 3.4 Self-modifying code (distance >= 3 instructions), DMA into running code, a write through a main-RAM mirror, and a code-and-data page: four libnds ROMs; expected: J equals B; for the last, `jitInterpretOnlyPages == 1` after 60 guest frames.
 3.5 Console: frame CRCs against B(Q) and A (reported) for `helloworld`, a libnds 3D example, SM64DS and NSMB; the per-second log (loops, frames, picture changes, core/upload/draw ms, plus `jitUnits` executed in JIT code and the time spent in `runSlice`) is the speed instrument.
 
 ## 4. Gates and milestones
-- G0 (profile, before any JIT work): time the calls of CPU interpretation, 2D engines, 3D renderer and SPU per frame in a profile build. Let T_other be the non-CPU time per frame. If T_other > 40 ms the route is stopped and reported;
+- G0 (profile, before any JIT work): time the calls of CPU interpretation, 2D engines, 3D renderer and SPU per frame in a profile build. Let T_other be the non-CPU time per frame: 2D engines, 3D renderer, SPU, plus the texture upload and the drawing and vsync wait that the log reports. If T_other > 40 ms the route is stopped and reported;
   otherwise the JIT needs a CPU time per frame below 50 ms - T_other for the 20 fps acceptance.
 - G1 (instruction cache): console test with blocks of 4, 16 and 64 words, 10^6 iterations, each iteration overwriting the block with different constant-returning code at the same address and running it; also a buffer wrap. Pass: every result
-  correct. If it fails: add `svcFlushProcessDataCache` plus a repeated `PROT` call per new block and repeat; if that also fails the JIT stops (no cache-maintenance route exists without svcBackdoor, which crashed).
+  correct. If it fails, in this order: (1) `svcFlushProcessDataCache` plus a repeated `PROT` call per new block; (2) Luma3DS's own SVCs `svcInvalidateInstructionCacheRange` (0x93) and `svcInvalidateEntireInstructionCache` (0x94), which `k11_extension/source/svc.c` installs in its SVC table (FACT, read in the Luma3DS tree; whether a homebrew process may call them is UNVERIFIED, they were not tried); repeat the test. If none passes the JIT stops. svcBackdoor is not used (it crashed twice in four runs, EQ-8c).
 - G2 (map updates): count `updateMap9`, `updateMap7`, VRAMCNT and WRAMCNT writes per frame on SM64DS and NSMB for frames 1..600. Pass: at most 50 per frame on average; otherwise the generation-counter design of 2.7 replaces the whole flush.
 
 | step | content | exit criterion |
@@ -141,10 +142,13 @@ against it; the first difference prints the block address and the guest instruct
 | M1a | RWX buffer, cache, dispatcher, slice loop with all instructions interpreted, counters, G0, G1, G2 | T-A passes: B(1) equals A (frames 1..600) for `helloworld` and SM64DS on the PC and the console |
 | M1b | M1b classes of 2.2, cost table, entry/exit, flag rules | 3.1 passes with the mutation check; on `busyrom.nds` (ARM9 loop; the libnds ARM7 idles in `swiWaitForVBlank`) JIT code executes at least 100 M units per second of `runSlice` time (`jitUnits` / ticks, 3x the 33.5 M needed) |
 | M1c | M1c classes, inline map check, stub and exit protocol, protection, aliases, invalidation, audit | 3.4 passes; T-J for `helloworld` and the libnds 3D example for frames 1..600 in Azahar; audit list committed |
-| M1d | M1d classes | T-J for SM64DS and NSMB frames 1..600 in Azahar; console frame CRCs equal B(256) |
+| M1d | M1d classes | T-J for SM64DS and NSMB frames 1..600 in Azahar; console frame CRCs equal B(256); fps of SM64DS reported (ARM7 still interpreted) |
 | M1e | ARM7 translated | T-J holds for both CPUs; Q = the largest of {64, 128, 256, 512, 1024} whose B(Q) frame CRCs equal A's on `helloworld`, the 3D example, SM64DS and NSMB for frames 1..600 (64 if none); T-J is re-run at that Q |
 | M2 | Thumb | separate note |
-M1 is accepted when SM64DS at its title screen runs at 20 real frames per second or more on the console with CRCs equal to B(Q) (secondary target: 60). The route is stopped, with numbers, if M1b's 100 M units/s is not met, if G0, G1 or G2 stops it, or if M1d is below 20 fps.
+M1 is accepted when SM64DS at its title screen runs at 20 real frames per second or more on the console with CRCs equal to B(Q) (secondary target: 60). The route is stopped, with numbers, if M1b's 100 M units/s is not met, if G0 or G1 stops it, or if after M1e SM64DS at its title screen is below 20 real frames per second (measured: Q chosen in M1e, 60 s after the title appears, mean of the per-second log values, `Settings::jit = 1`). G2 has no stop condition: its failure selects the generation-counter design. M1d reports the same measurement without a stop rule.
+
+CHOICE values in this document (all to be tuned or revisited by data): Q = 256, the 64-instruction block limit, the buffer sizes, 8 invalidations in 60 frames for interpret-only pages, 50 map updates per frame for G2, 40 ms for the G0 stop,
+100 M units per second for M1b, 20 fps for acceptance. The trace size (section 3.2) is INFERENCE: at least two scanline events per line x 263 lines x 600 frames x 8 bytes = 2.5 MB plus timer, SPU, DMA and interrupt events; expect 10 MB per ROM or more.
 
 ## 5. Risks
 - The pipeline and `pcData` are rebuilt through `flushPipeline()` at every exit and fallback; a path that forgets it corrupts execution silently (T-J exists for this).
@@ -154,6 +158,8 @@ M1 is accepted when SM64DS at its title screen runs at 20 real frames per second
 Block-local register allocation (fewer spills of guest r9-r12), the Thumb translator, the PICA 3D and 2D output.
 
 ## 7. Review log
+Review 3: 6 defects, fixed in revision 4: four-register long multiplies, the fps stop moved after M1e with measurement conditions and G2 without a stop condition, the pipeline exclusion for any writer, Luma's instruction-cache SVCs as G1 fallbacks (read in the Luma3DS tree),
+T_other includes upload and draw, CHOICE labels and the trace size.
 Review 1 (Fable 5.2 via `claude-review`): 31 defects, fixed in revision 2. Review 2: 11 defects, fixed here: the stop test shared by interpreted and JIT paths (2.1), ARM7 units and the cost cap (2.1), the pipeline difference excluded (2.2), writes to R15
 enumerated (2.2), per-milestone opcode lists (2.2), named references A, B(Q), J(Q), T-A, T-J (2.1, 3.2, 4), Q selection with candidates and ROMs (M1e), one acceptance target and one stop threshold (G0, 4), testable G1/G2 with thresholds and consequences, the
 M1b speed metric on JIT-executed units, deterministic interpret-only rule, trace-file method as primary, labels for sizes and the unused "6" figure removed.
