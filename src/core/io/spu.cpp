@@ -418,8 +418,8 @@ void Spu::runGbaSample() {
     }
 
     // Apply sound bias and clipping, and expand samples to signed 16-bit
-    sampleLeft = (std::max(0, std::min<int32_t>(0x3FF, sampleLeft + (gbaSoundBias & 0x3FF))) - 0x200) << 6;
-    sampleRight = (std::max(0, std::min<int32_t>(0x3FF, sampleRight + (gbaSoundBias & 0x3FF))) - 0x200) << 6;
+    sampleLeft = (std::max<int32_t>(0, std::min<int32_t>(0x3FF, sampleLeft + (gbaSoundBias & 0x3FF))) - 0x200) << 6;
+    sampleRight = (std::max<int32_t>(0, std::min<int32_t>(0x3FF, sampleRight + (gbaSoundBias & 0x3FF))) - 0x200) << 6;
     pushSample(sampleLeft, sampleRight);
 }
 
@@ -663,13 +663,13 @@ void Spu::runSample() {
     // Process samples depending on audio settings
     if (Settings::audio16Bit) {
         // Apply sound bias and clipping, and convert to signed 16-bit
-        sampleLeft = (std::max(0, std::min<int32_t>(0xFFFF, sampleLeft + (soundBias << 6))) - 0x8000);
-        sampleRight = (std::max(0, std::min<int32_t>(0xFFFF, sampleRight + (soundBias << 6))) - 0x8000);
+        sampleLeft = (std::max<int32_t>(0, std::min<int32_t>(0xFFFF, sampleLeft + (soundBias << 6))) - 0x8000);
+        sampleRight = (std::max<int32_t>(0, std::min<int32_t>(0xFFFF, sampleRight + (soundBias << 6))) - 0x8000);
     }
     else {
         // Convert to 10-bit, apply sound bias and clipping, and expand to signed 16-bit
-        sampleLeft = (std::max(0, std::min<int32_t>(0x3FF, (sampleLeft >> 6) + soundBias)) - 0x200) << 6;
-        sampleRight = (std::max(0, std::min<int32_t>(0x3FF, (sampleRight >> 6) + soundBias)) - 0x200) << 6;
+        sampleLeft = (std::max<int32_t>(0, std::min<int32_t>(0x3FF, (sampleLeft >> 6) + soundBias)) - 0x200) << 6;
+        sampleRight = (std::max<int32_t>(0, std::min<int32_t>(0x3FF, (sampleRight >> 6) + soundBias)) - 0x200) << 6;
     }
     pushSample(sampleLeft, sampleRight);
 }

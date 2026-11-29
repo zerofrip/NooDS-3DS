@@ -592,7 +592,7 @@ int HleBios::swiGetSineTable(uint32_t **registers) {
     };
 
     // Read a value from the sine table
-    *registers[0] = sineTable[std::min(*registers[0], 0x40U)];
+    *registers[0] = sineTable[std::min(*registers[0], (uint32_t)0x40)];
     return 3;
 }
 
@@ -698,7 +698,7 @@ int HleBios::swiGetPitchTable(uint32_t **registers) {
     };
 
     // Read a value from the pitch table
-    *registers[0] = pitchTable[std::min(*registers[0], 0x300U)];
+    *registers[0] = pitchTable[std::min(*registers[0], (uint32_t)0x300)];
     return 3;
 }
 
@@ -799,7 +799,7 @@ int HleBios::swiGetVolumeTable(uint32_t **registers) {
     };
 
     // Read a value from the volume table
-    *registers[0] = volumeTable[std::min(*registers[0], 0x2D4U)];
+    *registers[0] = volumeTable[std::min(*registers[0], (uint32_t)0x2D4)];
     return 3;
 }
 

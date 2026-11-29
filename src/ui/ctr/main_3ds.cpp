@@ -1,0 +1,228 @@
+/*
+    NooDS 3DS port, milestone M0: runs the NooDS core on a New 3DS and shows the two DS screens through the PICA200
+    (citro2d textures, 1.25x scale: 320x240 on the top and on the bottom screen).
+
+    This file is part of NooDS and is distributed under the same terms (GNU General Public License v3 or later).
+
+    ROMs:   sdmc:/roms/nds/*.nds (or sdmc:/noods/*.nds), chosen on the bottom screen with the D-pad and A.
+    Files:  sdmc:/noods/bios7.bin, bios9.bin (optional: without them ARM7 HLE and HLE BIOS are used),
+            sdmc:/noods/firmware.bin (optional).
+    Exit:   hold L + R + SELECT + START.
+    Log:    sdmc:/noods/log.txt (frame rate samples).
+*/
+
+#include <3ds.h>
+#include <citro2d.h>
+#include <citro3d.h>
+
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <string>
+#include <vector>
+
+#include "core.h"
+
+// Keys in the order the core expects them (A, B, Select, Start, Right, Left, Up, Down, R, L, X, Y)
+static const uint32_t keyMap[12] = {
+    KEY_A, KEY_B, KEY_SELECT, KEY_START, KEY_DRIGHT, KEY_DLEFT, KEY_DUP, KEY_DDOWN, KEY_R, KEY_L, KEY_X, KEY_Y
+};
+
+static FILE *g_log = nullptr;
+
+static void logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void logf(const char *fmt, ...) {
+    if (!g_log) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(g_log, fmt, ap);
+    va_end(ap);
+    fflush(g_log);
+}
+
+static bool fileExists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    fclose(f);
+    return true;
+}
+
+static std::vector<std::string> listRoms(const std::string &dir) {
+    std::vector<std::string> out;
+    DIR *d = opendir(dir.c_str());
+    if (!d) return out;
+    while (dirent *e = readdir(d)) {
+        std::string n = e->d_name;
+        if (n.size() > 4 && strcasecmp(n.c_str() + n.size() - 4, ".nds") == 0)
+            out.push_back(dir + n);
+    }
+    closedir(d);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// Choose a ROM with the text console on the bottom screen. Returns an empty string to quit.
+static std::string chooseRom() {
+    std::vector<std::string> roms = listRoms("sdmc:/roms/nds/");
+    std::vector<std::string> more = listRoms("sdmc:/noods/");
+    roms.insert(roms.end(), more.begin(), more.end());
+    PrintConsole bottom;
+    consoleInit(GFX_BOTTOM, &bottom);
+    int index = 0;
+    while (aptMainLoop()) {
+        consoleClear();
+        printf("NooDS 3DS (M0)  -  A: run   START: exit\n\n");
+        if (roms.empty()) printf("No .nds files in sdmc:/roms/nds or sdmc:/noods\n");
+        int first = std::max(0, std::min(index - 8, (int)roms.size() - 17));
+        for (int i = first; i < (int)roms.size() && i < first + 17; i++) {
+            std::string name = roms[i].substr(roms[i].find_last_of('/') + 1);
+            printf("%c %.37s\n", i == index ? '>' : ' ', name.c_str());
+        }
+        hidScanInput();
+        uint32_t down = hidKeysDown();
+        if (down & KEY_START) return "";
+        if ((down & KEY_DDOWN) && index + 1 < (int)roms.size()) index++;
+        if ((down & KEY_DUP) && index > 0) index--;
+        if ((down & KEY_A) && !roms.empty()) return roms[index];
+        gfxFlushBuffers(); gfxSwapBuffers(); gspWaitForVBlank();
+    }
+    return "";
+}
+
+// Writes an RGBA8 image of 256 x 192 into a 256 x 256 PICA texture (8 x 8 tiles in Morton order, rows bottom to top)
+static void uploadScreen(C3D_Tex *tex, const uint32_t *src) {
+    uint32_t *dst = (uint32_t *)tex->data;
+    for (int y = 0; y < 192; y++) {
+        int ty = 255 - y;                         // the PICA texture is stored upside down
+        for (int x = 0; x < 256; x++) {
+            int tile = (ty >> 3) * 32 + (x >> 3);
+            int ix = x & 7, iy = ty & 7;
+            int morton = (ix & 1) | ((iy & 1) << 1) | ((ix & 2) << 1) | ((iy & 2) << 2) | ((ix & 4) << 2) | ((iy & 4) << 3);
+            dst[tile * 64 + morton] = __builtin_bswap32(src[y * 256 + x]);   // core: 0xAABBGGRR, GPU_RGBA8: 0xRRGGBBAA
+        }
+    }
+    GSPGPU_FlushDataCache(tex->data, 256 * 256 * 4);
+}
+
+int main() {
+    gfxInitDefault();
+    osSetSpeedupEnable(true);
+    mkdir("sdmc:/noods", 0777);
+    g_log = fopen("sdmc:/noods/log.txt", "w");
+
+    std::string rom = chooseRom();
+    if (rom.empty()) { gfxExit(); return 0; }
+    logf("rom %s\n", rom.c_str());
+
+    Settings::directBoot = 1;
+    Settings::fpsLimiter = 0;
+    Settings::threaded2D = 0;
+    Settings::threaded3D = 0;
+    Settings::emulateAudio = 0;
+    Settings::highRes3D = 0;
+    Settings::dsiMode = 0;
+    bool realBios = fileExists("sdmc:/noods/bios7.bin") && fileExists("sdmc:/noods/bios9.bin");
+    Settings::arm7Hle = !realBios;
+    if (realBios) {
+        Settings::ndsBios7Path = "sdmc:/noods/bios7.bin";
+        Settings::ndsBios9Path = "sdmc:/noods/bios9.bin";
+        if (fileExists("sdmc:/noods/firmware.bin")) Settings::ndsFirmPath = "sdmc:/noods/firmware.bin";
+    }
+    logf("bios: %s\n", realBios ? "files" : "HLE");
+
+    Core *core = nullptr;
+    try {
+        core = new Core(rom);
+    } catch (CoreError e) {
+        logf("core init failed: %d\n", (int)e);
+        consoleClear();
+        printf("Core init failed (%d). Missing BIOS or bad ROM?\nPress START.\n", (int)e);
+        while (aptMainLoop()) { hidScanInput(); if (hidKeysDown() & KEY_START) break; gfxFlushBuffers(); gfxSwapBuffers(); gspWaitForVBlank(); }
+        gfxExit();
+        return 1;
+    }
+
+    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
+    C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+    C2D_Prepare();
+    C3D_RenderTarget *topTarget = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
+    C3D_RenderTarget *botTarget = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
+
+    C3D_Tex tex[2];
+    for (int i = 0; i < 2; i++) {
+        C3D_TexInit(&tex[i], 256, 256, GPU_RGBA8);
+        memset(tex[i].data, 0, 256 * 256 * 4);
+        C3D_TexSetFilter(&tex[i], GPU_LINEAR, GPU_NEAREST);
+        C3D_TexSetWrap(&tex[i], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    }
+    Tex3DS_SubTexture sub = { 256, 192, 0.0f, 1.0f, 1.0f, 1.0f - 192.0f / 256.0f };
+    C2D_Image img[2] = { { &tex[0], &sub }, { &tex[1], &sub } };
+
+    C2D_TextBuf textBuf = C2D_TextBufNew(128);
+    static uint32_t frame[256 * 192 * 2];
+    uint64_t t0 = svcGetSystemTick(), tLast = t0;
+    int frames = 0, shown = 0;
+    char fpsText[64] = "";
+
+    while (aptMainLoop()) {
+        hidScanInput();
+        uint32_t held = hidKeysHeld();
+        if ((held & (KEY_L | KEY_R | KEY_SELECT | KEY_START)) == (KEY_L | KEY_R | KEY_SELECT | KEY_START)) break;
+
+        for (int i = 0; i < 12; i++) {
+            if (held & keyMap[i]) core->input.pressKey(i);
+            else core->input.releaseKey(i);
+        }
+        if (held & KEY_TOUCH) {
+            touchPosition t;
+            hidTouchRead(&t);
+            core->input.pressScreen();
+            core->spi.setTouch(std::min(255, t.px * 256 / 320), std::min(191, t.py * 192 / 240));
+        }
+        else {
+            core->input.releaseScreen();
+            core->spi.clearTouch();
+        }
+
+        core->runCore();                        // one DS frame
+        if (core->gpu.getFrame(frame, false)) {
+            uploadScreen(&tex[0], &frame[0]);
+            uploadScreen(&tex[1], &frame[256 * 192]);
+        }
+        frames++;
+
+        uint64_t now = svcGetSystemTick();
+        if (now - tLast >= SYSCLOCK_ARM11) {
+            double s = (double)(now - tLast) / SYSCLOCK_ARM11;
+            snprintf(fpsText, sizeof fpsText, "%.1f fps", frames / s);
+            if (shown < 120) logf("%.1f s: %.1f fps\n", (double)(now - t0) / SYSCLOCK_ARM11, frames / s);
+            shown++;
+            frames = 0;
+            tLast = now;
+        }
+
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        C2D_TargetClear(topTarget, 0xFF000000);
+        C2D_TargetClear(botTarget, 0xFF000000);
+        C2D_SceneBegin(topTarget);
+        C2D_DrawImageAt(img[0], 40.0f, 0.0f, 0.0f, nullptr, 1.25f, 1.25f);
+        C2D_TextBufClear(textBuf);
+        C2D_Text txt;
+        C2D_TextParse(&txt, textBuf, fpsText);
+        C2D_TextOptimize(&txt);
+        C2D_DrawText(&txt, C2D_WithColor, 4.0f, 2.0f, 0.5f, 0.5f, 0.5f, 0xFF00FF00);
+        C2D_SceneBegin(botTarget);
+        C2D_DrawImageAt(img[1], 0.0f, 0.0f, 0.0f, nullptr, 1.25f, 1.25f);
+        C3D_FrameEnd(0);
+    }
+
+    logf("exit\n");
+    if (g_log) fclose(g_log);
+    C2D_TextBufDelete(textBuf);
+    C2D_Fini();
+    C3D_Fini();
+    gfxExit();
+    return 0;
+}

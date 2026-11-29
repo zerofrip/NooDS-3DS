@@ -28,3 +28,7 @@ bios9.bin
 firmware.bin
 gba_bios.bin
 sd.img
+build-3ds/
+*.3dsx
+*.elf
+*.smdh

@@ -273,7 +273,7 @@ void Aes::update() {
 
         // Create a mask based on the MAC length
         uint32_t mask[4] = {};
-        uint8_t len = std::max(4U, ((aesCnt >> 15) & 0xE) + 2);
+        uint8_t len = std::max((uint32_t)4, ((aesCnt >> 15) & 0xE) + 2);
         for (int i = 0; i < len; i += 2)
             mask[i / 4] |= 0xFFFF << ((i << 3) & 0x10);
 

@@ -188,9 +188,9 @@ void Gpu2D::drawGbaScanline(int line) {
         alpha: {
             uint8_t eva = std::min((bldAlpha >> 0) & 0x1F, 16);
             uint8_t evb = std::min((bldAlpha >> 8) & 0x1F, 16);
-            uint8_t r = std::min((((layers[0][i] >> 0) & 0x1F) * eva + ((layers[1][i] >> 0) & 0x1F) * evb) / 16, 31U);
-            uint8_t g = std::min((((layers[0][i] >> 5) & 0x1F) * eva + ((layers[1][i] >> 5) & 0x1F) * evb) / 16, 31U);
-            uint8_t b = std::min((((layers[0][i] >> 10) & 0x1F) * eva + ((layers[1][i] >> 10) & 0x1F) * evb) / 16, 31U);
+            uint8_t r = std::min((((layers[0][i] >> 0) & 0x1F) * eva + ((layers[1][i] >> 0) & 0x1F) * evb) / 16, (uint32_t)31);
+            uint8_t g = std::min((((layers[0][i] >> 5) & 0x1F) * eva + ((layers[1][i] >> 5) & 0x1F) * evb) / 16, (uint32_t)31);
+            uint8_t b = std::min((((layers[0][i] >> 10) & 0x1F) * eva + ((layers[1][i] >> 10) & 0x1F) * evb) / 16, (uint32_t)31);
             layers[0][i] = (b << 10) | (g << 5) | r;
             continue;
         }
@@ -297,9 +297,9 @@ void Gpu2D::drawScanline(int line) {
                 if (eva == 64) continue;
                 uint32_t blend = rgb5ToRgb6(layers[1][i]);
                 uint8_t evb = 64 - eva;
-                uint8_t r = std::min((((layers[0][i] >> 0) & 0x3F) * eva + ((blend >> 0) & 0x3F) * evb) / 64, 63U);
-                uint8_t g = std::min((((layers[0][i] >> 6) & 0x3F) * eva + ((blend >> 6) & 0x3F) * evb) / 64, 63U);
-                uint8_t b = std::min((((layers[0][i] >> 12) & 0x3F) * eva + ((blend >> 12) & 0x3F) * evb) / 64, 63U);
+                uint8_t r = std::min((((layers[0][i] >> 0) & 0x3F) * eva + ((blend >> 0) & 0x3F) * evb) / 64, (uint32_t)63);
+                uint8_t g = std::min((((layers[0][i] >> 6) & 0x3F) * eva + ((blend >> 6) & 0x3F) * evb) / 64, (uint32_t)63);
+                uint8_t b = std::min((((layers[0][i] >> 12) & 0x3F) * eva + ((blend >> 12) & 0x3F) * evb) / 64, (uint32_t)63);
                 layers[0][i] = (b << 12) | (g << 6) | r;
                 continue;
             }
@@ -346,9 +346,9 @@ void Gpu2D::drawScanline(int line) {
             uint32_t blend = (layers[1][i] & BIT(26)) ? layers[1][i] : rgb5ToRgb6(layers[1][i]);
             uint8_t eva = std::min((bldAlpha >> 0) & 0x1F, 16);
             uint8_t evb = std::min((bldAlpha >> 8) & 0x1F, 16);
-            uint8_t r = std::min((((layers[0][i] >> 0) & 0x3F) * eva + ((blend >> 0) & 0x3F) * evb) / 16, 63U);
-            uint8_t g = std::min((((layers[0][i] >> 6) & 0x3F) * eva + ((blend >> 6) & 0x3F) * evb) / 16, 63U);
-            uint8_t b = std::min((((layers[0][i] >> 12) & 0x3F) * eva + ((blend >> 12) & 0x3F) * evb) / 16, 63U);
+            uint8_t r = std::min((((layers[0][i] >> 0) & 0x3F) * eva + ((blend >> 0) & 0x3F) * evb) / 16, (uint32_t)63);
+            uint8_t g = std::min((((layers[0][i] >> 6) & 0x3F) * eva + ((blend >> 6) & 0x3F) * evb) / 16, (uint32_t)63);
+            uint8_t b = std::min((((layers[0][i] >> 12) & 0x3F) * eva + ((blend >> 12) & 0x3F) * evb) / 16, (uint32_t)63);
             layers[0][i] = (b << 12) | (g << 6) | r;
             continue;
         }

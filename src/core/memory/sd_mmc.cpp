@@ -328,7 +328,7 @@ void SdMmc::getStatus() {
 
 void SdMmc::setBlocklen() {
     // Set the word length for multi-block reads and writes
-    blockLen = std::min(0x200U, sdCmdParam + 3) >> 2;
+    blockLen = std::min<uint32_t>(0x200, sdCmdParam + 3) >> 2;
     pushResponse(cardStatus);
 }
 

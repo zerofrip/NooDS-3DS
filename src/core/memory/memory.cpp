@@ -2326,3 +2326,11 @@ void Memory::writeMbk8(bool arm7, uint32_t mask, uint32_t value) {
     mbk8[arm7] = (mbk8[arm7] & ~mask) | (value & mask);
     arm7 ? updateMap7(0x3000000, 0x3800000) : updateMap9(0x3000000, 0x4000000);
 }
+
+// Explicit instantiations: the fallbacks are used from other translation units (needed without link-time optimization)
+template uint8_t Memory::readFallback<uint8_t>(bool, uint32_t);
+template uint16_t Memory::readFallback<uint16_t>(bool, uint32_t);
+template uint32_t Memory::readFallback<uint32_t>(bool, uint32_t);
+template void Memory::writeFallback<uint8_t>(bool, uint32_t, uint8_t);
+template void Memory::writeFallback<uint16_t>(bool, uint32_t, uint16_t);
+template void Memory::writeFallback<uint32_t>(bool, uint32_t, uint32_t);

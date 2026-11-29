@@ -429,8 +429,8 @@ void Gpu::scanline256() {
                 uint32_t readOffset = ((dispCapCnt & 0x0C000000) >> 11) + vCount * width * 2;
 
                 // Get the blending factors for the two sources
-                uint8_t eva = std::min((dispCapCnt >> 0) & 0x1F, 16U);
-                uint8_t evb = std::min((dispCapCnt >> 8) & 0x1F, 16U);
+                uint8_t eva = std::min((dispCapCnt >> 0) & 0x1F, (uint32_t)16);
+                uint8_t evb = std::min((dispCapCnt >> 8) & 0x1F, (uint32_t)16);
 
                 // Copy a scanline to memory
                 for (int i = 0; i < width; i++) {
