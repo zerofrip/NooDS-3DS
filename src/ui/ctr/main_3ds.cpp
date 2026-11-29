@@ -24,6 +24,8 @@
 #include <vector>
 
 #include "core.h"
+#include "arm/interpreter.h"
+#include "profile.h"
 
 // Keys in the order the core expects them (A, B, Select, Start, Right, Left, Up, Down, R, L, X, Y)
 static const uint32_t keyMap[12] = {
@@ -56,6 +58,21 @@ static uint32_t quickHash(const uint32_t *p) {
     uint32_t h = 2166136261u;
     for (int i = 0; i < 256 * 192; i += 5) h = (h ^ p[i]) * 16777619u;
     return h;
+}
+
+// sdmc:/noods/options.txt: lines "jit=0|1", "q=<units>", "trace=0|1"
+static int g_trace = 0;
+static void readOptions() {
+    FILE *f = fopen("sdmc:/noods/options.txt", "r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+        int v;
+        if (sscanf(line, "jit=%d", &v) == 1) Settings::jit = v;
+        else if (sscanf(line, "q=%d", &v) == 1) Settings::jitQuantum = v;
+        else if (sscanf(line, "trace=%d", &v) == 1) g_trace = v;
+    }
+    fclose(f);
 }
 
 static bool fileExists(const char *path) {
@@ -177,6 +194,8 @@ int main() {
         if (fileExists("sdmc:/noods/firmware.bin")) Settings::ndsFirmPath = "sdmc:/noods/firmware.bin";
     }
     logf("bios: %s\n", realBios ? "files" : "HLE");
+    readOptions();
+    logf("options: jit %d, quantum %d, trace %d\n", Settings::jit, Settings::jitQuantum, g_trace);
 
     Core *core = nullptr;
     try {
@@ -255,6 +274,10 @@ int main() {
         uploadTicks += tc2 - tc1;
         frames++;
         totalFrames++;
+        if (g_trace && totalFrames <= 600 && gotFrame)
+            logf("t %d top %08x bot %08x arm9 %08x arm7 %08x c9 %u c7 %u global %u\n", totalFrames, crc32((const uint8_t *)&frame[0], 256 * 192 * 4),
+                 crc32((const uint8_t *)&frame[256 * 192], 256 * 192 * 4), core->interpreter[0].debugHash(), core->interpreter[1].debugHash(),
+                 core->interpreter[0].getCycles(), core->interpreter[1].getCycles(), core->globalCycles);
         if (totalFrames == 1 || totalFrames == 2 || totalFrames == 5 || totalFrames == 10 || totalFrames == 30 || totalFrames == 60 ||
             totalFrames == 120 || totalFrames == 240 || totalFrames == 600)
             logf("frame %d: top crc %08x bottom crc %08x\n", totalFrames, crc32((const uint8_t *)&frame[0], 256 * 192 * 4),
@@ -270,6 +293,15 @@ int main() {
                      (double)(now - t0) / SYSCLOCK_ARM11, frames / s, newFrames, updTop, updBot,
                      coreTicks * msPerTick / frames, uploadTicks * msPerTick / frames, drawTicks * msPerTick / frames);
             shown++;
+            if (shown <= 300) {
+                double tpm = Prof::ticksPerMs();
+                double nf = newFrames ? newFrames : 1;
+                logf("prof per frame ms: 2D %.2f 3D %.2f SPU %.2f GX %.2f | per second: updateMap9 %llu updateMap7 %llu VRAMCNT %llu WRAMCNT %llu\n",
+                     Prof::ticks[P_2D] / tpm / nf, Prof::ticks[P_3D] / tpm / nf, Prof::ticks[P_SPU] / tpm / nf, Prof::ticks[P_GPU3DCMD] / tpm / nf,
+                     (unsigned long long)Prof::counts[P_MAP9], (unsigned long long)Prof::counts[P_MAP7],
+                     (unsigned long long)Prof::counts[P_VRAMCNT], (unsigned long long)Prof::counts[P_WRAMCNT]);
+            }
+            for (int pi = 0; pi < P_MAX; pi++) { Prof::ticks[pi] = 0; Prof::counts[pi] = 0; }
             frames = 0; newFrames = 0; updTop = 0; updBot = 0;
             coreTicks = uploadTicks = drawTicks = 0;
             tLast = now;

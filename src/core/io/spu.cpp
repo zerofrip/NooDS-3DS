@@ -21,6 +21,7 @@
 #include <cstring>
 
 #include "../core.h"
+#include "../profile.h"
 
 const int Spu::indexTable[] = {
     -1, -1, -1, -1, 2, 4, 6, 8
@@ -424,6 +425,7 @@ void Spu::runGbaSample() {
 }
 
 void Spu::runSample() {
+    PROF_SCOPE(P_SPU);
     // Push a dummy sample if disabled and schedule the next one
     core->schedule(NDS_SPU_SAMPLE, 512 * 2);
     if (!Settings::emulateAudio) return pushSample(0, 0);

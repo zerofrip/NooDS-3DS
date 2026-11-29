@@ -49,6 +49,8 @@ public:
     static int screenFilter;
     static int dsiMode;
     static int arm7Hle;
+    static int jit;            // 0: original scheduler; 1: slice scheduler (and the recompiler once it exists)
+    static int jitQuantum;     // slice length in global cycle units
 
     static std::string gbaBiosPath;
     static std::string ndsBios9Path;

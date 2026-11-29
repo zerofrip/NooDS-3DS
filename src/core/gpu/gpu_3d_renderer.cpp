@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "../core.h"
+#include "../profile.h"
 
 Gpu3DRenderer::Gpu3DRenderer(Core *core): core(core) {
     // Mark the scanlines as ready to start
@@ -112,6 +113,7 @@ uint32_t *Gpu3DRenderer::getLine1(int line) {
 }
 
 void Gpu3DRenderer::drawScanline(int line) {
+    PROF_SCOPE(P_3D);
     if (line == 0) {
         // Calculate the scanline bounds for each polygon
         for (int i = 0; i < core->gpu3D.polygonCountOut; i++) {

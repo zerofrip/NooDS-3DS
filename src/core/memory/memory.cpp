@@ -19,6 +19,7 @@
 
 #include <cstring>
 #include "../core.h"
+#include "../profile.h"
 
 // Defines an 8-bit register in an I/O switch statement
 #define DEF_IO08(addr, func) \
@@ -203,6 +204,7 @@ void Memory::copyBiosLogo(uint8_t *logo) {
 }
 
 void Memory::updateMap9(uint32_t start, uint32_t end, bool tcm) {
+    PROF_COUNT(P_MAP9);
     // Update the ARM9 read and write memory maps in the given range
     for (uint64_t address = start; address < end; address += 0x1000) {
         // Get the current read and write pointers; there are TCM and non-TCM maps
@@ -307,6 +309,7 @@ void Memory::updateMap9(uint32_t start, uint32_t end, bool tcm) {
 }
 
 void Memory::updateMap7(uint32_t start, uint32_t end) {
+    PROF_COUNT(P_MAP7);
     // Update the ARM7 read and write memory maps in the given range
     for (uint64_t address = start; address < end; address += 0x1000) {
         // Get the current read and write pointers
@@ -2244,6 +2247,7 @@ void Memory::writeDmaFill(int channel, uint32_t mask, uint32_t value) {
 }
 
 void Memory::writeVramCnt(int index, uint8_t value) {
+    PROF_COUNT(P_VRAMCNT);
     // Write to one of the VRAMCNT registers and update VRAM mappings
     const uint8_t masks[] = { 0x9B, 0x9B, 0x9F, 0x9F, 0x87, 0x9F, 0x9F, 0x83, 0x83 };
     if ((value & masks[index]) == (vramCnt[index] & masks[index])) return;
@@ -2252,6 +2256,7 @@ void Memory::writeVramCnt(int index, uint8_t value) {
 }
 
 void Memory::writeWramCnt(uint8_t value) {
+    PROF_COUNT(P_WRAMCNT);
     // Write to the WRAMCNT register and update WRAM mappings
     wramCnt = value & 0x3;
     updateMap9(0x3000000, 0x4000000);

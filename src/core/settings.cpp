@@ -36,6 +36,8 @@ int Settings::cheatsFolder = 1;
 int Settings::screenFilter = 2;
 int Settings::dsiMode = 0;
 int Settings::arm7Hle = 0;
+int Settings::jit = 0;
+int Settings::jitQuantum = 256;
 
 std::string Settings::gbaBiosPath = "gba_bios.bin";
 std::string Settings::ndsBios9Path = "bios9.bin";

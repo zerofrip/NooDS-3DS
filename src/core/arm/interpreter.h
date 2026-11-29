@@ -42,6 +42,8 @@ public:
     static void runCoreNone(Core &core);
     template <bool, int> static void runCoreSingle(Core &core);
     static void runCoreNds(Core &core);
+    static void runCoreNdsSliced(Core &core);
+    void runSlice(uint32_t base, uint32_t target, int shift);
     static void runCoreDsi(Core &core);
 
     uint16_t getOpcode16();
@@ -55,6 +57,9 @@ public:
     bool isThumb() { return cpsr & BIT(5); }
     uint32_t getPC() { return *registers[15]; }
     int handleHleIrq();
+
+    uint32_t getCycles() { return cycles; }
+    uint32_t debugHash(); // hash of the architectural state (registers, CPSR, cycles), for state comparisons
 
     uint8_t readIme() { return ime; }
     uint32_t readIe(int i) { return ie >> (i * 32); }

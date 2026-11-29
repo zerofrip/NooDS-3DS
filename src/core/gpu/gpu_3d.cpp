@@ -19,6 +19,7 @@
 
 #include <cstring>
 #include "../core.h"
+#include "../profile.h"
 
 Matrix Matrix::operator*(Matrix &mtx) {
     // Multiply 2 matrices
@@ -263,6 +264,7 @@ bool Gpu3D::clipPolygon(Vertex *unclipped, Vertex *clipped, uint8_t *size) {
 }
 
 void Gpu3D::runCommands() {
+    PROF_SCOPE(P_GPU3DCMD);
     // Run a batch of geometry commands
     uint32_t cycles = 0;
     while (cycles < GPU3D_BATCH) {

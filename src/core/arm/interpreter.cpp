@@ -162,6 +162,58 @@ void Interpreter::runCoreNds(Core &core) {
     }
 }
 
+// Slice scheduler (JIT milestone M1a): each CPU runs for a slice up to a target instead of one instruction per global step.
+// With a quantum of 1 it executes exactly the same instructions in the same order as runCoreNds.
+void Interpreter::runSlice(uint32_t base, uint32_t target, int shift) {
+    // A CPU that woke up (cycles = 0) starts at the global time of this step
+    if (cycles < base) cycles = base;
+    // Execute instructions until the slice target, a due task or a halt; at least one instruction when the CPU is due.
+    // The global time seen by devices (schedule(), timers) is the position of the instruction being executed.
+    do {
+        // Like runCoreNds, assign the new position from the start position (halt() and unhalt() inside the instruction
+        // change `cycles`; the original loop overwrites that result, and so does this one)
+        uint32_t start = cycles;
+        core->globalCycles = start;
+        cycles = start + (runOpcode() << shift);
+    } while (cycles < target && cycles < core->events[0].cycles);
+}
+
+void Interpreter::runCoreNdsSliced(Core &core) {
+    Interpreter &arm9 = core.interpreter[0];
+    Interpreter &arm7 = core.interpreter[1];
+    const uint32_t quantum = std::max(1, Settings::jitQuantum);
+    while (core.running.exchange(true)) {
+        while (core.events[0].cycles > core.globalCycles) {
+            // The ARM9 runs first, then the ARM7 with a target recomputed after the ARM9 slice (the ARM9 may have scheduled a task)
+            const uint32_t base = core.globalCycles;
+            if (base >= arm9.cycles)
+                arm9.runSlice(base, std::max<uint32_t>(base + 1, std::min<uint32_t>(core.events[0].cycles, base + quantum)), 0);
+            if (base >= arm7.cycles)
+                arm7.runSlice(base, std::max<uint32_t>(base + 1, std::min<uint32_t>(core.events[0].cycles, base + quantum)), 1);
+            core.globalCycles = std::min<uint32_t>(arm9.cycles, arm7.cycles);
+        }
+
+        // Jump to the next task and run all that are scheduled now
+        core.globalCycles = core.events[0].cycles;
+        while (core.events[0].cycles <= core.globalCycles) {
+            core.tasks[core.events[0].task]();
+            core.events.erase(core.events.begin());
+        }
+    }
+}
+
+uint32_t Interpreter::debugHash() {
+    uint32_t h = 2166136261u;
+    auto mix = [&](uint32_t v) { h = (h ^ v) * 16777619u; };
+    for (int i = 0; i < 16; i++) mix(*registers[i]);
+    mix(cpsr);
+    mix(halted);
+    mix(ime);
+    mix((uint32_t)ie);
+    mix((uint32_t)irf);
+    return h;
+}
+
 void Interpreter::runCoreDsi(Core &core) {
     // Run the core in DSi mode
     Interpreter &arm9 = core.interpreter[0];

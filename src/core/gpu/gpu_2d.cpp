@@ -19,6 +19,7 @@
 
 #include <cstring>
 #include "../core.h"
+#include "../profile.h"
 
 Gpu2D::Gpu2D(Core *core, bool engine): core(core), engine(engine) {
     // Set up 2D GPU engine A or B
@@ -220,6 +221,7 @@ void Gpu2D::drawGbaScanline(int line) {
 }
 
 void Gpu2D::drawScanline(int line) {
+    PROF_SCOPE(P_2D);
     // Clear layers with the backdrop (first palette index)
     uint32_t backdrop = U8TO16(palette, 0) & ~BIT(15);
     for (int i = 0; i < 256; i++) layers[0][i] = backdrop;

@@ -347,7 +347,7 @@ void Core::updateRun() {
     else if (dsiMode)
         runFunc = &Interpreter::runCoreDsi;
     else if (!interpreter[0].halted && !interpreter[1].halted)
-        runFunc = &Interpreter::runCoreNds;
+        runFunc = Settings::jit ? &Interpreter::runCoreNdsSliced : &Interpreter::runCoreNds;
     else if (interpreter[0].halted)
         runFunc = &Interpreter::runCoreSingle<true, 1>;
     else
