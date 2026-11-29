@@ -42,6 +42,15 @@ static void logf(const char *fmt, ...) {
     fflush(g_log);
 }
 
+static uint32_t crc32(const uint8_t *d, size_t n) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) {
+        c ^= d[i];
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    return ~c;
+}
+
 static bool fileExists(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
@@ -63,30 +72,53 @@ static std::vector<std::string> listRoms(const std::string &dir) {
     return out;
 }
 
-// Choose a ROM with the text console on the bottom screen. Returns an empty string to quit.
+static C3D_RenderTarget *g_top = nullptr, *g_bot = nullptr;
+static C2D_TextBuf g_textBuf = nullptr;
+
+// Draws one line of text with the system font
+static void drawLine(const std::string &text, float x, float y, float scale, uint32_t color) {
+    C2D_Text t;
+    C2D_TextParse(&t, g_textBuf, text.c_str());
+    C2D_TextOptimize(&t);
+    C2D_DrawText(&t, C2D_WithColor, x, y, 0.5f, scale, scale, color);
+}
+
+// One frame of a simple text screen: a title on the top screen, lines on the bottom screen (the line `mark` highlighted)
+static void drawTextScreen(const std::string &title, const std::vector<std::string> &lines, int mark) {
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    C2D_TextBufClear(g_textBuf);
+    C2D_TargetClear(g_top, 0xFF202020);
+    C2D_TargetClear(g_bot, 0xFF000000);
+    C2D_SceneBegin(g_top);
+    drawLine(title, 8.0f, 8.0f, 0.6f, 0xFFFFFFFF);
+    C2D_SceneBegin(g_bot);
+    for (int i = 0; i < (int)lines.size(); i++) {
+        if (i == mark) C2D_DrawRectSolid(0.0f, 4.0f + i * 14.0f, 0.0f, 320.0f, 14.0f, 0xFF804000);
+        drawLine(lines[i], 4.0f, 4.0f + i * 14.0f, 0.45f, 0xFFFFFFFF);
+    }
+    C3D_FrameEnd(0);
+}
+
+// Choose a ROM; returns an empty string to quit.
 static std::string chooseRom() {
     std::vector<std::string> roms = listRoms("sdmc:/roms/nds/");
     std::vector<std::string> more = listRoms("sdmc:/noods/");
     roms.insert(roms.end(), more.begin(), more.end());
-    PrintConsole bottom;
-    consoleInit(GFX_BOTTOM, &bottom);
     int index = 0;
     while (aptMainLoop()) {
-        consoleClear();
-        printf("NooDS 3DS (M0)  -  A: run   START: exit\n\n");
-        if (roms.empty()) printf("No .nds files in sdmc:/roms/nds or sdmc:/noods\n");
-        int first = std::max(0, std::min(index - 8, (int)roms.size() - 17));
-        for (int i = first; i < (int)roms.size() && i < first + 17; i++) {
-            std::string name = roms[i].substr(roms[i].find_last_of('/') + 1);
-            printf("%c %.37s\n", i == index ? '>' : ' ', name.c_str());
-        }
         hidScanInput();
         uint32_t down = hidKeysDown();
         if (down & KEY_START) return "";
         if ((down & KEY_DDOWN) && index + 1 < (int)roms.size()) index++;
         if ((down & KEY_DUP) && index > 0) index--;
         if ((down & KEY_A) && !roms.empty()) return roms[index];
-        gfxFlushBuffers(); gfxSwapBuffers(); gspWaitForVBlank();
+
+        std::vector<std::string> lines;
+        int first = std::max(0, std::min(index - 8, (int)roms.size() - 16));
+        for (int i = first; i < (int)roms.size() && i < first + 16; i++)
+            lines.push_back(roms[i].substr(roms[i].find_last_of('/') + 1));
+        if (roms.empty()) lines.push_back("No .nds files in sdmc:/roms/nds or sdmc:/noods");
+        drawTextScreen("NooDS 3DS (M0)   A: run   START: exit", lines, roms.empty() ? -1 : index - first);
     }
     return "";
 }
@@ -95,7 +127,7 @@ static std::string chooseRom() {
 static void uploadScreen(C3D_Tex *tex, const uint32_t *src) {
     uint32_t *dst = (uint32_t *)tex->data;
     for (int y = 0; y < 192; y++) {
-        int ty = 255 - y;                         // the PICA texture is stored upside down
+        int ty = y;                               // image row 0 = texture row 0; the sub-texture (top = 1) puts it at the top
         for (int x = 0; x < 256; x++) {
             int tile = (ty >> 3) * 32 + (x >> 3);
             int ix = x & 7, iy = ty & 7;
@@ -112,8 +144,15 @@ int main() {
     mkdir("sdmc:/noods", 0777);
     g_log = fopen("sdmc:/noods/log.txt", "w");
 
+    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
+    C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+    C2D_Prepare();
+    g_top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
+    g_bot = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
+    g_textBuf = C2D_TextBufNew(4096);
+
     std::string rom = chooseRom();
-    if (rom.empty()) { gfxExit(); return 0; }
+    if (rom.empty()) { C2D_Fini(); C3D_Fini(); gfxExit(); return 0; }
     logf("rom %s\n", rom.c_str());
 
     Settings::directBoot = 1;
@@ -137,18 +176,17 @@ int main() {
         core = new Core(rom);
     } catch (CoreError e) {
         logf("core init failed: %d\n", (int)e);
-        consoleClear();
-        printf("Core init failed (%d). Missing BIOS or bad ROM?\nPress START.\n", (int)e);
-        while (aptMainLoop()) { hidScanInput(); if (hidKeysDown() & KEY_START) break; gfxFlushBuffers(); gfxSwapBuffers(); gspWaitForVBlank(); }
-        gfxExit();
+        std::vector<std::string> lines = { "Core init failed (error " + std::to_string((int)e) + ")", "Missing BIOS or a bad ROM?", "Press START." };
+        while (aptMainLoop()) {
+            hidScanInput();
+            if (hidKeysDown() & KEY_START) break;
+            drawTextScreen("NooDS 3DS", lines, -1);
+        }
+        C2D_Fini(); C3D_Fini(); gfxExit();
         return 1;
     }
 
-    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
-    C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
-    C2D_Prepare();
-    C3D_RenderTarget *topTarget = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
-    C3D_RenderTarget *botTarget = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
+    C3D_RenderTarget *topTarget = g_top, *botTarget = g_bot;
 
     C3D_Tex tex[2];
     for (int i = 0; i < 2; i++) {
@@ -160,10 +198,10 @@ int main() {
     Tex3DS_SubTexture sub = { 256, 192, 0.0f, 1.0f, 1.0f, 1.0f - 192.0f / 256.0f };
     C2D_Image img[2] = { { &tex[0], &sub }, { &tex[1], &sub } };
 
-    C2D_TextBuf textBuf = C2D_TextBufNew(128);
+    C2D_TextBuf textBuf = g_textBuf;
     static uint32_t frame[256 * 192 * 2];
     uint64_t t0 = svcGetSystemTick(), tLast = t0;
-    int frames = 0, shown = 0;
+    int frames = 0, shown = 0, totalFrames = 0;
     char fpsText[64] = "";
 
     while (aptMainLoop()) {
@@ -192,6 +230,11 @@ int main() {
             uploadScreen(&tex[1], &frame[256 * 192]);
         }
         frames++;
+        totalFrames++;
+        if (totalFrames == 1 || totalFrames == 2 || totalFrames == 5 || totalFrames == 10 || totalFrames == 30 || totalFrames == 60 ||
+            totalFrames == 120 || totalFrames == 240 || totalFrames == 600)
+            logf("frame %d: top crc %08x bottom crc %08x\n", totalFrames, crc32((const uint8_t *)&frame[0], 256 * 192 * 4),
+                 crc32((const uint8_t *)&frame[256 * 192], 256 * 192 * 4));
 
         uint64_t now = svcGetSystemTick();
         if (now - tLast >= SYSCLOCK_ARM11) {
@@ -220,7 +263,7 @@ int main() {
 
     logf("exit\n");
     if (g_log) fclose(g_log);
-    C2D_TextBufDelete(textBuf);
+    C2D_TextBufDelete(g_textBuf);
     C2D_Fini();
     C3D_Fini();
     gfxExit();
