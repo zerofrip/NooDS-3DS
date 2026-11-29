@@ -51,6 +51,13 @@ static uint32_t crc32(const uint8_t *d, size_t n) {
     return ~c;
 }
 
+// Cheap hash of one 256 x 192 screen (every 5th pixel): used to count how often the picture really changes
+static uint32_t quickHash(const uint32_t *p) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 256 * 192; i += 5) h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+
 static bool fileExists(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
@@ -201,7 +208,9 @@ int main() {
     C2D_TextBuf textBuf = g_textBuf;
     static uint32_t frame[256 * 192 * 2];
     uint64_t t0 = svcGetSystemTick(), tLast = t0;
-    int frames = 0, shown = 0, totalFrames = 0;
+    int frames = 0, shown = 0, totalFrames = 0, newFrames = 0, updTop = 0, updBot = 0;
+    uint32_t lastTop = 0, lastBot = 0;
+    uint64_t coreTicks = 0, uploadTicks = 0, drawTicks = 0;
     char fpsText[64] = "";
 
     while (aptMainLoop()) {
@@ -224,11 +233,26 @@ int main() {
             core->spi.clearTouch();
         }
 
-        core->runCore();                        // one DS frame
-        if (core->gpu.getFrame(frame, false)) {
+        uint64_t tc0 = svcGetSystemTick();
+        // runCore() also returns whenever a CPU halts or wakes up (Core::updateRun), not only at the end of a frame:
+        // keep calling it until the GPU has queued the finished frame.
+        bool gotFrame = false;
+        for (int guard = 0; guard < 200000 && !gotFrame; guard++) {
+            core->runCore();
+            gotFrame = core->gpu.getFrame(frame, false);
+        }
+        uint64_t tc1 = svcGetSystemTick();
+        coreTicks += tc1 - tc0;
+        if (gotFrame) {
+            newFrames++;
+            uint32_t ht = quickHash(&frame[0]), hb = quickHash(&frame[256 * 192]);
+            if (ht != lastTop) { updTop++; lastTop = ht; }
+            if (hb != lastBot) { updBot++; lastBot = hb; }
             uploadScreen(&tex[0], &frame[0]);
             uploadScreen(&tex[1], &frame[256 * 192]);
         }
+        uint64_t tc2 = svcGetSystemTick();
+        uploadTicks += tc2 - tc1;
         frames++;
         totalFrames++;
         if (totalFrames == 1 || totalFrames == 2 || totalFrames == 5 || totalFrames == 10 || totalFrames == 30 || totalFrames == 60 ||
@@ -239,13 +263,19 @@ int main() {
         uint64_t now = svcGetSystemTick();
         if (now - tLast >= SYSCLOCK_ARM11) {
             double s = (double)(now - tLast) / SYSCLOCK_ARM11;
-            snprintf(fpsText, sizeof fpsText, "%.1f fps", frames / s);
-            if (shown < 120) logf("%.1f s: %.1f fps\n", (double)(now - t0) / SYSCLOCK_ARM11, frames / s);
+            double msPerTick = 1000.0 / SYSCLOCK_ARM11;
+            snprintf(fpsText, sizeof fpsText, "%.1f fps  pic %d/%d  core %.1f ms", frames / s, updTop, updBot, coreTicks * msPerTick / frames);
+            if (shown < 300)
+                logf("%.1f s: %.1f loops/s, new frames %d, picture changes top %d bottom %d, per loop: core %.2f ms, hash+upload %.2f ms, draw+vsync %.2f ms\n",
+                     (double)(now - t0) / SYSCLOCK_ARM11, frames / s, newFrames, updTop, updBot,
+                     coreTicks * msPerTick / frames, uploadTicks * msPerTick / frames, drawTicks * msPerTick / frames);
             shown++;
-            frames = 0;
+            frames = 0; newFrames = 0; updTop = 0; updBot = 0;
+            coreTicks = uploadTicks = drawTicks = 0;
             tLast = now;
         }
 
+        uint64_t td0 = svcGetSystemTick();
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         C2D_TargetClear(topTarget, 0xFF000000);
         C2D_TargetClear(botTarget, 0xFF000000);
@@ -259,6 +289,7 @@ int main() {
         C2D_SceneBegin(botTarget);
         C2D_DrawImageAt(img[1], 0.0f, 0.0f, 0.0f, nullptr, 1.25f, 1.25f);
         C3D_FrameEnd(0);
+        drawTicks += svcGetSystemTick() - td0;
     }
 
     logf("exit\n");
