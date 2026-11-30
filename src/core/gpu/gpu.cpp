@@ -507,6 +507,18 @@ void Gpu::scanline355() {
         if (core->gpu3D.shouldSwap())
             core->gpu3D.swapBuffers();
 
+        // With a 3D backend keep one queued frame: a newer frame replaces an unread one (its 3D image would be overwritten otherwise)
+        if (core->gpu3DRenderer.usesBackend() && frames == 0 && framebuffers.size() >= 1) {
+            mutex.lock();
+            while (!framebuffers.empty()) {
+                delete[] framebuffers.front().framebuffer;
+                delete[] framebuffers.front().hiRes3D;
+                framebuffers.pop();
+            }
+            ready.store(false);
+            mutex.unlock();
+        }
+
         // Allow up to 2 framebuffers to be queued, to preserve frame pacing if emulation runs ahead
         if (frames == 0 && framebuffers.size() < 2) {
             // Copy the completed sub-framebuffers to a new framebuffer
@@ -526,8 +538,12 @@ void Gpu::scanline355() {
                 memset(buffers.framebuffer, 0, 256 * 192 * 2 * sizeof(uint32_t));
             }
 
-            // Copy the upscaled 3D output to a new buffer if enabled
-            if (Settings::highRes3D && (core->gpu2D[0].readDispCnt() & BIT(3))) {
+            // Copy the upscaled 3D output to a new buffer if enabled (with a backend only the id of its image)
+            buffers.top3D = (powCnt1 & BIT(15));
+            if (core->gpu3DRenderer.usesBackend()) {
+                buffers.id3D = (core->gpu2D[0].readDispCnt() & BIT(3)) ? core->gpu3DRenderer.backendId : 0;
+            }
+            else if (Settings::highRes3D && (core->gpu2D[0].readDispCnt() & BIT(3))) {
                 buffers.hiRes3D = new uint32_t[256 * 192 * 4];
                 memcpy(buffers.hiRes3D, core->gpu3DRenderer.getLine(0), 256 * 192 * 4 * sizeof(uint32_t));
                 buffers.top3D = (powCnt1 & BIT(15));
@@ -653,4 +669,24 @@ void Gpu::writePowCnt1(uint16_t mask, uint16_t value) {
     // Write to the POWCNT1 register
     mask &= 0x820F;
     powCnt1 = (powCnt1 & ~mask) | (value & mask);
+}
+
+bool Gpu::getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *top3D) {
+    if (!ready.load())
+        return false;
+    mutex.lock();
+    Buffers buffers = framebuffers.front();
+    framebuffers.pop();
+    ready.store(!framebuffers.empty());
+    mutex.unlock();
+    for (int i = 0; i < 256 * 192 * 2; i++) {
+        uint32_t v = buffers.framebuffer[i];
+        rgb8[i] = rgb6ToRgb8(v);
+        mask3D[i] = (v >> 26) & 1;
+    }
+    *id3D = buffers.id3D;
+    *top3D = buffers.top3D;
+    delete[] buffers.framebuffer;
+    delete[] buffers.hiRes3D;
+    return true;
 }

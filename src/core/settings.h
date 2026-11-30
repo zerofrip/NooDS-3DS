@@ -49,6 +49,9 @@ public:
     static int screenFilter;
     static int dsiMode;
     static int arm7Hle;
+    static int renderer3D;
+    static int dump3DFrame;    // debug: write the native 3D samples of this 3D frame (1-based) to dump3DPath (docs/PICA3D_M3_DESIGN.md 9.3)
+    static std::string dump3DPath;     // 0: software 3D renderer; 1: frontend backend (PICA200 on the 3DS)
     static int jit;            // 0: original scheduler; 1: slice scheduler B(Q); 2: slice scheduler with JIT blocks J(Q)
     static int jitQuantum;     // slice length in global cycle units
     static int rtcFixed;       // 0: host clock; else the RTC always reads this Unix time (UTC), for reproducible traces

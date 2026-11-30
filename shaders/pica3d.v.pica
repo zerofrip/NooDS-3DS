@@ -1,0 +1,24 @@
+; NooDS-3DS 3D backend (docs/PICA3D_M3_DESIGN.md section 4): clip-space position through a fix matrix (orientation of the
+; offscreen target), vertex colour, texcoord0, and texcoord1 = (r * 63/64 + 0.5/64, 0.5) for the toon table on unit 1.
+.fvec clipfix[4]
+.constf consts(0.984375, 0.0078125, 0.5, 1.0)
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+.alias inpos v0
+.alias inclr v1
+.alias intc v2
+.proc main
+    dp4 outpos.x, clipfix[0], inpos
+    dp4 outpos.y, clipfix[1], inpos
+    dp4 outpos.z, clipfix[2], inpos
+    dp4 outpos.w, clipfix[3], inpos
+    mov outclr, inclr
+    mov outtc0, intc
+    mov r0, consts.zzzw
+    mul r0.x, consts.x, inclr.x
+    add r0.x, consts.y, r0.x
+    mov outtc1, r0
+    end
+.end

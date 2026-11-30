@@ -26,6 +26,7 @@
 #include "core.h"
 #include "arm/interpreter.h"
 #include "profile.h"
+#include "pica3d.h"
 
 // Keys in the order the core expects them (A, B, Select, Start, Right, Left, Up, Down, R, L, X, Y)
 static const uint32_t keyMap[12] = {
@@ -64,6 +65,7 @@ static uint32_t quickHash(const uint32_t *p) {
 static int g_trace = 0;
 static int g_input = 1;
 static int g_jitTest = 0;
+static int g_renderer3d = 0;  // options.txt renderer3d=1: the DS 3D layer on the PICA200 (docs/PICA3D_M3_DESIGN.md)
 static char g_rom[256] = "";   // options.txt rom=<path>: load this ROM without the chooser (automated tests)
 static int g_exitAfter = 0;    // options.txt exitafter=<s>: leave the app after this many seconds (automated tests)  // options.txt jittest=N: run the JIT opcode test with N cases after loading, then exit (mut=K selects a mutation)   // options.txt input=0: no keys or touches reach the core (reproducible traces)
 static void readOptions() {
@@ -78,6 +80,9 @@ static void readOptions() {
         else if (sscanf(line, "trace=%d", &v) == 1) g_trace = v;
         else if (sscanf(line, "input=%d", &v) == 1) g_input = v;
         else if (sscanf(line, "jittest=%d", &v) == 1) g_jitTest = v;
+        else if (sscanf(line, "renderer3d=%d", &v) == 1) g_renderer3d = v;
+        else if (sscanf(line, "p3ddebug=%d", &v) == 1) Pica3D::debug = v;
+        else if (sscanf(line, "dump3d=%d", &v) == 1) { Settings::dump3DFrame = v; Settings::dump3DPath = "sdmc:/noods/dump3d.bin"; }
         else if (sscanf(line, "rom=%255s", g_rom) == 1) {}
         else if (sscanf(line, "exitafter=%d", &v) == 1) g_exitAfter = v;
         else if (sscanf(line, "mut=%d", &v) == 1) Jit::mutation = v;
@@ -198,6 +203,12 @@ int main() {
     Settings::threaded3D = 0;
     Settings::emulateAudio = 0;
     Settings::highRes3D = 0;
+    Settings::renderer3D = 0;
+    if (g_renderer3d) {
+        // The PICA backend renders at twice the DS resolution (design section 2)
+        if (Pica3D::init()) { Settings::renderer3D = 1; Settings::highRes3D = 1; }
+        else logf("pica3d init failed\n");
+    }
     Settings::dsiMode = 0;
     bool realBios = fileExists("sdmc:/noods/bios7.bin") && fileExists("sdmc:/noods/bios9.bin");
     Settings::arm7Hle = !realBios;
@@ -223,6 +234,11 @@ int main() {
         C2D_Fini(); C3D_Fini(); gfxExit();
         return 1;
     }
+
+    if (Settings::renderer3D) core->gpu3DRenderer.setBackend(Pica3D::backend());
+    static uint8_t mask3D[256 * 192 * 2];
+    uint32_t id3D = 0;
+    bool top3D = true;
 
     if (g_jitTest > 0) {
         // Design 3.1 opcode test on the ARM9 of the loaded core; the log holds the result
@@ -310,7 +326,7 @@ int main() {
         bool gotFrame = false;
         for (int guard = 0; guard < 200000 && !gotFrame; guard++) {
             core->runCore();
-            gotFrame = core->gpu.getFrame(frame, false);
+            gotFrame = Settings::renderer3D ? core->gpu.getFrameNative(frame, mask3D, &id3D, &top3D) : core->gpu.getFrame(frame, false);
         }
         uint64_t tc1 = svcGetSystemTick();
         coreTicks += tc1 - tc0;
@@ -353,6 +369,15 @@ int main() {
                      (unsigned long long)Prof::counts[P_MAP9], (unsigned long long)Prof::counts[P_MAP7],
                      (unsigned long long)Prof::counts[P_VRAMCNT], (unsigned long long)Prof::counts[P_WRAMCNT]);
             }
+            if (Settings::renderer3D) {
+                Pica3DStats &ps = Pica3D::stats;
+                double tpm = Prof::ticksPerMs(), nf3 = ps.frames ? ps.frames : 1;
+                logf("pica3d per second: frames %lu polygons %lu triangles %lu draws %lu | ms per frame: build %.2f gpu %.2f convert %.2f | not drawn or approximated: textured %lu shadow %lu wireframe %lu wbuffer %lu equal %lu badW %lu\n",
+                     (unsigned long)ps.frames, (unsigned long)ps.polygons, (unsigned long)ps.triangles, (unsigned long)ps.drawCalls,
+                     ps.buildTicks / tpm / nf3, ps.gpuTicks / tpm / nf3, ps.convTicks / tpm / nf3, (unsigned long)ps.textured, (unsigned long)ps.shadow,
+                     (unsigned long)ps.wireframe, (unsigned long)ps.wbuffer, (unsigned long)ps.depthEqual, (unsigned long)ps.skippedW);
+                ps = Pica3DStats();
+            }
             if (Settings::jit >= 2) {
                 JitStats &js = Jit::stats;
                 double sliceMs9 = Prof::ticks[P_SLICE9] / Prof::ticksPerMs(), sliceMs7 = Prof::ticks[P_SLICE7] / Prof::ticksPerMs();
@@ -375,6 +400,7 @@ int main() {
         }
 
         uint64_t td0 = svcGetSystemTick();
+        if (Settings::renderer3D) C2D_Prepare();   // the 3D backend changed the GPU state inside runCore
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         C2D_TargetClear(topTarget, 0xFF000000);
         C2D_TargetClear(botTarget, 0xFF000000);

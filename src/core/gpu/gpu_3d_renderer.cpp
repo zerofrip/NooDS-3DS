@@ -71,6 +71,18 @@ uint32_t Gpu3DRenderer::rgba5ToRgba6(uint32_t color) {
     return (a << 18) | (b << 12) | (g << 6) | r;
 }
 
+void Gpu3DRenderer::dumpNative() {
+    // The native samples as the 2D engine reads them: word getLine(y)[x << resShift], 256 x 192 little-endian words
+    FILE *f = fopen(Settings::dump3DPath.c_str(), "wb");
+    if (!f) return;
+    for (int y = 0; y < 192; y++)
+        for (int x = 0; x < 256; x++) {
+            uint32_t v = framebuffer[0][(y << resShift) * 512 + (x << resShift)];
+            fwrite(&v, 4, 1, f);
+        }
+    fclose(f);
+}
+
 uint32_t *Gpu3DRenderer::getLine(int line) {
     // Get 2 lines when high-res is enabled, to ensure they're both finished
     if (resShift) {
@@ -112,8 +124,24 @@ uint32_t *Gpu3DRenderer::getLine1(int line) {
     return &framebuffer[0][line * 256 * 2];
 }
 
+bool Gpu3DRenderer::usesBackend() {
+    return backend && Settings::renderer3D == 1 && Settings::threaded3D == 0;
+}
+
 void Gpu3DRenderer::drawScanline(int line) {
     PROF_SCOPE(P_3D);
+    if (line == 0) frameNo++;
+    if (usesBackend()) {
+        // The whole frame at line 0 (textures are read after V-blank, as the DS does); the other lines are served from the buffer
+        if (line == 0) {
+            resShift = Settings::highRes3D;
+            Render3DFrame f = { core->gpu3D.polygonsOut, core->gpu3D.polygonCountOut, core->gpu3D.verticesOut, core->gpu3D.vertexCountOut,
+                disp3DCnt, clearColor, clearDepth, toonTable, edgeColor, fogColor, fogOffset, fogTable, this };
+            backendId = backend->renderFrame(backend->user, f, framebuffer[0]);
+            if (frameNo == Settings::dump3DFrame) dumpNative();
+        }
+        return;
+    }
     if (line == 0) {
         // Calculate the scanline bounds for each polygon
         for (int i = 0; i < core->gpu3D.polygonCountOut; i++) {
@@ -162,6 +190,7 @@ void Gpu3DRenderer::drawScanline(int line) {
                 if (i > 0) finishScanline(i - 1);
                 if (i == 383) finishScanline(383);
             }
+            if (line == 191 && frameNo == Settings::dump3DFrame) dumpNative();
         }
         else {
             // Draw one scanline at a time

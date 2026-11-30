@@ -37,6 +37,9 @@ int Settings::screenFilter = 2;
 int Settings::dsiMode = 0;
 int Settings::arm7Hle = 0;
 int Settings::jit = 0;
+int Settings::renderer3D = 0;
+int Settings::dump3DFrame = 0;
+std::string Settings::dump3DPath = "dump3d.bin";
 int Settings::jitQuantum = 256;
 int Settings::rtcFixed = 0;
 

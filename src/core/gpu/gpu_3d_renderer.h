@@ -23,13 +23,40 @@
 #include <cstdint>
 #include <cstdio>
 #include <thread>
+#include <vector>
 
 class Core;
 struct Vertex;
 struct _Polygon;
 
+class Gpu3DRenderer;
+
+// External 3D renderer (docs/PICA3D_M3_DESIGN.md section 2): the frontend renders the frame and fills the native samples
+struct Render3DFrame {                      // read-only view, valid during renderFrame()
+    const _Polygon *polygons; int polygonCount;
+    const Vertex *vertices; int vertexCount;
+    uint16_t disp3DCnt; uint32_t clearColor; uint16_t clearDepth;
+    const uint16_t *toonTable; const uint16_t *edgeColor;
+    uint32_t fogColor; uint16_t fogOffset; const uint8_t *fogTable;
+    Gpu3DRenderer *renderer;                // texData()/palData() read the 3D texture and palette slots
+};
+struct Render3DBackend {
+    // Renders the frame; writes the native samples into `out` at word (2y) * 512 + 2x for y < 192, x < 256, as
+    // BIT(26) | RGB6 | A6 << 18; returns the id of the high-resolution image kept for the display (0 = none)
+    uint32_t (*renderFrame)(void *user, const Render3DFrame &frame, uint32_t *out);
+    void *user;
+};
+
 class Gpu3DRenderer {
 public:
+    void setBackend(Render3DBackend *b) { backend = b; }
+    bool usesBackend();
+    uint32_t backendId = 0;
+    int frameNo = 0;                        // 3D frames drawn (drawScanline(0) calls)
+    void dumpNative();                 // id returned by the backend for the frame being displayed
+    uint8_t *texData(uint32_t address) { return getTexture(address); }
+    uint8_t *palData(uint32_t address) { return getPalette(address); }
+
     Gpu3DRenderer(Core *core);
     ~Gpu3DRenderer();
 
@@ -52,6 +79,7 @@ public:
 
 private:
     Core *core;
+    Render3DBackend *backend = nullptr;
 
     bool resShift = false;
     uint32_t framebuffer[2][256 * 192 * 4] = {};
