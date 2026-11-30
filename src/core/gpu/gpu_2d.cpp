@@ -396,9 +396,18 @@ void Gpu2D::drawScanline(int line) {
         break;
 
     case 2: // VRAM display
-        // Draw raw bitmap data from a VRAM block
-        for (uint32_t addr = 0x6800000 + ((dispCnt >> 1) & 0x60000) + line * 256 * 2, i = 0; i < 256; i++)
-            framebuffer[line * 256 + i] = rgb5ToRgb6(core->memory.read<uint16_t>(0, addr + i * 2));
+        // Draw raw bitmap data from a VRAM block (a line is 512 bytes inside one 4 KB page: one map lookup per line)
+        {
+            uint32_t addr = 0x6800000 + ((dispCnt >> 1) & 0x60000) + line * 256 * 2;
+            if (uint8_t *page = core->memory.readMap9A[addr >> 12]) {
+                const uint8_t *src = page + (addr & 0xFFF);
+                for (int i = 0; i < 256; i++) { uint16_t c; memcpy(&c, src + i * 2, 2); framebuffer[line * 256 + i] = rgb5ToRgb6(c); }
+            }
+            else {
+                for (int i = 0; i < 256; i++)
+                    framebuffer[line * 256 + i] = rgb5ToRgb6(core->memory.read<uint16_t>(0, addr + i * 2));
+            }
+        }
         break;
 
     case 3: // Main memory display

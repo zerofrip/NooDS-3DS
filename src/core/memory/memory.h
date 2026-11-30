@@ -20,6 +20,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include "../defines.h"
 
 class Core;
@@ -175,8 +176,12 @@ template <typename T> FORCE_INLINE T Memory::read(bool arm7, uint32_t address, b
     if (uint8_t *data = readMap[address >> 12]) {
         T value = 0;
         data += address & (0x1000 - sizeof(T));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        memcpy(&value, data, sizeof(T));   // one load on little-endian hosts (same value as the byte loop)
+#else
         for (uint32_t i = 0; i < sizeof(T); i++)
             value |= data[i] << (i * 8);
+#endif
         return value;
     }
 
@@ -192,8 +197,12 @@ template <typename T> FORCE_INLINE void Memory::write(bool arm7, uint32_t addres
     uint8_t **writeMap = arm7 ? writeMap7 : (tcm ? writeMap9A : writeMap9B);
     if (uint8_t *data = writeMap[address >> 12]) {
         data += address & (0x1000 - sizeof(T));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        memcpy(data, &value, sizeof(T));
+#else
         for (uint32_t i = 0; i < sizeof(T); i++)
             data[i] = value >> (i * 8);
+#endif
         return;
     }
 
