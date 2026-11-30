@@ -59,6 +59,7 @@ struct JitCtx {
 class Jit {
 public:
     static JitStats stats;
+    static int minCost;                       // shortest block worth a call (units); shorter blocks that are not self-loops are interpreted
     static int mutation;                      // test only: 1 flips the condition of translated instructions, 2 flips the shift type
     static bool init();                       // sets up the code buffer once; false when no executable memory is available
     static void flushAll();                   // drops every block of both CPUs
@@ -76,6 +77,9 @@ public:
     // Loop test: a three-instruction self-loop in main RAM run by Interpreter::runSlice with Settings::jit 1 and 2 from the
     // same state and budget; compares registers, CPSR, cycles and R15
     static int selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log);
+    // Speed of the busyrom loop block on its own: raw units per second with a large budget, and the time of one
+    // block entry and exit (one iteration per call); `ticksPerUs` converts the host timer
+    static void selfBench(Interpreter *cpu, FILE *log, uint64_t (*now)(), double ticksPerUs);
 
     // Classification shared by the translator and the tests: 0 = not translatable, else the kind; `cost` is the ARM9 cost
     // when executed (a failed condition costs 1)

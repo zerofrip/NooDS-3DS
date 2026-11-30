@@ -158,6 +158,18 @@ M1a scaffolding (FACT, 2026-11-30): `src/core/arm/jit.cpp` (8 MB code buffer, tw
 instruction of an M1a block calls `Interpreter::jitStep` (the slice-loop body); a block ends after 64 instructions, at the page end or after the first instruction that may change the control flow. T-J: J(Q) equals
 B(Q) for 600 frames of SM64DS and NSMB at Q = 1 and Q = 256 on the PC (portable form), for 337 (Q = 1) and 356 (Q = 256) frames in Azahar (generated code) and for 600 frames at Q = 256 on the console.
 Console speed of this form: 5.7 frames per second at the SM64DS title (core 160 ms per frame), slower than the interpreter (105 to 130 ms) as expected for call-only blocks. M1a is complete.
+
+M1b (FACT, console and Azahar, 2026-11-30). Translated (ARM9 only; ARM7 stays interpreted until M1e): data processing with all shifter forms except RSCS, MUL, MLA, UMULL, UMLAL, SMULL, SMLAL (with S), B and BL;
+not translated: any use of R15, more than three of r9-r14, RdHi = RdLo, condition 0xF. A block is the longest translatable run (at most 64, ending after a branch); it runs only when the slice budget is at least
+its maximum cost (else the rest of the slice is interpreted), and a block ending in a branch to its own start loops inside the generated code while executed cost plus maximum cost fits the budget
+(bracketed compare). An address whose first instruction is not translatable is interpreted up to the next change of the control flow and gets no table entry; blocks below 16 units that are not loop
+bodies or tails are interpreted (a call costs about 0.5 us, interpreting about 0.03 us per unit). Findings: the interpreter's RSCS ORs the old C and V into the new ones (kept interpreted, the reference
+is not changed); the single-CPU run functions bypassed the slice loop (`runCoreSingleSliced` added; T-A passes on SM64DS, NSMB and busyrom, 600 frames each).
+3.1: 100,000 random cases on the console (50,000 in Azahar), 0 mismatches; both mutations (condition flip, shift-type flip) detected; loop test (runSlice with the interpreter against the JIT on a random
+self-loop and budget) 10,000 cases, 0 mismatches. T-J on the console: SM64DS J(256) = B(256) for 600 frames, busyrom J(256) = B(256) and J(4096) = B(4096) for 600 frames.
+Speed gate: busyrom at Q = 4096, 107.4 M units per second of ARM9 `runSlice` time (timer included; one timer read costs 70 ticks): PASS. Raw speed of the busyrom block alone 326 M units/s.
+At Q = 256 the same figure was 37.8 M before the exit and dispatch reductions (not re-measured); Q is chosen in M1e. SM64DS at its title: 5.3 frames per second with the JIT (interpreter 5.7, slice loop 5.5):
+its ARM blocks average 3.5 units, so loads and stores (M1c) and chaining are needed before games gain. M1b is complete.
 | M1b | M1b classes of 2.2, cost table, entry/exit, flag rules | 3.1 passes with the mutation check; on `busyrom.nds` (ARM9 loop; the libnds ARM7 idles in `swiWaitForVBlank`) JIT code executes at least 100 M units per second of `runSlice` time (`jitUnits` / ticks, 3x the 33.5 M needed) |
 | M1c | M1c classes, inline map check, stub and exit protocol, protection, aliases, invalidation, audit | 3.4 passes; T-J for `helloworld` and the libnds 3D example for frames 1..600 in Azahar; audit list committed |
 | M1d | M1d classes | T-J for SM64DS and NSMB frames 1..600 in Azahar; console frame CRCs equal B(256); fps of SM64DS reported (ARM7 still interpreted) |

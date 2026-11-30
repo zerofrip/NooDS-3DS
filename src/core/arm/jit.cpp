@@ -32,6 +32,8 @@
 
 JitStats Jit::stats;
 int Jit::mutation = 0;
+// CHOICE (measured on the console, 2026-11-30): a block call costs about 0.5 us, interpreting about 0.03 us per unit
+int Jit::minCost = 16;
 
 namespace {
     const uint32_t BUFFER_BYTES = 8 << 20;    // CHOICE (design 2.8): 8 MB on the console
@@ -374,6 +376,13 @@ Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr) {
     }
     lru[set >> 1] = (e == &table[set]) ? 1 : 0;
     if (e->addr == addr && e->gen == generation) return e;
+    if (native()) {
+        // On a miss, an address whose first instruction is not translatable gets no table entry (such entries filled the
+        // table in SM64DS and evicted real blocks: about 1300 recompiles per second)
+        uint8_t *page = cpu->core->memory.readMap9A[addr >> 12];
+        int c;
+        if (!page || !classify(U8TO32(page, addr & 0xFFC), c)) return nullptr;
+    }
     if (e->gen == generation) stats.replaced++;
 
     uint32_t gen = generation;
@@ -387,7 +396,13 @@ Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr) {
             n++;
             if (kind == K_B) break;
         }
-        if (n) translate(words, n, addr, e);
+        // Short blocks cost more as a call than interpreted, unless they loop on themselves
+        uint32_t cost = 0;
+        for (uint32_t i = 0; i < n; i++) { int c; classify(words[i], c); cost += c; }
+        // Blocks ending in a branch back to or before their start are loop bodies or loop tails (a slice that ended inside
+        // a loop resumes in its middle): translated whatever their length
+        bool loopTail = n && (words[n - 1] & 0x0E000000) == 0x0A000000 && addr + 4 * (n - 1) + 8 + ((int32_t)(words[n - 1] << 8) >> 6) <= addr;
+        if (n && (loopTail || cost >= (uint32_t)minCost)) translate(words, n, addr, e);
         else { e->code = nullptr; e->count = 0; e->maxCost = 0; }
     }
     else compileCalls(cpu, addr, e);
@@ -432,6 +447,7 @@ int Jit::run(Interpreter *cpu, uint32_t addr) {
     if (!init()) return RUN_STEP;
     if (native() && cpu->arm7) return RUN_REST;   // ARM7 translation is M1e
     Entry *e = lookup(cpu, addr);
+    if (!e) { stats.interp++; return RUN_STEP; }
 
     if (!native()) {
         stats.runs++;
@@ -610,4 +626,40 @@ int Jit::selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
     cpu->flushPipeline();
     if (log) fprintf(log, "jit loop test: %d cases, %d mismatches\n", done, fails);
     return fails;
+}
+
+void Jit::selfBench(Interpreter *cpu, FILE *log, uint64_t (*now)(), double ticksPerUs) {
+    if (!native() || !init() || !log) return;
+    const uint32_t A = 0x02100000;
+    const uint32_t code[8] = { 0xE0844084, 0xE0844005, 0xE02551A4, 0xE0442005, 0xE2533001, 0xE0866002, 0x1AFFFFF8, 0xEAFFFFFE };
+    // add r4, r4, r4, lsl #1; add r4, r4, r5; eor r5, r5, r4, lsr #3; sub r2, r4, r5; subs r3, r3, #1; add r6, r6, r2; bne A; b .
+    for (int i = 0; i < 8; i++) cpu->core->memory.write<uint32_t>(false, A + 4 * i, code[i]);
+    flushAll();
+    uint32_t saveRegs[16], saveCpsr = cpu->cpsr, saveCycles = cpu->cycles;
+    for (int i = 0; i < 16; i++) saveRegs[i] = *cpu->registers[i];
+    Entry ent, *e = &ent;
+    uint32_t words[7]; for (int i = 0; i < 7; i++) words[i] = code[i];
+    translate(words, 7, A, e);
+
+    // Raw: one call, budget 9 M units (a 1 M-iteration loop)
+    *cpu->registers[3] = 1000000;
+    uint64_t t = now();
+    execute(cpu, e, 9000000);
+    double rawUs = (now() - t) / ticksPerUs;
+    uint32_t rawUnits = ctx[0].cost;
+
+    // Entry and exit: 100000 calls of one iteration each
+    *cpu->registers[3] = 0x7FFFFFFF;
+    t = now();
+    for (int i = 0; i < 100000; i++) execute(cpu, e, 9);
+    double callUs = (now() - t) / ticksPerUs / 100000;
+    fprintf(log, "jit bench: raw %.1f M units/s (%u units in %.0f us); one block call with one iteration %.3f us\n",
+            rawUnits / rawUs, (unsigned)rawUnits, rawUs, callUs);
+
+    flushAll();
+    for (int i = 0; i < 16; i++) *cpu->registers[i] = saveRegs[i];
+    cpu->cpsr = saveCpsr;
+    cpu->cycles = saveCycles;
+    *cpu->registers[15] = saveRegs[15] - 4;
+    cpu->flushPipeline();
 }

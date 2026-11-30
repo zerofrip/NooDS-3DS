@@ -198,23 +198,21 @@ void Interpreter::runSlice(uint32_t base, uint32_t target, int shift) {
         // J(Q): the same loop, with ARM-state runs handed to blocks (each block executes the loop body per instruction)
         sliceTarget = target;
         sliceShift = shift;
+        // mode 0: dispatch each ARM-state instruction; 1: interpret up to the next change of the control flow (one dispatch
+        // per basic block); 2: interpret the rest of the slice (the budget is below the next block's maximum cost and only
+        // shrinks). Interpreting is B(Q)'s own loop body, so every mode gives B(Q)'s result.
+        int mode = 0;
         do {
-            if (!(cpsr & BIT(5))) {
+            if (mode == 0 && !(cpsr & BIT(5))) {
                 int r = jit.run(this, *registers[15] - 4);   // R15 is the next instruction + 4 between instructions
                 if (r == Jit::RUN_DONE) continue;
-                if (r == Jit::RUN_REST) {
-                    // The rest of the slice in the interpreter: B(Q)'s own loop
-                    do {
-                        uint32_t start = cycles;
-                        core->globalCycles = start;
-                        cycles = start + (runOpcode() << shift);
-                    } while (cycles < target && cycles < core->events[0].cycles);
-                    break;
-                }
+                mode = (r == Jit::RUN_REST) ? 2 : 1;
             }
+            uint32_t expect = *registers[15] + 4;
             uint32_t start = cycles;
             core->globalCycles = start;
             cycles = start + (runOpcode() << shift);
+            if (mode == 1 && (*registers[15] != expect || (cpsr & BIT(5)))) mode = 0;
         } while (cycles < target && cycles < core->events[0].cycles);
         if (Prof::sliceTimer) { Prof::ticks[arm7 ? P_SLICE7 : P_SLICE9] += Prof::now() - t0; Prof::counts[arm7 ? P_SLICE7 : P_SLICE9]++; }
         return;

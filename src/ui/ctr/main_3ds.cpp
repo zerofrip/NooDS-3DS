@@ -63,7 +63,9 @@ static uint32_t quickHash(const uint32_t *p) {
 // sdmc:/noods/options.txt: lines "jit=0|1", "q=<units>", "trace=0|1"
 static int g_trace = 0;
 static int g_input = 1;
-static int g_jitTest = 0;  // options.txt jittest=N: run the JIT opcode test with N cases after loading, then exit (mut=K selects a mutation)   // options.txt input=0: no keys or touches reach the core (reproducible traces)
+static int g_jitTest = 0;
+static char g_rom[256] = "";   // options.txt rom=<path>: load this ROM without the chooser (automated tests)
+static int g_exitAfter = 0;    // options.txt exitafter=<s>: leave the app after this many seconds (automated tests)  // options.txt jittest=N: run the JIT opcode test with N cases after loading, then exit (mut=K selects a mutation)   // options.txt input=0: no keys or touches reach the core (reproducible traces)
 static void readOptions() {
     FILE *f = fopen("sdmc:/noods/options.txt", "r");
     if (!f) return;
@@ -76,7 +78,10 @@ static void readOptions() {
         else if (sscanf(line, "trace=%d", &v) == 1) g_trace = v;
         else if (sscanf(line, "input=%d", &v) == 1) g_input = v;
         else if (sscanf(line, "jittest=%d", &v) == 1) g_jitTest = v;
+        else if (sscanf(line, "rom=%255s", g_rom) == 1) {}
+        else if (sscanf(line, "exitafter=%d", &v) == 1) g_exitAfter = v;
         else if (sscanf(line, "mut=%d", &v) == 1) Jit::mutation = v;
+        else if (sscanf(line, "mincost=%d", &v) == 1) Jit::minCost = v;
         else if (sscanf(line, "sliceprof=%d", &v) == 1) Prof::sliceTimer = v;
     }
     fclose(f);
@@ -182,7 +187,8 @@ int main() {
     g_bot = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
     g_textBuf = C2D_TextBufNew(4096);
 
-    std::string rom = chooseRom();
+    readOptions();
+    std::string rom = g_rom[0] ? std::string(g_rom) : chooseRom();
     if (rom.empty()) { C2D_Fini(); C3D_Fini(); gfxExit(); return 0; }
     logf("rom %s\n", rom.c_str());
 
@@ -201,7 +207,6 @@ int main() {
         if (fileExists("sdmc:/noods/firmware.bin")) Settings::ndsFirmPath = "sdmc:/noods/firmware.bin";
     }
     logf("bios: %s\n", realBios ? "files" : "HLE");
-    readOptions();
     logf("options: jit %d, quantum %d, trace %d, rtc %d, input %d\n", Settings::jit, Settings::jitQuantum, g_trace, Settings::rtcFixed, g_input);
 
     Core *core = nullptr;
@@ -233,10 +238,11 @@ int main() {
         Jit::mutation = 0;
         fails += (caught != 2);
         fails += Jit::selfTestLoops(&core->interpreter[0], g_jitTest / 10, 4242, g_log) != 0;
+        Jit::selfBench(&core->interpreter[0], g_log, &Prof::now, Prof::ticksPerMs() / 1000.0);
         logf("jit selftest result: %s (mutations detected %d of 2, %.1f s)\n", fails == 0 ? "PASS" : "FAIL", caught, (svcGetSystemTick() - t) / (double)SYSCLOCK_ARM11);
         if (g_log) fflush(g_log);
         std::vector<std::string> lines = { std::string("JIT opcode test: ") + (fails == 0 ? "PASS" : "FAIL"), "See sdmc:/noods/log.txt", "Press START." };
-        while (aptMainLoop()) {
+        while (aptMainLoop() && !g_exitAfter) {
             hidScanInput();
             if (hidKeysDown() & KEY_START) break;
             drawTextScreen("NooDS 3DS", lines, -1);
@@ -267,9 +273,16 @@ int main() {
     uint64_t coreTicks = 0, uploadTicks = 0, drawTicks = 0;
     char fpsText[64] = "";
 
+    if (Prof::sliceTimer) {
+        // Cost of one timer read (the slice timer reads it twice per slice), to correct the gate figure
+        uint64_t a = svcGetSystemTick();
+        for (int i = 0; i < 10000; i++) Prof::now();
+        logf("timer read cost: %.1f ticks\n", (svcGetSystemTick() - a) / 10000.0);
+    }
     while (aptMainLoop()) {
         hidScanInput();
         uint32_t held = hidKeysHeld();
+        if (g_exitAfter && svcGetSystemTick() - t0 > (uint64_t)g_exitAfter * SYSCLOCK_ARM11) break;
         if ((held & (KEY_L | KEY_R | KEY_SELECT | KEY_START)) == (KEY_L | KEY_R | KEY_SELECT | KEY_START)) break;
 
         if (g_trace && totalFrames < 600 && (held & (KEY_TOUCH | KEY_A | KEY_B | KEY_X | KEY_Y | KEY_L | KEY_R | KEY_SELECT | KEY_START | KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT)))
