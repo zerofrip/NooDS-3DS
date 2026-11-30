@@ -52,7 +52,7 @@ namespace {
 
     // Host registers: r0-r8 guest r0-r8, r9/r12/lr scratch, r10 JitCtx*, r11 executed cost
     const int S1 = 9, S2 = 12, S3 = 14;
-    const uint32_t OFF_FLAGS = 64, OFF_NEXT = 68, OFF_COST = 72;
+    const uint32_t OFF_FLAGS = 64, OFF_NEXT = 68, OFF_COST = 72, OFF_BUDGET = 76;
     const uint32_t AL = 0xE;
 
     // Small ARM assembler with a literal pool and forward branches
@@ -219,9 +219,14 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
     // Code for n translatable ARM9 instructions starting at guest address `addr`
     if (used + MAX_BLOCK_WORDS > BUFFER_BYTES / 4) flushAll();
     Emitter e(buffer + used);
-    enum { L_END = 0, L_TAKEN = 1, L_COMMON = 2 };
-    uint32_t maxCost = 0, takenTarget = 0;
+    enum { L_END = 0, L_TAKEN = 1, L_COMMON = 2, L_HEAD = 3, L_TEXIT = 4 };
+    uint32_t maxCost = 0, takenTarget = 0, alCost = 0;
     bool branchAtEnd = false;
+    for (uint32_t i = 0; i < n; i++) {
+        int c = 0; classify(words[i], c);
+        maxCost += c;
+        if ((words[i] >> 28) == AL) alCost += c;
+    }
 
     e.w(PUSH_R4_R11_LR);
     e.w(MOV_R10_R0);
@@ -230,12 +235,16 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
     e.w(MSR_CPSR_F_R9);
     e.w(MOV_R11_0);
 
+    // Loop head: the unconditional instructions' costs in one sum (no exit lies between the head and the block end);
+    // each conditional instruction adds its own cost before it
+    e.bind(L_HEAD);
+    for (uint32_t left = alCost; left; ) { uint32_t c = std::min<uint32_t>(left, 255); e.w(addCost(AL, c)); left -= c; }
+
     for (uint32_t i = 0; i < n; i++) {
         uint32_t op = words[i], a = addr + 4 * i;
         int cost = 0, kind = classify(op, cost);
         uint32_t cond = op >> 28;
-        maxCost += cost;
-        emitCost(e, cond, cost);
+        if (cond != AL) emitCost(e, cond, cost);
 
         if (kind == K_B) {
             // R15 reads as the address + 8; BL stores the address + 4 in R14 (kept in the JitCtx)
@@ -291,6 +300,20 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
     e.ldrLit(AL, S1, addr + 4 * n);
     e.b(AL, L_COMMON);
     e.bind(L_TAKEN);
+    if (branchAtEnd && takenTarget == addr) {
+        // Self-loop: run the block again while the executed cost plus its maximum cost fits the budget (the dispatcher's
+        // rule, so B(Q) cannot stop inside the next iteration); the compare is bracketed to keep the guest flags
+        e.w(MRS_R9_CPSR);
+        e.w(ldrCtx(S2, OFF_BUDGET));
+        e.ldrLit(AL, S3, maxCost);
+        e.w(0xE08EE00B);              // add lr, lr, r11
+        e.w(0xE15E000C);              // cmp lr, r12
+        e.b(0x8, L_TEXIT);            // bhi: no budget for another iteration
+        e.w(MSR_CPSR_F_R9);
+        e.b(AL, L_HEAD);
+        e.bind(L_TEXIT);
+        e.w(MSR_CPSR_F_R9);
+    }
     e.ldrLit(AL, S1, branchAtEnd ? takenTarget : addr + 4 * n);
     e.bind(L_COMMON);
     e.w(strCtx(S1, OFF_NEXT));
@@ -366,11 +389,12 @@ Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr) {
     return e;
 }
 
-void Jit::execute(Interpreter *cpu, Entry *e) {
+void Jit::execute(Interpreter *cpu, Entry *e, uint32_t budget) {
     // Copy the guest state in, run the block, copy it out and refill the pipeline at the next instruction
     JitCtx &c = ctx[cpu->arm7];
     for (int i = 0; i < 15; i++) c.r[i] = *cpu->registers[i];
     c.flags = cpu->cpsr & 0xF0000000;
+    c.budget = budget;
     typedef void (*BlockFn)(JitCtx *);
     ((BlockFn)(void *)e->code)(&c);
     for (int i = 0; i < 15; i++) *cpu->registers[i] = c.r[i];
@@ -400,7 +424,7 @@ bool Jit::run(Interpreter *cpu, uint32_t addr) {
     uint32_t limit = std::min<uint32_t>(cpu->sliceTarget, cpu->core->events[0].cycles);
     if (limit <= cpu->cycles || ((limit - cpu->cycles) >> cpu->sliceShift) < e->maxCost) { stats.noBudget++; return false; }
     stats.runs++;
-    execute(cpu, e);
+    execute(cpu, e, (limit - cpu->cycles) >> cpu->sliceShift);
     return true;
 }
 
@@ -476,7 +500,7 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         cpu->cycles = 0;
         Entry ent;
         translate(&op, 1, A, &ent);
-        execute(cpu, &ent);
+        execute(cpu, &ent, 0);
         uint32_t jRegs[16], jCpsr = cpu->cpsr, jCost = cpu->cycles, jPipe[2] = { cpu->pipeline[0], cpu->pipeline[1] };
         for (int i = 0; i < 16; i++) jRegs[i] = *cpu->registers[i];
 
@@ -503,5 +527,64 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
     cpu->flushPipeline();
     if (log) fprintf(log, "jit selftest: %d cases (dp %d mul %d mull %d branch %d), %d skipped, %d mismatches, mutation %d\n",
                      done, kinds[K_DP], kinds[K_MUL], kinds[K_MULL], kinds[K_B], skipped, fails, mutation);
+    return fails;
+}
+
+int Jit::selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
+    if (!native() || !init()) { if (log) fprintf(log, "jit loop test: needs native code\n"); return -1; }
+    uint32_t x = seed ? seed : 1;
+    auto rnd = [&]() { x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x; };
+    const uint32_t A = 0x02100000;
+    int fails = 0, done = 0, oldJit = Settings::jit;
+    uint32_t saveRegs[16], saveCpsr = cpu->cpsr, saveCycles = cpu->cycles, oldGlobal = cpu->core->globalCycles;
+    for (int i = 0; i < 16; i++) saveRegs[i] = *cpu->registers[i];
+    const uint32_t g = cpu->core->globalCycles;
+
+    while (done < count) {
+        // body: one random unconditional data-processing instruction on r1-r3, then subs r0, r0, #1; bne A; b . (exit)
+        uint32_t opc = rnd() & 0xF, s = (opc >= 8 && opc <= 11) ? 1 : (rnd() & 1);
+        uint32_t body = 0xE0000000 | (opc << 21) | (s << 20) | ((1 + rnd() % 3) << 16) | ((1 + rnd() % 3) << 12) |
+                        ((rnd() & 0xF80) | ((rnd() & 3) << 5) | (1 + rnd() % 3));
+        int c; if (!classify(body, c)) continue;
+        const uint32_t code[4] = { body, 0xE2500001, 0x1AFFFFFC, 0xEAFFFFFE };
+        for (int i = 0; i < 4; i++) cpu->core->memory.write<uint32_t>(false, A + 4 * i, code[i]);
+        flushAll();   // the code at A changed (invalidation by writes is M1c)
+
+        uint32_t regs[15]; for (int i = 0; i < 15; i++) regs[i] = rnd();
+        regs[0] = rnd() % 40;
+        uint32_t flags = rnd() & 0xF0000000, budget = 1 + rnd() % 600;
+        uint32_t out[2][19];
+        for (int mode = 0; mode < 2; mode++) {
+            for (int i = 0; i < 15; i++) *cpu->registers[i] = regs[i];
+            cpu->cpsr = (saveCpsr & 0x0FFFFFFF) | flags;
+            *cpu->registers[15] = A;
+            cpu->flushPipeline();
+            cpu->cycles = g;
+            cpu->core->globalCycles = g;
+            Settings::jit = mode ? 2 : 1;
+            cpu->runSlice(g, g + budget, 0);
+            for (int i = 0; i < 16; i++) out[mode][i] = *cpu->registers[i];
+            out[mode][16] = cpu->cpsr; out[mode][17] = cpu->cycles; out[mode][18] = cpu->pipeline[0];
+        }
+        if (memcmp(out[0], out[1], sizeof(out[0]))) {
+            if (fails < 8 && log) {
+                fprintf(log, "jit loop test mismatch: body %08x r0 %u budget %u flags %08x\n", (unsigned)body, (unsigned)regs[0], (unsigned)budget, (unsigned)flags);
+                for (int i = 0; i < 19; i++)
+                    if (out[0][i] != out[1][i]) fprintf(log, "  word %d: interp %08x jit %08x\n", i, (unsigned)out[0][i], (unsigned)out[1][i]);
+            }
+            fails++;
+        }
+        done++;
+    }
+
+    Settings::jit = oldJit;
+    flushAll();
+    for (int i = 0; i < 16; i++) *cpu->registers[i] = saveRegs[i];
+    cpu->cpsr = saveCpsr;
+    cpu->cycles = saveCycles;
+    cpu->core->globalCycles = oldGlobal;
+    *cpu->registers[15] = saveRegs[15] - 4;
+    cpu->flushPipeline();
+    if (log) fprintf(log, "jit loop test: %d cases, %d mismatches\n", done, fails);
     return fails;
 }

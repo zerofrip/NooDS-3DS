@@ -231,6 +231,7 @@ int main() {
         }
         Jit::mutation = 0;
         fails += (caught != 2);
+        fails += Jit::selfTestLoops(&core->interpreter[0], g_jitTest / 10, 4242, g_log) != 0;
         logf("jit selftest result: %s (mutations detected %d of 2, %.1f s)\n", fails == 0 ? "PASS" : "FAIL", caught, (svcGetSystemTick() - t) / (double)SYSCLOCK_ARM11);
         if (g_log) fflush(g_log);
         std::vector<std::string> lines = { std::string("JIT opcode test: ") + (fails == 0 ? "PASS" : "FAIL"), "See sdmc:/noods/log.txt", "Press START." };

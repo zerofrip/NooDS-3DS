@@ -53,6 +53,7 @@ struct JitCtx {
     uint32_t flags;   // guest CPSR in, host CPSR (NZCV) out
     uint32_t next;    // address of the next guest instruction at exit
     uint32_t cost;    // cycle units of the executed instructions
+    uint32_t budget;  // units the block may execute (a self-loop repeats while cost + maximum block cost <= budget)
 };
 
 class Jit {
@@ -70,6 +71,9 @@ public:
     // Opcode test of design 3.1: random translatable instructions and states, translated single-instruction block
     // against the interpreter. Returns the number of mismatches; writes a summary and the first mismatches to `log`.
     static int selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log);
+    // Loop test: a three-instruction self-loop in main RAM run by Interpreter::runSlice with Settings::jit 1 and 2 from the
+    // same state and budget; compares registers, CPSR, cycles and R15
+    static int selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log);
 
     // Classification shared by the translator and the tests: 0 = not translatable, else the kind; `cost` is the ARM9 cost
     // when executed (a failed condition costs 1)
@@ -84,6 +88,6 @@ private:
     Entry *lookup(Interpreter *cpu, uint32_t addr);
     static void compileCalls(Interpreter *cpu, uint32_t addr, Entry *e);
     static void translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *e);
-    static void execute(Interpreter *cpu, Entry *e);
+    static void execute(Interpreter *cpu, Entry *e, uint32_t budget);
     static bool endsBlock(uint32_t op);
 };
