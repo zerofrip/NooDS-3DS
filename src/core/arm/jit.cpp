@@ -189,9 +189,6 @@ int Jit::classify(uint32_t op, int &cost) {
         uint32_t opc = (op >> 21) & 0xF;
         bool s = op & BIT(20);
         if (opc >= 8 && opc <= 11 && !s) return K_NONE;   // MRS, MSR, BX and other miscellaneous instructions
-        // RSCS stays interpreted: the interpreter keeps the old C and V bits ORed into the new ones (it clears only N and Z),
-        // which the host instruction does not reproduce (found by the opcode test, 2026-11-30)
-        if (opc == 7 && s) return K_NONE;
         kind = K_DP;
         cost = (!imm && (op & BIT(4))) ? 2 : 1;
         if (opc < 8 || opc > 11) regs[n++] = (op >> 12) & 0xF;   // Rd (not for TST, TEQ, CMP, CMN)
