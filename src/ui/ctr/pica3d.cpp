@@ -270,6 +270,14 @@ namespace {
                 if (p.alpha == 0) { st.wireframe++; continue; }      // wireframe: not drawn (counted)
                 TexEntry *te = nullptr;
                 if (p.textureFmt && p.sizeS >= 8 && p.sizeT >= 8) { te = texture(f.renderer, p); st.textured++; }
+                if (te && Settings::dump3DFull == 4 && (int)p.textureAddr == Settings::dumpTexAddr && f.renderer->dumpDue()) {
+                    // Debug: the cached decode (Morton-ordered RGBA8) used for this frame
+                    static uint32_t dumped = 0;
+                    if (dumped != frameCounter) {
+                        dumped = frameCounter;
+                        if (FILE *df = fopen("sdmc:/noods/texcache.bin", "wb")) { fwrite(te->tex.data, 4, p.sizeS * p.sizeT, df); fclose(df); }
+                    }
+                }
                 uint32_t wrap = GPU_TEXTURE_WRAP_S(p.repeatS ? (p.flipS ? GPU_MIRRORED_REPEAT : GPU_REPEAT) : GPU_CLAMP_TO_EDGE) |
                                 GPU_TEXTURE_WRAP_T(p.repeatT ? (p.flipT ? GPU_MIRRORED_REPEAT : GPU_REPEAT) : GPU_CLAMP_TO_EDGE);
                 if (p.wBuffer) st.wbuffer++;
@@ -293,14 +301,18 @@ namespace {
                     const Vertex *tri[3] = { v[0], v[k], v[k + 1] };
                     for (int j = 0; j < 3; j++) {
                         const Vertex *s = tri[j];
-                        float w = (float)s->w;
+                        // Clip w is the DS w scaled by 2^-12 (x, y and z-buffer z with it, so the projection and the perspective
+                        // weights are unchanged): DS w reaches 2^24, and with it the PICA dropped pixels in ragged patches of large
+                        // far polygons (SM64DS state of 2026-12-01, P1 and P3; not a depth-test effect). W-buffer z = -w / 2^24 is
+                        // taken without the divide, so it keeps the unscaled w; it stays inside [-w', 0] because 2^-24 <= 2^-12
+                        float w = (float)s->w * (1.0f / 4096.0f);
                         VtxTc &oc = tbuf[nv];
                         Vtx &o = vbuf[nv++];
                         o.x = (s->x / 256.0f - 1.0f) * w;
                         o.y = (1.0f - s->y / 192.0f) * w;
                         // Z polygons: z_ndc = -d (screen-linear, F5); W-buffer polygons (design 4, T2): the PICA's W-buffer mode takes the
                         // depth from clip z without the divide, interpolated perspective-correctly, so clip z = -w / 2^24 gives NooDS's order
-                        if (p.wBuffer) o.z = -w / 16777216.0f;
+                        if (p.wBuffer) o.z = -(float)s->w / 16777216.0f;
                         else o.z = (Pica3D::debug & 4) ? -0.5f * w : -((float)(uint32_t)s->z / 16777216.0f) * w;
                         o.w = w;
                         o.r = ((s->color >> 0) & 0x3F) / 63.0f;
@@ -329,12 +341,13 @@ namespace {
 
         Pica3D::stage = 120;
         C3D_FrameBegin(0);
-        // Clear: the DS clear colour and alpha (RGB5, alpha 5), depth, stencil = "stored alpha non-zero" (design 5)
+        // Clear: the DS clear colour and alpha (RGB5, alpha 5), depth, stencil. Stencil: bit 7 "stored alpha non-zero" (design 5),
+        // bits 0-6 the ID + 1 of the translucent polygon that wrote the pixel (0: none); the stencil is 0 exactly when bit 7 is 0
         uint32_t cc = f.clearColor;
         uint32_t ca = (cc >> 16) & 0x1F;
         uint32_t clr = (rgb5To8(cc & 0x1F) << 24) | (rgb5To8((cc >> 5) & 0x1F) << 16) | (rgb5To8((cc >> 10) & 0x1F) << 8) | rgb5To8(ca);
         uint32_t cd = (f.clearDepth == 0x7FFF) ? 0xFFFFFF : ((uint32_t)f.clearDepth << 9);
-        C3D_RenderTargetClear(tg, C3D_CLEAR_ALL, clr, cd | ((ca ? 1u : 0u) << 24));
+        C3D_RenderTargetClear(tg, C3D_CLEAR_ALL, clr, cd | ((ca ? 0x80u : 0u) << 24));
         C3D_FrameDrawOn(tg);
         C3D_SetViewport(0, 0, RTW, RTH);
 
@@ -372,7 +385,7 @@ namespace {
             setTexEnv(bt.tex != nullptr, bt.mode, highlight);   // smaller depth is nearer (F5); depth-equal approximated (TEST T3)
             if (!bt.translucent) {
                 C3D_DepthTest(true, df, GPU_WRITE_ALL);
-                C3D_StencilTest(true, GPU_ALWAYS, 1, 0xFF, 0xFF);
+                C3D_StencilTest(true, GPU_ALWAYS, 0x80, 0xFF, 0xFF);   // opaque: alpha non-zero, no translucent ID
                 C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
                 C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
                 C3D_DrawArrays(GPU_TRIANGLES, bt.first, bt.count);
@@ -381,17 +394,20 @@ namespace {
             else {
                 GPU_WRITEMASK wm = bt.newDepth ? GPU_WRITE_ALL : GPU_WRITE_COLOR;
                 C3D_DepthTest(true, df, wm);
-                // Draw A: over stored alpha non-zero: blend (colour by source alpha, alpha = max) or replace
-                C3D_StencilTest(true, GPU_EQUAL, 1, 0xFF, 0x00);
-                C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP);
+                // DS rule: a translucent pixel is not drawn where the stored pixel came from a translucent polygon with the same ID
+                // (no double blending inside one translucent mesh); the stencil keeps that ID (SM64DS state of 2026-12-01, ID 22)
+                uint32_t tag = 0x80 | ((bt.id & 0x3F) + 1);
+                // Draw B: over stored alpha 0 (stencil 0): replace; INVERT under the write mask sets the stencil to the tag
+                C3D_StencilTest(true, GPU_EQUAL, 0, 0xFF, tag);
+                C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_INVERT);
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+                C3D_DrawArrays(GPU_TRIANGLES, bt.first, bt.count);
+                // Draw A: over stored alpha non-zero from another ID: blend (colour by source alpha, alpha = max) or replace;
+                // the pixels Draw B wrote now carry the tag and fail here, the ones it rejected fail the same depth and alpha tests
+                C3D_StencilTest(true, GPU_NOTEQUAL, tag, 0xFF, 0xFF);
+                C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
                 if (blend) C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_MAX, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE);
                 else C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
-                C3D_DrawArrays(GPU_TRIANGLES, bt.first, bt.count);
-                // Draw B: over stored alpha 0: replace, mark the stencil
-                // (REPLACE would write the test reference 0, so the stencil is incremented: 0 -> 1)
-                C3D_StencilTest(true, GPU_EQUAL, 0, 0xFF, 0xFF);
-                C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_INCR);
-                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
                 C3D_DrawArrays(GPU_TRIANGLES, bt.first, bt.count);
                 st.drawCalls += 2;
             }
