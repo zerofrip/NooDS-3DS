@@ -747,7 +747,7 @@ void Gpu::writePowCnt1(uint16_t mask, uint16_t value) {
     powCnt1 = (powCnt1 & ~mask) | (value & mask);
 }
 
-bool Gpu::getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *top3D) {
+bool Gpu::getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *top3D, uint32_t *texOrder) {
     if (!ready.load())
         return false;
     mutex.lock();
@@ -759,6 +759,7 @@ bool Gpu::getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *
         uint32_t v = buffers.framebuffer[i];
         rgb8[i] = rgb6ToRgb8(v);
         mask3D[i] = (v >> 26) & 1;
+        if (texOrder) texOrder[i] = __builtin_bswap32(rgb8[i]);
     }
     *id3D = buffers.id3D;
     *top3D = buffers.top3D;

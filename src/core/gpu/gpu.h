@@ -41,7 +41,8 @@ public:
     bool getFrame(uint32_t *out, bool gbaCrop);
     // Native composited frame (256 x 384, RGB8), per pixel 1 where the composited pixel came from the 3D layer, the backend id of the 3D
     // image and the screen it belongs to (true: top). Returns false when no frame is queued.
-    bool getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *top3D);
+    // texOrder (optional): the same pixels byte-swapped (0xRRGGBBAA words, the PICA RGBA8 texel order) for a GPU upload
+    bool getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *top3D, uint32_t *texOrder = nullptr);
     void invalidate3D() { dirty3D |= BIT(0); }
 
     void gbaScanline240();

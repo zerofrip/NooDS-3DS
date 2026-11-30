@@ -70,6 +70,7 @@ void picaStandaloneProbe(FILE *log, const char *tag);
 static int g_renderer3d = 1;   // options.txt renderer3d=0: software 3D instead of the PICA200 (docs/PICA3D_M3_DESIGN.md; default since 2026-11-30)
 static int g_thread2D = 1;     // options.txt thread2d=0: the 2D scanlines on the main thread instead of core 2 of a New 3DS (default 1 since 2026-11-30)
 static int g_vsync = 0;        // options.txt vsync=1: wait for V-blank before each display frame
+static int g_gpuUpload = 1;   // options.txt gpuupload=0: the CPU swizzle for the screen textures instead of the transfer engine
 static int g_gpuMerge = 1;   // options.txt merge=0: the CPU alpha pass instead of the GPU merge (mask texture + alpha test; 1.8 ms against 10.3 ms on the console)
 static char g_rom[256] = "";   // options.txt rom=<path>: load this ROM without the chooser (automated tests)
 static int g_exitAfter = 0;    // options.txt exitafter=<s>: leave the app after this many seconds (automated tests)
@@ -89,6 +90,7 @@ static void readOptions() {
         else if (sscanf(line, "thread2d=%d", &v) == 1) g_thread2D = v;
         else if (sscanf(line, "vsync=%d", &v) == 1) g_vsync = v;
         else if (sscanf(line, "merge=%d", &v) == 1) g_gpuMerge = v;
+        else if (sscanf(line, "gpuupload=%d", &v) == 1) g_gpuUpload = v;
         else if (sscanf(line, "p3ddebug=%d", &v) == 1) Pica3D::debug = v;
         else if (sscanf(line, "p3dprobe=%d", &v) == 1) g_p3dProbe = v;
         else if (sscanf(line, "dump3d=%d", &v) == 1) { Settings::dump3DFrame = v; Settings::dump3DPath = "sdmc:/noods/dump3d.bin"; }
@@ -283,6 +285,7 @@ int main() {
         C2D_Fini(); C3D_Fini(); gfxExit();
         return 0;
     }
+    static uint32_t *frameLin = (uint32_t *)linearAlloc(256 * 192 * 2 * 4);   // byte-swapped frame for the GPU upload
     static uint8_t mask3D[256 * 192 * 2];
     uint32_t id3D = 0;
     bool top3D = true;
@@ -321,6 +324,7 @@ int main() {
     C3D_Tex tex[2];
     for (int i = 0; i < 2; i++) {
         C3D_TexInit(&tex[i], 256, 256, GPU_RGBA8);
+        memset(tex[i].data, 0, 256 * 256 * 4);
         memset(tex[i].data, 0, 256 * 256 * 4);
         C3D_TexSetFilter(&tex[i], GPU_LINEAR, GPU_NEAREST);
         C3D_TexSetWrap(&tex[i], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
@@ -377,7 +381,8 @@ int main() {
         bool gotFrame = false;
         for (int guard = 0; guard < 200000 && !gotFrame; guard++) {
             core->runCore();
-            gotFrame = Settings::renderer3D ? core->gpu.getFrameNative(frame, mask3D, &id3D, &top3D) : core->gpu.getFrame(frame, false);
+            gotFrame = Settings::renderer3D ? core->gpu.getFrameNative(frame, mask3D, &id3D, &top3D, g_gpuUpload ? frameLin : nullptr)
+                                            : core->gpu.getFrame(frame, false);
         }
         uint64_t tc1 = svcGetSystemTick();
         coreTicks += tc1 - tc0;
@@ -386,8 +391,18 @@ int main() {
             uint32_t ht = quickHash(&frame[0]), hb = quickHash(&frame[256 * 192]);
             if (ht != lastTop) { updTop++; lastTop = ht; }
             if (hb != lastBot) { updBot++; lastBot = hb; }
-            uploadScreen(&tex[0], &frame[0]);
-            uploadScreen(&tex[1], &frame[256 * 192]);
+            if (Settings::renderer3D && g_gpuUpload) {
+                // The transfer engine tiles the linear byte-swapped copy into the textures (rows 0..191 of 256 x 256)
+                GSPGPU_FlushDataCache(frameLin, 256 * 192 * 2 * 4);
+                for (int sc = 0; sc < 2; sc++)
+                    C3D_SyncDisplayTransfer(&frameLin[sc * 256 * 192], GX_BUFFER_DIM(256, 192), (u32 *)tex[sc].data, GX_BUFFER_DIM(256, 192),
+                        GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+                        GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+            }
+            else {
+                uploadScreen(&tex[0], &frame[0]);
+                uploadScreen(&tex[1], &frame[256 * 192]);
+            }
         }
         uint64_t tc2 = svcGetSystemTick();
         uploadTicks += tc2 - tc1;
