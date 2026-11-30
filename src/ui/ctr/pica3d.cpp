@@ -376,12 +376,14 @@ namespace {
             }
         }
         Pica3D::stage = 140;
-        // Transfer the target (tiled) to the linear buffer
-        C3D_SyncDisplayTransfer((u32 *)rt->frameBuf.colorBuf, GX_BUFFER_DIM(RTW, RTH), (u32 *)lin, GX_BUFFER_DIM(RTW, RTH),
+        // Transfer the target (tiled) to the linear buffer. The draw commands are split off with GX_CMDLIST_FLUSH first:
+        // C3D_SyncDisplayTransfer splits without flushing the command list, and C3D_FrameEnd(GX_CMDLIST_FLUSH) does not flush
+        // the linear heap, so the GPU could read stale commands (the random console GPU hangs of 2026-11-30)
+        C3D_FrameSplit(GX_CMDLIST_FLUSH); C3D_SyncDisplayTransfer((u32 *)rt->frameBuf.colorBuf, GX_BUFFER_DIM(RTW, RTH), (u32 *)lin, GX_BUFFER_DIM(RTW, RTH),
             GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
             GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
         // Tiled copy into the texture used by the display merge (rows 0..383 of the 512 x 512 texture)
-        C3D_SyncDisplayTransfer((u32 *)rt->frameBuf.colorBuf, GX_BUFFER_DIM(RTW, RTH), (u32 *)copies[id - 1].data, GX_BUFFER_DIM(RTW, RTH),
+        C3D_FrameSplit(GX_CMDLIST_FLUSH); C3D_SyncDisplayTransfer((u32 *)rt->frameBuf.colorBuf, GX_BUFFER_DIM(RTW, RTH), (u32 *)copies[id - 1].data, GX_BUFFER_DIM(RTW, RTH),
             GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
             GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
         Pica3D::stage = 150;
@@ -596,7 +598,7 @@ int Pica3D::probe(FILE *log) {
         if (step >= 4) { C3D_TexBind(0, &dummy.tex); setTexEnv(true, 0, false); }
         if (step >= 6) { C3D_TexBind(1, &toonTex); setTexEnv(true, 2, true); }
         C3D_DrawArrays(GPU_TRIANGLES, 0, 3);
-        if (step >= 2) C3D_SyncDisplayTransfer((u32 *)rt->frameBuf.colorBuf, GX_BUFFER_DIM(RTW, RTH), (u32 *)lin, GX_BUFFER_DIM(RTW, RTH),
+        if (step >= 2) C3D_FrameSplit(GX_CMDLIST_FLUSH); C3D_SyncDisplayTransfer((u32 *)rt->frameBuf.colorBuf, GX_BUFFER_DIM(RTW, RTH), (u32 *)lin, GX_BUFFER_DIM(RTW, RTH),
             GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
             GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
         C3D_FrameEnd(GX_CMDLIST_FLUSH);

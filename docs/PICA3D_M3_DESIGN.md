@@ -185,7 +185,24 @@ struct Render3DBackend {
 - If the conversion or the transfer exceeds the budget, the native samples can come from a second `GX_DisplayTransfer` with 2×2 downscaling into
   a 256×192 buffer (that averages instead of sampling; 9.3 decides whether it is acceptable).
 
-## 12. Review log
+## 12. Implementation status (2026-11-30)
+- Done: interfaces (2), geometry and depth with the Z path for all polygons (W-buffer polygons use the fallback `Z = -dw * w`; T2 not run),
+  passes, stencil rule, alpha discard (5), textures with the cache and all environments (6), readback and the native samples (7), the display
+  merge, `dump3d`. Deviations from 7 (CHOICE after console GPU hangs): one ordinary 512 × 384 render target instead of two texture targets; the
+  transfer engine writes the linear buffer and a tiled copy in normal memory; the merge sets that copy's alpha on the CPU (255 where F4's rule
+  shows the high-resolution sub-pixel) and draws it with citro2d instead of a two-texture shader; position and texture coordinates in two vertex
+  buffers (32 + 8 bytes).
+- Console GPU hangs (random step, no recovery but a reboot): the cause was the command list before `C3D_SyncDisplayTransfer` reaching the GPU
+  unflushed (`C3D_FrameEnd(GX_CMDLIST_FLUSH)` skips the linear-heap flush, and the transfer's own split does not flush); fixed by
+  `C3D_FrameSplit(GX_CMDLIST_FLUSH)` before each transfer. A standalone probe (`hwtest-staging/picaprobe`, the devkitPro textured_cube sample plus
+  the backend's pieces) passed every stage on the console, also inside the NooDS process before and after the core was created.
+- Results: Azahar, Textured_Cube frame 100: coverage equal to the software renderer (8,464 of 8,464 pixels), colour difference above 4 in 1.25 %
+  of the covered pixels (7.3 % of the cube's pixels); SM64DS frame 200: 735 of 755 3D pixels in both, 0.27 % colour difference. Console: CPU traces
+  equal to the software renderer's (9.1) for 422 frames of Textured_Cube and 600 frames of SM64DS; SM64DS demo scene: 3D 10.6 ms per frame (101 ms
+  before), 9.2 frames per second (5.0 before); 2D (27.9 ms per frame) is now the largest cost.
+- Open: T1-T5 (`gx3dtests`), W-buffer mode (T2), 9.3/9.4 on the console, 9.2 decoder unit test, fog/shadow/edge marking (M3c).
+
+## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
 highlight colours, W-buffer clip z, queue length, shadow scope, line numbers), revision 3 FAIL (pass-2 batches across polygon IDs), revision 4 FAIL

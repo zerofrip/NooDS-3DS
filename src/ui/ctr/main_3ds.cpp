@@ -66,6 +66,7 @@ static int g_trace = 0;
 static int g_input = 1;
 static int g_jitTest = 0;
 static int g_p3dProbe = 0;
+void picaStandaloneProbe(FILE *log, const char *tag);
 static int g_renderer3d = 0;  // options.txt renderer3d=1: the DS 3D layer on the PICA200 (docs/PICA3D_M3_DESIGN.md)
 static char g_rom[256] = "";   // options.txt rom=<path>: load this ROM without the chooser (automated tests)
 static int g_exitAfter = 0;    // options.txt exitafter=<s>: leave the app after this many seconds (automated tests)  // options.txt jittest=N: run the JIT opcode test with N cases after loading, then exit (mut=K selects a mutation)   // options.txt input=0: no keys or touches reach the core (reproducible traces)
@@ -217,6 +218,7 @@ int main() {
     if (rom.empty()) { C2D_Fini(); C3D_Fini(); gfxExit(); return 0; }
     logf("rom %s\n", rom.c_str());
 
+    if (g_p3dProbe == 2) picaStandaloneProbe(g_log, "before core");
     Settings::directBoot = 1;
     Settings::fpsLimiter = 0;
     Settings::threaded2D = 0;
@@ -256,6 +258,13 @@ int main() {
     }
 
     if (Settings::renderer3D) core->gpu3DRenderer.setBackend(Pica3D::backend());
+    if (g_p3dProbe == 2) {
+        // the standalone probe after the core exists (it ran before the core as well, see below)
+        picaStandaloneProbe(g_log, "after core");
+        if (g_log) fclose(g_log);
+        C2D_Fini(); C3D_Fini(); gfxExit();
+        return 0;
+    }
     if (g_p3dProbe && Settings::renderer3D) {
         int steps = Pica3D::probe(g_log);
         logf("probe result: %d of 8 steps completed\n", steps);
