@@ -42,6 +42,7 @@ public:
     bool saveState();
     void writeState(FILE *file);   // the state to an open stream (a frontend can buffer it and write the file itself)
     bool loadState();
+    bool readState(FILE *file);   // the state from an open stream; false (nothing loaded) if the header does not match
     static void (*trace)(int step, long pos);   // debug: called after each component is loaded
 
     template <typename T> static void writeFifo(std::deque<T> &fifo, FILE *file);

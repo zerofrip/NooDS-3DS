@@ -71,12 +71,15 @@ static int g_renderer3d = 1;   // options.txt renderer3d=0: software 3D instead 
 static int g_thread2D = 1;     // options.txt thread2d=0: the 2D scanlines on the main thread instead of core 2 of a New 3DS (default 1 since 2026-11-30)
 static int g_vsync = 0;        // options.txt vsync=1: wait for V-blank before each display frame
 static int g_gpuUpload = 1;   // options.txt gpuupload=0: the CPU swizzle for the screen textures instead of the transfer engine
-// ZR cycles a diagnostic view of the 3D layer on the console (owner A/B test of the 3D noise report, 2026-11-30):
-// 0 normal, 1 V-blank wait, 2 CPU merge, 3 native 3D only (no high-resolution image), 4 high-resolution image without filtering
+// options.txt view=N: a diagnostic view of the 3D layer (owner A/B test of the 3D noise report, 2026-11-30; ZR cycled it
+// until 2026-12-01): 0 normal, 1 V-blank wait, 2 CPU merge, 3 native 3D only (no high-resolution image), 4 high-resolution
+// image without filtering
 static int g_view = 0;
-// ZL writes a save state to sdmc:/noods/state.bin (a console scene for the PC comparison); options.txt state=1 loads it at start
+// ZL writes a save state to sdmc:/noods/state.bin (a console scene for the PC comparison), ZR loads it again;
+// options.txt state=1 loads it at start
 static int g_loadState = 0;
 static int g_stateAt = 0;   // options.txt stateat=N: save the state as ZL does at displayed frame N (automated tests)
+static int g_loadAt = 0;    // options.txt loadat=N: load the state as ZR does at displayed frame N (automated tests)
 static char g_note[32] = "";
 static uint64_t g_noteUntil = 0;
 static const char *const kViewName[5] = { "", "  [1 vsync]", "  [2 cpu merge]", "  [3 native 3D]", "  [4 nearest]" };
@@ -101,6 +104,7 @@ static void readOptions() {
         else if (sscanf(line, "merge=%d", &v) == 1) g_gpuMerge = v;
         else if (sscanf(line, "state=%d", &v) == 1) g_loadState = v;
         else if (sscanf(line, "stateat=%d", &v) == 1) g_stateAt = v;
+        else if (sscanf(line, "loadat=%d", &v) == 1) g_loadAt = v;
         else if (sscanf(line, "view=%d", &v) == 1) g_view = (v >= 0 && v < 5) ? v : 0;
         else if (sscanf(line, "gpuupload=%d", &v) == 1) g_gpuUpload = v;
         else if (sscanf(line, "p3ddebug=%d", &v) == 1) Pica3D::debug = v;
@@ -227,6 +231,39 @@ static bool writeFileFast(const char *path, const char *data, size_t len) {
     return ok;
 }
 
+// Reads a whole file from the SD card through FS:USER (the counterpart of writeFileFast); the caller frees the buffer
+static char *readFileFast(const char *path, size_t *len) {
+    Handle h;
+    if (R_FAILED(FSUSER_OpenFileDirectly(&h, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""), fsMakePath(PATH_ASCII, path),
+                                         FS_OPEN_READ, 0))) return nullptr;
+    u64 size = 0;
+    char *data = nullptr;
+    if (R_SUCCEEDED(FSFILE_GetSize(h, &size)) && size > 0 && size < (64u << 20) && (data = (char *)malloc(size))) {
+        for (u64 off = 0; off < size; ) {
+            u32 n = (u32)std::min<u64>(size - off, 1 << 20), done = 0;
+            if (R_FAILED(FSFILE_Read(h, &done, off, data + off, n)) || done != n) { free(data); data = nullptr; break; }
+            off += n;
+        }
+    }
+    FSFILE_Close(h);
+    if (data) *len = (size_t)size;
+    return data;
+}
+
+// Loads sdmc:/noods/state.bin into the core (ZR, options.txt state=1): "ok", "no state" or "failed" (wrong header or size)
+static const char *loadStateFast(Core *core) {
+    size_t len = 0;
+    char *buf = readFileFast("/noods/state.bin", &len);
+    if (!buf) return "no state";
+    bool ok = false;
+    if (FILE *mf = fmemopen(buf, len, "rb")) {
+        ok = core->saveStates.readState(mf);
+        fclose(mf);
+    }
+    free(buf);
+    return ok ? "ok" : "failed";
+}
+
 static void watchdog(void *) {
     uint32_t last = g_beat, still = 0;
     while (g_wdRun) {
@@ -304,10 +341,9 @@ int main() {
 
     if (Settings::renderer3D) core->gpu3DRenderer.setBackend(Pica3D::backend());
     if (g_loadState) {
-        core->saveStates.setPath("sdmc:/noods/state.bin", false);
         SaveStates::trace = [](int step, long pos) { logf("state step %d at %ld\n", step, pos); if (g_log) fflush(g_log); };
         logf("state load: start\n"); if (g_log) fflush(g_log);
-        logf("state load: %s\n", core->saveStates.loadState() ? "ok" : "failed");
+        logf("state load: %s\n", loadStateFast(core));
     }
     if (g_p3dProbe == 2) {
         // the standalone probe after the core exists (it ran before the core as well, see below)
@@ -391,7 +427,6 @@ int main() {
         if (g_log) fflush(g_log);
         hidScanInput();
         uint32_t held = hidKeysHeld();
-        if (hidKeysDown() & KEY_ZR) { g_view = (g_view + 1) % 5; logf("view %d\n", g_view); }
         if ((hidKeysDown() & KEY_ZL) || (g_stateAt && totalFrames == g_stateAt && !(g_stateAt = 0))) {
             g_wdPause = true;
             SaveStates::trace = [](int step, long pos) {
@@ -412,6 +447,16 @@ int main() {
             logf("state save took %.0f ms\n", (svcGetSystemTick() - ts) / (double)(SYSCLOCK_ARM11 / 1000));
             logf("state save: %s\n", ok ? "ok" : "failed");
             snprintf(g_note, sizeof g_note, ok ? "  state saved" : "  state save failed");
+            g_noteUntil = svcGetSystemTick() + 3ULL * SYSCLOCK_ARM11;
+        }
+        else if ((hidKeysDown() & KEY_ZR) || (g_loadAt && totalFrames == g_loadAt && !(g_loadAt = 0))) {
+            g_wdPause = true;
+            SaveStates::trace = nullptr;
+            uint64_t ts = svcGetSystemTick();
+            const char *res = loadStateFast(core);
+            g_wdPause = false;
+            logf("state load took %.0f ms: %s\n", (svcGetSystemTick() - ts) / (double)(SYSCLOCK_ARM11 / 1000), res);
+            snprintf(g_note, sizeof g_note, "  state load: %s", res);
             g_noteUntil = svcGetSystemTick() + 3ULL * SYSCLOCK_ARM11;
         }
         if (g_exitAfter && svcGetSystemTick() - t0 > (uint64_t)g_exitAfter * SYSCLOCK_ARM11) break;

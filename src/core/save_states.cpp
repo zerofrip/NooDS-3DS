@@ -130,10 +130,22 @@ void SaveStates::writeState(FILE *file) {
 }
 
 bool SaveStates::loadState() {
-    // Open the state file and read past the header
+    // Open the state file and read the state
     FILE *file = openFile("rb");
     if (!file) return false;
-    fseek(file, 8, SEEK_SET);
+    bool ok = readState(file);
+    fclose(file);
+    return ok;
+}
+
+bool SaveStates::readState(FILE *file) {
+    // Check the header; nothing is loaded from a stream with another tag or version
+    uint8_t tag[4];
+    uint32_t version;
+    if (fread(tag, sizeof(uint8_t), 4, file) != 4 || fread(&version, sizeof(uint32_t), 1, file) != 1) return false;
+    for (int i = 0; i < 4; i++)
+        if (tag[i] != stateTag[i]) return false;
+    if (version != stateVersion) return false;
 
     // Load the state of every component (trace: the file position after each one, for states moved between hosts)
     int step = 0;
@@ -169,6 +181,5 @@ bool SaveStates::loadState() {
     core->timers[0].loadState(file); t();
     core->timers[1].loadState(file); t();
     core->wifi.loadState(file); t();
-    fclose(file);
     return true;
 }
