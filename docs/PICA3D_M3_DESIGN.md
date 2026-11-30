@@ -1,0 +1,193 @@
+# M3: DS 3D on the PICA200 (design, approach A, revision 5)
+
+Status: DESIGN. Approach A approved by the owner (2026-11-30): the PICA200 renders the DS 3D layer at twice the DS resolution; NooDS's 2D engine
+keeps compositing in software from native-resolution samples of that output; the final image uses the high-resolution 3D wherever NooDS's own
+high-resolution rule would. Approach B (2D compositing on the GPU) is a later milestone, not designed here.
+Labels: FACT (read in this repository's source with file:line, or measured), INFERENCE (reasoned, to be measured where stated), CHOICE (a decision),
+TEST (decided by a test listed in section 9 before code relies on it). Line numbers refer to commit 2353857.
+
+## 1. Facts
+- F1 Profile (console, `sliceprof=1`, SM64DS demo scene 100 s after boot): per frame 101 ms software 3D, 29.5 ms 2D, about 30 ms in both CPUs'
+  slices; 5.0 frames per second (`docs/JIT_M1_DESIGN.md`, M1d entry).
+- F2 Frame data (`gpu_3d.cpp:403-450` `swapBuffers`, `:377-401` `processVertices`): at V-blank after `SWAP_BUFFERS` the polygons and vertices of a
+  frame are frozen in `polygonsOut[polygonCountOut]`, `verticesOut[vertexCountOut]` (double-buffered, replaced at the next swap). After
+  `processVertices` with `Settings::highRes3D = 1`: `x` 0..511 (`(x_clip + w) * 2vw / 2w + 2vx`, 10-bit mask), `y` 0..383 from the top (`(-y_clip + w)`,
+  9-bit mask), `z` 24-bit depth `(((z << 14) / w) + 0x3FFF) << 9` (smaller is nearer, see F5), `w` the clip w; `s, t` signed 12.4 texel coordinates;
+  `color` RGB6 (`gpu_3d_renderer.cpp:855-859` reads 6-bit fields). Polygons have 3..10 vertices after clipping; culling is done in the geometry
+  stage (`gpu_3d.cpp:545-549`), so every output polygon is drawn. `crossed` quads have vertices 2 and 3 swapped (`gpu_3d_renderer.cpp:613`).
+- F3 Buffer words (`gpu_3d_renderer.cpp:220-231, 1129, 1136`): every pixel of the 3D buffer is `BIT(26) | RGB6 | A6 << 18`, including the clear
+  colour (clear alpha may be 0). The 2D engine draws a 3D pixel into BG0 only where its alpha is non-zero (`gpu_2d.cpp:489-498`), sampling
+  `getLine(line)[x << highRes3D]`; `getLine(line)` with high resolution returns buffer row `2 * line` of a 512-wide layout (`gpu_3d_renderer.cpp:74-113`).
+  Display capture reads `getLine` the same way (`gpu.cpp:391-396, 425-438`).
+- F4 High-resolution output rule (`gpu.cpp:150-170, 530-534`): with `highRes3D`, each frame keeps a copy of the 512×384 3D buffer; in the output,
+  each composited native pixel that has bit 26 is replaced per high-resolution sub-pixel by the 3D buffer's sub-pixel if that sub-pixel's alpha is
+  non-zero, else by the composited native pixel; other pixels are doubled. The 3D belongs to engine A's screen (`buffers.top3D = powCnt1 & BIT(15)`).
+- F5 Pixel rules of the software renderer (`gpu_3d_renderer.cpp:217-255, 933-1150`):
+  - Order: per scanline, polygons with `alpha < 63` or texture format 1 (A3I5) or 6 (A5I3) are deferred and drawn after the others, both in
+    submission order (no sorting; the swap's sort bit is not read).
+  - Depth: pass if `stored > depth` (smaller is nearer); `depthTestEqual`: pass if `|stored - depth| <= 0x200` (Z) or `0xFF` (W). Z is interpolated
+    linearly in screen space (`:968`); W-buffer depth is the perspective-interpolated `w >> wShift`, shifted back (`:959-966`); margin `:974`.
+  - A pixel whose final alpha is 0 is never written (`:1107-1109`). There is no alpha test on `DISP3DCNT` bit 2 (bit 2 is not read in the file).
+  - Final alpha 63: written as opaque (colour, depth, attributes). Otherwise translucent: written only if the stored pixel is not translucent or
+    has a different polygon ID; with blending (`DISP3DCNT` bit 3) and stored alpha non-zero the colour is `stored + (src - stored) * a / 63` and the
+    alpha is `max(src, stored)` (`interpolateColor`, `:395-402`), else the source replaces it; depth is written only with `transNewDepth`.
+  - Wireframe: polygon alpha 0 draws only edges (`:933-935`), with alpha 63; opaque writes `:1112-1133`, translucent writes `:1134-1148`.
+  - Texture blending formulas for modulate, decal, toon, highlight, shadow are at `:1046-1104` (6-bit maths).
+  - Post-processing per scanline: edge marking (polygon IDs and depth of neighbours), fog, anti-aliasing (`:256-351`).
+- F7 Polygon alpha is 6-bit: `POLYGON_ATTR` alpha `* 2`, plus 1 if non-zero (`gpu_3d.cpp:1279-1280`); 63 is opaque, 0 is wireframe.
+  The 2D engine blends with the 3D pixel's alpha (`gpu_2d.cpp:298`), so the read-back alpha matters as much as the colour.
+- F6 PICA facts from TWL-HD (console-verified there, `TWL-HD/docs/PHASE4_HARDWARE_FINDINGS.md`, `PHASE5A_V2_RENDERER_DESIGN.md`): clip-space vertices with a
+  pass-through shader work; a vertex layout must declare exactly the stride (a gap caused the Phase 4 failure); the depth convention had to be
+  re-derived by test; RGBA8 textures need Morton swizzling (`common/twlhd_pica_tex.c`). PICA texture sides are powers of two (8..1024).
+
+## 2. Interfaces
+```
+// src/core/gpu/gpu_3d_renderer.h (core, no 3DS code)
+struct Render3DFrame {                      // read-only view, valid during renderFrame()
+    const _Polygon *polygons; int polygonCount; const Vertex *vertices; int vertexCount;
+    uint16_t disp3DCnt; uint32_t clearColor; uint16_t clearDepth; const uint16_t *toonTable;
+    const uint16_t *edgeColor; uint32_t fogColor; uint16_t fogOffset; const uint8_t *fogTable;
+    uint8_t *(*getTexture)(void *ctx, uint32_t address);   // Gpu3DRenderer::getTexture/getPalette (3D texture slots of VRAM)
+    uint8_t *(*getPalette)(void *ctx, uint32_t address); void *ctx;
+};
+struct Render3DBackend {
+    // Renders the frame and writes the native samples into `out` (NooDS layout: word (2y) * 512 + 2x for y < 192, x < 256,
+    // format BIT(26) | RGB6 | A6 << 18); returns an id of the high-resolution image it kept for the display (0 = none)
+    uint32_t (*renderFrame)(void *user, const Render3DFrame &frame, uint32_t *out);
+    void *user;
+};
+// Gpu3DRenderer::setBackend(Render3DBackend *b); Settings::renderer3D: 0 software (default), 1 backend.
+```
+- With a backend, `drawScanline(0)` builds the view, calls `renderFrame` (one call per frame, on the emulation thread) and stores the returned id;
+  `drawScanline(line > 0)` does nothing; `getLine` returns the buffer rows the backend filled. CHOICE: the backend requires `threaded3D = 0`
+  (the ctr frontend already sets it; `main_3ds.cpp:198`).
+- `Gpu` keeps the id with the queued frame (`Buffers::id3D`, new) instead of copying a 512×384 buffer (`gpu.cpp:530-534` is skipped when a backend
+  is set), and a new accessor `Gpu::getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *top3D)` returns the native composited
+  frame (256×384), the bit-26 mask per pixel, the id and the 3D screen. The existing `getFrame` stays for the PC.
+- `Settings::highRes3D = 1` is set by the frontend with the backend (so F2's 512×384 coordinates are produced); the output merge of F4 is done on
+  the GPU (section 7), so the CPU merge in `getFrame` is not used.
+
+## 3. Timing
+- CHOICE: `renderFrame` runs synchronously at `drawScanline(0)`. INFERENCE: textures must be read after V-blank, when games have uploaded them
+  (on the DS, texture slots belong to the 3D engine during rendering and are written in V-blank); the 2D engine needs line 0 right then.
+- Inside `renderFrame` (ctr): `C3D_FrameBegin(C3D_FRAME_SYNCDRAW)`, `C3D_FrameDrawOn(target[id])`, draw, `C3D_FrameEnd(0)`, wait for the 3D engine
+  (`gspWaitForP3D`), `GX_DisplayTransfer` of the target to a linear buffer, wait (`gspWaitForPPF`), convert. The display frame of the frontend
+  (`main_3ds.cpp` loop) begins only after `runCore` returns, on the same thread, so the two never overlap (FACT: single-threaded loop, `main_3ds.cpp`).
+- Budget per frame (INFERENCE, each term measured in M3a with the `P_3D` timer split into stages): texture hashing and decoding (section 6) under
+  1 ms in steady state; vertex and draw-list building 0.1 µs per vertex (6144 vertices: 0.6 ms); draw calls after batching (section 5) about 2 µs
+  each, at most 200 in typical scenes (0.4 ms); GPU time for at most 2048 polygons at 512×384 under 4 ms; transfer under 1 ms; conversion of the
+  49,152 native samples (only these are needed, F3) about 0.3 ms; waiting is the GPU time. Target: at most 15 ms per frame for the SM64DS demo scene.
+
+## 4. Geometry and depth
+- Vertex layout (CHOICE, F6): `float4 position, float4 colour, float2 texcoord` = 40 bytes, three attributes, stride 40, no gap. The vertex shader
+  passes position, colour and texcoord0 through and computes texcoord1 for the toon lookup (section 5): `u1 = colour.r * 63/64 + 0.5/64`, `v1 = 0.5`.
+- Position (CHOICE): `X = (x / 256 - 1) * w`, `Y = (1 - y / 192) * w`, `Z = -d * w`, `W = w` with `d = z / 2^24` (Z-buffer) — the projection lands
+  on NooDS's own screen position; the clip region is the full target. Polygons are fans (`v0, vi, vi+1`) after uncrossing (F2).
+- Depth (TEST T1): PICA depth range set so `z_ndc = -d` (in [-1, 0]) maps monotonically; the depth function is chosen so smaller `d` wins
+  (`GPU_GREATER` or `GPU_LESS`, whichever T1 shows); the depth buffer is cleared to the DS clear depth (`clearDepth == 0x7FFF ? 2^24 - 1 : clearDepth << 9`).
+- W-buffer polygons (TEST T2): `dw = w / 2^24` (NooDS compares `w >> wShift << wShift`, i.e. `w` with low bits cleared; INFERENCE: the cleared bits
+  matter only for ties). CHOICE: the PICA's W-buffer mode for their batches with clip `Z = -dw`, `W = w` — INFERENCE (from the PICA's W-buffer
+  definition, the depth is taken from clip z without the divide, so the stored depth is `dw` interpolated perspective-correctly, which is F5's
+  order); scale 1 and offset 0 in the depth map, the same clear depth as Z polygons. T2 decides, trying both signs of the depth-map scale (citro3d's default
+  scale may be negative) before the fallback; if both fail, W polygons use the Z path with
+  `Z = -dw * w` (screen-linear) and the difference is counted.
+- Depth-equal (TEST T3): a depth bias of ±0x200 / 2^24 is not available as a range test on the PICA; CHOICE: `GPU_EQUAL` is not used; the polygon
+  is drawn with `GPU_GEQUAL`-or-`GPU_LEQUAL` (the wider of the two by T1) after the previous polygon at the same depth, plus a polygon offset of
+  0x200 / 2^24 toward the viewer; T3 measures the share of pixels that differ from F5 on a decal scene.
+- Texture coordinates: `u = s / 16 / sizeS`, `v = t / 16 / sizeT` (TEST T4 fixes the V orientation together with the texture upload row order);
+  nearest filtering; wrap repeat, mirrored repeat (`flip`), clamp.
+- Fill rule: the PICA's own; differences at polygon edges are measured by 9.3 (not fixed in M3).
+
+## 5. Shading, passes, batching
+- Colour: vertex RGB6 / 63; alpha = polygon alpha / 63 (F7; 0 → wireframe, section 8).
+- Alpha 0 discard: alpha test `GREATER 0` always on (F5: alpha-0 pixels are never written); no DS alpha test (F5).
+- Pass 1 (opaque list of F5): depth test, depth write on, no blending, stencil write 1.
+- Pass 2 (deferred list of F5), per batch two draws (stencil marks "stored alpha non-zero"; it is initialised to `clearAlpha != 0`, every write sets it):
+  draw A with stencil test `== 1`: blending if `DISP3DCNT` bit 3 (colour `src * a + dst * (1 - a)`, alpha `MAX(src, dst)`), else replace; then draw B
+  with stencil test `== 0`: replace, stencil write 1. A pass-2 batch never spans two polygon IDs (the ID is part of its state key, below), so the
+  A/B pair runs per ID in submission order and a later polygon with another ID is blended over an earlier one as F5 requires. This reproduces
+  F5's "stored alpha 0 → source replaces" (draw A first, so B never blends over its own pixels). Depth write in pass 2 = `transNewDepth`. Deviations (counted, section 8): the same-polygon-ID rule for translucent pixels; texels
+  of alpha 63 inside deferred polygons follow the translucent depth rule instead of F5's opaque rule.
+- Toon table (CHOICE): uploaded each frame it changes as a 32×8 RGBA8 texture (32 entries, `rgba5ToRgba6` then 8-bit) on texture unit 1, nearest
+  filtering, clamp. F5 indexes it with the interpolated vertex red (`toonTable[(color & 0x3F) / 2]`, `gpu_3d_renderer.cpp:1067, 1090`), not with
+  a texel, so a lookup at texcoord1 (vertex shader, section 4: `r6 = 2k` and `2k + 1` both land inside texel k) reproduces it per pixel
+  (INFERENCE: the PICA interpolates `colour.r` in floating point where NooDS interpolates 9-bit integers; the index can differ by one at
+  boundaries).
+- Texture environment (CHOICE, F5 formulas, 8-bit maths instead of 6-bit; tex0 = the polygon texture, tex1 = the toon table):
+  - modulate: stage 0 `tex0 × colour` (RGB and alpha);
+  - decal: stage 0 RGB `mix(colour, tex0, tex0.a)` (interpolate with tex0 alpha), alpha `colour.a`;
+  - toon (`DISP3DCNT` bit 1 clear): stage 0 RGB `tex0 × tex1`, alpha `tex0.a × colour.a`;
+  - highlight (bit 1 set): stage 0 `tex0 × colour` (RGB and alpha), stage 1 RGB `previous + tex1` (add, saturating), alpha `previous`;
+  - untextured: the same stages with tex0 replaced by the constant white (modulate gives the colour, toon gives tex1, highlight `colour + tex1`).
+- Batching: consecutive polygons of a pass with the same state key (texture, wrap, mode, blend, depth mode, depth write, stencil; in pass 2 also
+  the polygon ID) form one draw call (two in pass 2); counters: draw calls and polygons per frame.
+
+## 6. Textures
+- Formats 1-7 (A3I5, 4-colour, 16-colour, 256-colour, 4×4 compressed, A5I3, direct) are decoded on the CPU to RGBA8 by functions ported from
+  `readTexture` (`gpu_3d_renderer.cpp:404-602`), applied to a whole texture; transparent-0 gives alpha 0.
+- Cache: key = (address, palette address, format, sizeS, sizeT, transparent-0); the entry keeps the PICA texture and a 64-bit hash of the source bytes:
+  - formats 1, 6: texels (`sizeS × sizeT` bytes) and palette (32 or 8 colours × 2 bytes);
+  - 2, 3, 4: texels (`sizeS × sizeT × bpp / 8`) and palette (4, 16, 256 colours × 2);
+  - 7: texels (`sizeS × sizeT × 2`);
+  - 5 (4×4): texels (`sizeS × sizeT / 4` bytes), the index block data in slot 1 (`sizeS × sizeT / 8` bytes at the address GBATEK gives, as
+    `readTexture` computes it), and the palette from the base up to the highest palette offset used by any block plus 4 colours (found while hashing).
+  - Re-decode when the hash changes. Budget 16 MB of textures (CHOICE), least recently used eviction.
+
+## 7. Readback and display
+- Targets: two 512×512 RGBA8 colour buffers with D24S8 depth-stencil, used as textures (power-of-two sides, F6); rendering uses the 512×384 top
+  part (viewport). The id alternates 1, 2 per frame. CHOICE: with a backend, `Gpu` keeps at most one queued frame (a newer frame replaces an
+  unread one), so the queued frame's target is never the one being rendered; the ctr loop takes the frame right after `runCore` (FACT:
+  `main_3ds.cpp:312-313`, `getFrame` right after each `runCore` call).
+- Transfer: `GX_DisplayTransfer` of 512×384 to a linear RGBA8 buffer (TEST T4 fixes byte order and row flip flags); conversion of the native samples
+  `(2x, 2y)` to `BIT(26) | (r >> 2) | (g >> 2) << 6 | (b >> 2) << 12 | (a >> 2) << 18` (F3; the clear colour comes out as cleared, as in F3).
+- Display (frontend, F4 on the GPU): for engine A's screen, draw the native composited frame as a 320×240 quad (as now); then draw the target `id`
+  as a second quad with two textures: tex0 = high-resolution 3D, tex1 = native frame whose alpha is 255 where `mask3D` is set (uploaded with the
+  frame); combiner colour = tex0.rgb, alpha = tex0.a × tex1.a; alpha test `GREATER 0`. This is F4's rule: a 3D-marked pixel shows the high-resolution
+  sub-pixel where its alpha is non-zero, else the native composited pixel.
+- Dump (`dump3d=<frame>`, for 9.3 and 9.4): the same two-quad composition is drawn once at 1:1 (512×384 viewport) into an off-screen 512×512
+  target, transferred and written to `sdmc:/noods/dump_<frame>_final.rgba` together with the native samples (`dump_<frame>_native.rgba6`).
+
+## 8. Scope
+- Not in M3a/M3b (each counted per frame and logged, so a game's missing effects are visible): edge marking (needs per-pixel polygon IDs), fog,
+  shadow polygons (mode 3, mask and non-mask: not drawn at all, so shadow volumes do not paint over the scene), the three of them designed for M3c;
+  anti-aliasing, the rear-plane bitmap, wireframe polygons (not drawn; counted), the translucent same-ID rule, 1-dot polygon culling.
+
+## 9. Verification
+- 9.1 CPU exactness: traces of `renderer3D = 0` and `= 1` are equal on SM64DS, NSMB, Textured_Cube, helloworld for frames 1..600 (Azahar and console),
+  unless the log shows a display capture with the 3D source (then the first differing frame is reported, and the capture count).
+- 9.2 Texture decoders (PC unit test): every texel of the decoded texture equals `readTexture` for each format, sizes 8..1024 per side, random VRAM
+  and palettes, both transparent-0 settings.
+- T1-T4 (console and Azahar, a libnds test ROM `gx3dtests`, M3a): T1 two overlapping Z polygons with known depths (nearer must win, both orders);
+  T2 two W-buffer polygons crossing in depth; T3 a decal on a wall (depth-equal); T4 an asymmetric texture and a corner-marked polygon to fix V and
+  row order; T5 translucency: a translucent polygon over clear alpha 0, over clear alpha 31 and over an opaque polygon, two overlapping translucent
+  polygons with different IDs, each with `DISP3DCNT` bit 3 on and off and `transNewDepth` on and off. Each test has an expected native image from the software renderer; pass: 9.3 criteria.
+- 9.3 Image comparison (native samples): reference = NooDS software renderer with `highRes3D = 1`, same frame (PC bench dumps; same traces by 9.1);
+  candidate = the backend's native samples, dumped on the console or in Azahar (`dump3d=<frame>` option: writes the native 256×192 samples and
+  the final composited high-resolution image to `sdmc:/noods/`). Denominator: pixels covered (alpha non-zero) in either image. Criteria: coverage
+  mismatch at most 2 % of the denominator; colour difference above 4 (any of R, G, B, A in 6 bits, F7) at most 5 %. Applied to Textured_Cube, the SM64DS title
+  scene, the NSMB title scene, and T1-T5.
+- 9.4 Final image: the composited 512×384 image of the dump (section 7) against NooDS's PC `getFrame` output with
+  `highRes3D = 1` for the same frame: the same two criteria over all 512×384 pixels of engine A's screen.
+- 9.5 Speed: `P_3D` per frame on the console, SM64DS demo scene; target at most 15 ms (section 3); the stage split is logged.
+
+## 10. Milestones
+| Step | Content | Exit criterion |
+|---|---|---|
+| M3a | Interfaces (2), geometry and depth (4), passes, blending, stencil rule, alpha discard (5), targets, transfer, conversion, display (7), `dump3d`, `gx3dtests` | 9.1; T1-T3, T5 and the readback-orientation part of T4 (untextured corner-marked polygon), and the untextured parts of Textured_Cube by 9.3; 9.5 measured and reported |
+| M3b | Textures (6), texture environment (5) | 9.2; T4; 9.3 on Textured_Cube, SM64DS title, NSMB title; 9.4 on the same; 9.5 at most 15 ms |
+| M3c | Fog, shadow, edge marking (designed then) | separate design addendum with its own criteria |
+
+## 11. Risks
+- Textures streamed during rendering (written between line 0 and line 191) are missed: a debug option hashes the used textures again at line 191
+  and counts changes.
+- Depth precision and the depth-equal approximation (4) may produce Z-fighting differences; T1-T3 and 9.3 measure them.
+- Translucency deviations (5) in scenes with stacked translucency.
+- If the conversion or the transfer exceeds the budget, the native samples can come from a second `GX_DisplayTransfer` with 2×2 downscaling into
+  a 256×192 buffer (that averages instead of sampling; 9.3 decides whether it is acceptable).
+
+## 12. Review log
+Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
+blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
+highlight colours, W-buffer clip z, queue length, shadow scope, line numbers), revision 3 FAIL (pass-2 batches across polygon IDs), revision 4 FAIL
+(a second vertex colour cannot reach the combiners: toon table as a texture on unit 1), revision 5 PASS (note: the toon index offset can shift the index
+by one at fractional reds; 9.3 measures it).
