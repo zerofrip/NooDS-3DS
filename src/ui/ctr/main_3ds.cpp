@@ -71,6 +71,10 @@ static int g_renderer3d = 1;   // options.txt renderer3d=0: software 3D instead 
 static int g_thread2D = 1;     // options.txt thread2d=0: the 2D scanlines on the main thread instead of core 2 of a New 3DS (default 1 since 2026-11-30)
 static int g_vsync = 0;        // options.txt vsync=1: wait for V-blank before each display frame
 static int g_gpuUpload = 1;   // options.txt gpuupload=0: the CPU swizzle for the screen textures instead of the transfer engine
+// ZR cycles a diagnostic view of the 3D layer on the console (owner A/B test of the 3D noise report, 2026-11-30):
+// 0 normal, 1 V-blank wait, 2 CPU merge, 3 native 3D only (no high-resolution image), 4 high-resolution image without filtering
+static int g_view = 0;
+static const char *const kViewName[5] = { "", "  [1 vsync]", "  [2 cpu merge]", "  [3 native 3D]", "  [4 nearest]" };
 static int g_gpuMerge = 1;   // options.txt merge=0: the CPU alpha pass instead of the GPU merge (mask texture + alpha test; 1.8 ms against 10.3 ms on the console)
 static char g_rom[256] = "";   // options.txt rom=<path>: load this ROM without the chooser (automated tests)
 static int g_exitAfter = 0;    // options.txt exitafter=<s>: leave the app after this many seconds (automated tests)
@@ -90,6 +94,7 @@ static void readOptions() {
         else if (sscanf(line, "thread2d=%d", &v) == 1) g_thread2D = v;
         else if (sscanf(line, "vsync=%d", &v) == 1) g_vsync = v;
         else if (sscanf(line, "merge=%d", &v) == 1) g_gpuMerge = v;
+        else if (sscanf(line, "view=%d", &v) == 1) g_view = (v >= 0 && v < 5) ? v : 0;
         else if (sscanf(line, "gpuupload=%d", &v) == 1) g_gpuUpload = v;
         else if (sscanf(line, "p3ddebug=%d", &v) == 1) Pica3D::debug = v;
         else if (sscanf(line, "p3dprobe=%d", &v) == 1) g_p3dProbe = v;
@@ -353,6 +358,7 @@ int main() {
         if (g_log) fflush(g_log);
         hidScanInput();
         uint32_t held = hidKeysHeld();
+        if (hidKeysDown() & KEY_ZR) { g_view = (g_view + 1) % 5; logf("view %d\n", g_view); }
         if (g_exitAfter && svcGetSystemTick() - t0 > (uint64_t)g_exitAfter * SYSCLOCK_ARM11) break;
         if ((held & (KEY_L | KEY_R | KEY_SELECT | KEY_START)) == (KEY_L | KEY_R | KEY_SELECT | KEY_START)) break;
 
@@ -475,21 +481,25 @@ int main() {
         if (Settings::renderer3D) C2D_Prepare();   // the 3D backend changed the GPU state inside runCore
         // Without C3D_FRAME_SYNCDRAW the loop does not wait for V-blank (up to 16 ms per frame at 10 frames per second); the
         // screens are still swapped at V-blank by citro3d. options.txt vsync=1 restores the wait.
-        C3D_FrameBegin(g_vsync ? C3D_FRAME_SYNCDRAW : 0);
+        C3D_FrameBegin((g_vsync || g_view == 1) ? C3D_FRAME_SYNCDRAW : 0);
         C2D_TargetClear(topTarget, 0xFF000000);
         C2D_TargetClear(botTarget, 0xFF000000);
         C2D_SceneBegin(topTarget);
         C2D_DrawImageAt(img[0], 40.0f, 0.0f, 0.0f, nullptr, 1.25f, 1.25f);
         C2D_Image hi3D;
         uint64_t to0 = svcGetSystemTick();
-        bool haveHi3D = !g_gpuMerge && Settings::renderer3D && id3D && !(Pica3D::debug & 8) && Pica3D::overlay(id3D, top3D ? mask3D : mask3D + 256 * 192, &hi3D);
-        bool gpuMerge = g_gpuMerge && Settings::renderer3D && id3D && !(Pica3D::debug & 8);
+        bool noHi = (Pica3D::debug & 8) || g_view == 3, mergeOn = g_gpuMerge && g_view != 2;
+        if (g_view == 4) Pica3D::debug |= 64; else Pica3D::debug &= ~64;
+        bool haveHi3D = !mergeOn && Settings::renderer3D && id3D && !noHi && Pica3D::overlay(id3D, top3D ? mask3D : mask3D + 256 * 192, &hi3D);
+        bool gpuMerge = mergeOn && Settings::renderer3D && id3D && !noHi;
         overlayTicks += svcGetSystemTick() - to0;
         if (haveHi3D && top3D) C2D_DrawImageAt(hi3D, 40.0f, 0.0f, 0.0f, nullptr, 0.625f, 0.625f);
         if (gpuMerge && top3D) { C2D_Flush(); Pica3D::drawHiRes(id3D, mask3D, 40.0f, 0.0f, 1.25f, 400); C2D_Prepare(); }
         C2D_TextBufClear(textBuf);
         C2D_Text txt;
-        C2D_TextParse(&txt, textBuf, fpsText);
+        char shown[96];
+        snprintf(shown, sizeof shown, "%s%s", fpsText, kViewName[g_view]);
+        C2D_TextParse(&txt, textBuf, shown);
         C2D_TextOptimize(&txt);
         C2D_DrawText(&txt, C2D_WithColor, 4.0f, 2.0f, 0.5f, 0.5f, 0.5f, 0xFF00FF00);
         Pica3D::stage = 3;

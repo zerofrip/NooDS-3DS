@@ -521,7 +521,8 @@ void Pica3D::drawHiRes(uint32_t id, const uint8_t *mask, float x, float y, float
     C3D_BufInfo *bi = C3D_GetBufInfo();
     BufInfo_Init(bi);
     BufInfo_Add(bi, dquad, sizeof(DVtx), 3, 0x210);
-    C3D_TexSetFilter(img, GPU_LINEAR, GPU_LINEAR);   // 512 -> 320 pixels
+    if (Pica3D::debug & 64) C3D_TexSetFilter(img, GPU_NEAREST, GPU_NEAREST);   // diagnostic view 4
+    else C3D_TexSetFilter(img, GPU_LINEAR, GPU_LINEAR);   // 512 -> 320 pixels
     if (!(Pica3D::debug & 32)) C3D_TexBind(0, img); else C3D_TexBind(0, &maskTex);
     if (!(Pica3D::debug & 16)) C3D_TexBind(1, &maskTex);
     C3D_TexEnv *e0 = C3D_GetTexEnv(0);
