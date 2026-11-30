@@ -167,6 +167,20 @@ void Interpreter::runCoreNds(Core &core) {
 void Interpreter::runSlice(uint32_t base, uint32_t target, int shift) {
     // A CPU that woke up (cycles = 0) starts at the global time of this step
     if (cycles < base) cycles = base;
+
+    if (Settings::jit >= 2) {
+        // J(Q): the same loop, with ARM-state runs handed to blocks (each block executes the loop body per instruction)
+        sliceTarget = target;
+        sliceShift = shift;
+        do {
+            if (!(cpsr & BIT(5)) && jit.run(this, *registers[15] - 8)) continue;
+            uint32_t start = cycles;
+            core->globalCycles = start;
+            cycles = start + (runOpcode() << shift);
+        } while (cycles < target && cycles < core->events[0].cycles);
+        return;
+    }
+
     // Execute instructions until the slice target, a due task or a halt; at least one instruction when the CPU is due.
     // The global time seen by devices (schedule(), timers) is the position of the instruction being executed.
     do {
@@ -176,6 +190,14 @@ void Interpreter::runSlice(uint32_t base, uint32_t target, int shift) {
         core->globalCycles = start;
         cycles = start + (runOpcode() << shift);
     } while (cycles < target && cycles < core->events[0].cycles);
+}
+
+int Interpreter::jitStep(Interpreter *cpu, uint32_t expectedPc) {
+    uint32_t start = cpu->cycles;
+    cpu->core->globalCycles = start;
+    cpu->cycles = start + (cpu->runOpcode() << cpu->sliceShift);
+    Jit::stats.steps++;
+    return !(cpu->cycles < cpu->sliceTarget && cpu->cycles < cpu->core->events[0].cycles) || *cpu->registers[15] != expectedPc || (cpu->cpsr & BIT(5));
 }
 
 void Interpreter::runCoreNdsSliced(Core &core) {

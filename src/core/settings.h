@@ -49,7 +49,7 @@ public:
     static int screenFilter;
     static int dsiMode;
     static int arm7Hle;
-    static int jit;            // 0: original scheduler; 1: slice scheduler (and the recompiler once it exists)
+    static int jit;            // 0: original scheduler; 1: slice scheduler B(Q); 2: slice scheduler with JIT blocks J(Q)
     static int jitQuantum;     // slice length in global cycle units
     static int rtcFixed;       // 0: host clock; else the RTC always reads this Unix time (UTC), for reproducible traces
 

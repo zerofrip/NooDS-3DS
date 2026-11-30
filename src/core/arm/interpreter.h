@@ -21,11 +21,13 @@
 
 #include <cstdint>
 #include "../defines.h"
+#include "jit.h"
 
 class Core;
 class HleBios;
 
 class Interpreter {
+    friend class Jit;
 public:
     HleBios *bios = nullptr;
     uint32_t entryAddr = 0;
@@ -44,6 +46,9 @@ public:
     static void runCoreNds(Core &core);
     static void runCoreNdsSliced(Core &core);
     void runSlice(uint32_t base, uint32_t target, int shift);
+    // One iteration of the slice loop for JIT blocks: runs one instruction and returns nonzero when the block must stop
+    // (slice target or due task reached, R15 not equal to `expectedPc`, or THUMB state)
+    static int jitStep(Interpreter *cpu, uint32_t expectedPc);
     static void runCoreDsi(Core &core);
 
     uint16_t getOpcode16();
@@ -90,6 +95,9 @@ private:
     uint32_t spsrFiq = 0, spsrSvc = 0, spsrAbt = 0, spsrIrq = 0, spsrUnd = 0;
 
     uint32_t cycles = 0;
+    uint32_t sliceTarget = 0;
+    int sliceShift = 0;
+    Jit jit;
     bool dsiCycle = false;
 
     uint8_t ime = 0;

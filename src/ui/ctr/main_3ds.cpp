@@ -308,6 +308,12 @@ int main() {
                      (unsigned long long)Prof::counts[P_MAP9], (unsigned long long)Prof::counts[P_MAP7],
                      (unsigned long long)Prof::counts[P_VRAMCNT], (unsigned long long)Prof::counts[P_WRAMCNT]);
             }
+            if (Settings::jit >= 2) {
+                JitStats &js = Jit::stats;
+                logf("jit per second: compiled %lu replaced %lu runs %lu steps %lu exits %lu | total flushes %lu failed %lu\n", (unsigned long)js.compiled, (unsigned long)js.replaced,
+                     (unsigned long)js.runs, (unsigned long)js.steps, (unsigned long)js.exits, (unsigned long)js.flushes, (unsigned long)js.failed);
+                js.compiled = js.replaced = js.runs = js.steps = js.exits = 0;
+            }
             for (int pi = 0; pi < P_MAX; pi++) { Prof::ticks[pi] = 0; Prof::counts[pi] = 0; }
             frames = 0; newFrames = 0; updTop = 0; updBot = 0;
             coreTicks = uploadTicks = drawTicks = 0;
