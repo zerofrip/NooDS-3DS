@@ -182,7 +182,12 @@ void CartridgeNds::saveState(FILE *file) {
 
 void CartridgeNds::loadState(FILE *file) {
     // Read state data from the file
-    fread(&saveSize, sizeof(saveSize), 1, file);
+    // The save buffer is sized from the state: a state from another instance can have a save this one has not
+    // detected or loaded yet (reading into the smaller or missing buffer faulted on the console)
+    decltype(saveSize) size = 0;
+    fread(&size, sizeof(size), 1, file);
+    if (size > 0 && size != saveSize) resizeSave(size, false);
+    else if (size <= 0) saveSize = size;
     if (saveSize > 0) fread(save, 1, saveSize, file);
     fread(&cmdMode, sizeof(cmdMode), 1, file);
     fread(encTable, 4, sizeof(encTable) / 4, file);
@@ -898,7 +903,12 @@ void CartridgeGba::saveState(FILE *file) {
 
 void CartridgeGba::loadState(FILE *file) {
     // Read state data from the file
-    fread(&saveSize, sizeof(saveSize), 1, file);
+    // The save buffer is sized from the state: a state from another instance can have a save this one has not
+    // detected or loaded yet (reading into the smaller or missing buffer faulted on the console)
+    decltype(saveSize) size = 0;
+    fread(&size, sizeof(size), 1, file);
+    if (size > 0 && size != saveSize) resizeSave(size, false);
+    else if (size <= 0) saveSize = size;
     if (saveSize > 0) fread(save, 1, saveSize, file);
     fread(&eepromCount, sizeof(eepromCount), 1, file);
     fread(&eepromCmd, sizeof(eepromCmd), 1, file);

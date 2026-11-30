@@ -26,7 +26,7 @@
 
 class Core;
 
-enum PacketType {
+enum PacketType : int32_t {   // fixed size: written to save states (the 3DS build uses 1-byte enums)
     LOC1_FRAME,
     CMD_FRAME,
     LOC2_FRAME,

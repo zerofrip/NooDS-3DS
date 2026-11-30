@@ -74,6 +74,10 @@ static int g_gpuUpload = 1;   // options.txt gpuupload=0: the CPU swizzle for th
 // ZR cycles a diagnostic view of the 3D layer on the console (owner A/B test of the 3D noise report, 2026-11-30):
 // 0 normal, 1 V-blank wait, 2 CPU merge, 3 native 3D only (no high-resolution image), 4 high-resolution image without filtering
 static int g_view = 0;
+// ZL writes a save state to sdmc:/noods/state.bin (a console scene for the PC comparison); options.txt state=1 loads it at start
+static int g_loadState = 0;
+static char g_note[32] = "";
+static uint64_t g_noteUntil = 0;
 static const char *const kViewName[5] = { "", "  [1 vsync]", "  [2 cpu merge]", "  [3 native 3D]", "  [4 nearest]" };
 static int g_gpuMerge = 1;   // options.txt merge=0: the CPU alpha pass instead of the GPU merge (mask texture + alpha test; 1.8 ms against 10.3 ms on the console)
 static char g_rom[256] = "";   // options.txt rom=<path>: load this ROM without the chooser (automated tests)
@@ -94,6 +98,7 @@ static void readOptions() {
         else if (sscanf(line, "thread2d=%d", &v) == 1) g_thread2D = v;
         else if (sscanf(line, "vsync=%d", &v) == 1) g_vsync = v;
         else if (sscanf(line, "merge=%d", &v) == 1) g_gpuMerge = v;
+        else if (sscanf(line, "state=%d", &v) == 1) g_loadState = v;
         else if (sscanf(line, "view=%d", &v) == 1) g_view = (v >= 0 && v < 5) ? v : 0;
         else if (sscanf(line, "gpuupload=%d", &v) == 1) g_gpuUpload = v;
         else if (sscanf(line, "p3ddebug=%d", &v) == 1) Pica3D::debug = v;
@@ -101,6 +106,7 @@ static void readOptions() {
         else if (sscanf(line, "dump3d=%d", &v) == 1) { Settings::dump3DFrame = v; Settings::dump3DPath = "sdmc:/noods/dump3d.bin"; }
         else if (sscanf(line, "dump3dstep=%d", &v) == 1) Settings::dump3DStep = v;
         else if (sscanf(line, "dump3dfull=%d", &v) == 1) Settings::dump3DFull = v;
+        else if (sscanf(line, "dumptex=%x", &v) == 1) Settings::dumpTexAddr = v;
         else if (sscanf(line, "dump3dcount=%d", &v) == 1) Settings::dump3DCount = v;
         else if (sscanf(line, "rom=%255s", g_rom) == 1) {}
         else if (sscanf(line, "exitafter=%d", &v) == 1) g_exitAfter = v;
@@ -277,6 +283,12 @@ int main() {
     }
 
     if (Settings::renderer3D) core->gpu3DRenderer.setBackend(Pica3D::backend());
+    if (g_loadState) {
+        core->saveStates.setPath("sdmc:/noods/state.bin", false);
+        SaveStates::trace = [](int step, long pos) { logf("state step %d at %ld\n", step, pos); if (g_log) fflush(g_log); };
+        logf("state load: start\n"); if (g_log) fflush(g_log);
+        logf("state load: %s\n", core->saveStates.loadState() ? "ok" : "failed");
+    }
     if (g_p3dProbe == 2) {
         // the standalone probe after the core exists (it ran before the core as well, see below)
         picaStandaloneProbe(g_log, "after core");
@@ -360,6 +372,13 @@ int main() {
         hidScanInput();
         uint32_t held = hidKeysHeld();
         if (hidKeysDown() & KEY_ZR) { g_view = (g_view + 1) % 5; logf("view %d\n", g_view); }
+        if (hidKeysDown() & KEY_ZL) {
+            core->saveStates.setPath("sdmc:/noods/state.bin", false);
+            bool ok = core->saveStates.saveState();
+            logf("state save: %s\n", ok ? "ok" : "failed");
+            snprintf(g_note, sizeof g_note, ok ? "  state saved" : "  state save failed");
+            g_noteUntil = svcGetSystemTick() + 3ULL * SYSCLOCK_ARM11;
+        }
         if (g_exitAfter && svcGetSystemTick() - t0 > (uint64_t)g_exitAfter * SYSCLOCK_ARM11) break;
         if ((held & (KEY_L | KEY_R | KEY_SELECT | KEY_START)) == (KEY_L | KEY_R | KEY_SELECT | KEY_START)) break;
 
@@ -499,7 +518,7 @@ int main() {
         C2D_TextBufClear(textBuf);
         C2D_Text txt;
         char shown[96];
-        snprintf(shown, sizeof shown, "%s%s", fpsText, kViewName[g_view]);
+        snprintf(shown, sizeof shown, "%s%s%s", fpsText, kViewName[g_view], svcGetSystemTick() < g_noteUntil ? g_note : "");
         C2D_TextParse(&txt, textBuf, shown);
         C2D_TextOptimize(&txt);
         C2D_DrawText(&txt, C2D_WithColor, 4.0f, 2.0f, 0.5f, 0.5f, 0.5f, 0xFF00FF00);

@@ -28,7 +28,7 @@
 
 class Core;
 
-enum NdsCmdMode {
+enum NdsCmdMode : int32_t {   // fixed size: written to save states (the 3DS build uses 1-byte enums)
     CMD_NONE = 0,
     CMD_HEADER,
     CMD_CHIP,

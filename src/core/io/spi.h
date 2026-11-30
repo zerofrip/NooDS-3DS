@@ -23,7 +23,7 @@
 #include <cstdio>
 #include <mutex>
 
-enum Language {
+enum Language : int32_t {   // fixed size: written to save states (the 3DS build uses 1-byte enums)
     LG_JAPANESE = 0,
     LG_ENGLISH,
     LG_FRENCH,

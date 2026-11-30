@@ -41,6 +41,7 @@ public:
     StateResult checkState();
     bool saveState();
     bool loadState();
+    static void (*trace)(int step, long pos);   // debug: called after each component is loaded
 
     template <typename T> static void writeFifo(std::deque<T> &fifo, FILE *file);
     template <typename T> static void readFifo(std::deque<T> &fifo, FILE *file);

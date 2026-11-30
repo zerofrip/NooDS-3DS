@@ -156,6 +156,35 @@ bool Gpu3DRenderer::usesBackend() {
 void Gpu3DRenderer::drawScanline(int line) {
     PROF_SCOPE(P_3D);
     if (line == 0) frameNo++;
+    if (line == 0 && Settings::dump3DFull == 4 && dumpDue()) {
+        // Debug: texels (RGB6 | A6 << 18 words, row by row) of the first polygon using texture address dumpTexAddr, read now
+        for (int i = 0; i < core->gpu3D.polygonCountOut; i++) {
+            _Polygon *q = &core->gpu3D.polygonsOut[i];
+            if ((int)q->textureAddr != Settings::dumpTexAddr) continue;
+            if (FILE *f = fopen((Settings::dump3DPath + "_" + std::to_string(frameNo) + ".tex").c_str(), "wb")) {
+                for (int t = 0; t < q->sizeT; t++)
+                    for (int s = 0; s < q->sizeS; s++) { uint32_t c = readTexture(q, s, t); fwrite(&c, 4, 1, f); }
+                fclose(f);
+            }
+            break;
+        }
+    }
+    if (line == 0 && Settings::dump3DFull == 3 && dumpDue()) {
+        // Debug: the polygon list of the dumped frame as text (path + ".poly"): one line per polygon, then its vertices
+        if (FILE *f = fopen((Settings::dump3DPath + "_" + std::to_string(frameNo) + ".poly").c_str(), "w")) {
+            fprintf(f, "disp3dcnt %x polygons %d clearcolor %x cleardepth %x\n", disp3DCnt, core->gpu3D.polygonCountOut, clearColor, clearDepth);
+            for (int i = 0; i < core->gpu3D.polygonCountOut; i++) {
+                _Polygon &q = core->gpu3D.polygonsOut[i];
+                fprintf(f, "P %d mode %d fmt %d alpha %d id %d tex %x pal %x size %dx%d wbuf %d trans0 %d fog %d n %d\n", i, q.mode, q.textureFmt, q.alpha,
+                        q.id, q.textureAddr, q.paletteAddr, q.sizeS, q.sizeT, q.wBuffer, q.transparent0, q.fog, q.size);
+                for (int j = 0; j < q.size; j++) {
+                    Vertex &v = core->gpu3D.verticesOut[q.vertices + j];
+                    fprintf(f, "V %d %d %d %d %x %d %d\n", v.x, v.y, v.z, v.w, v.color, v.s, v.t);
+                }
+            }
+            fclose(f);
+        }
+    }
     if (usesBackend()) {
         // The whole frame at line 0 (textures are read after V-blank, as the DS does); the other lines are served from the buffer
         if (line == 0) {
@@ -347,7 +376,7 @@ void Gpu3DRenderer::finishScanline(int line) {
     }
 
     // Draw fog if enabled
-    if (disp3DCnt & BIT(7)) {
+    if ((disp3DCnt & BIT(7)) && !Settings::debugNoFog) {
         uint32_t fog = rgba5ToRgba6(((fogColor & 0x001F0000) >> 1) | (fogColor & 0x00007FFF));
         int fogStep = 0x400 >> ((disp3DCnt & 0x0F00) >> 8);
 
@@ -657,6 +686,7 @@ uint32_t Gpu3DRenderer::readTexture(_Polygon *polygon, int s, int t) {
 }
 
 void Gpu3DRenderer::drawPolygon(int line, int polygonIndex) {
+    if (polygonIndex == Settings::debugSkipPoly) return;
     _Polygon *polygon = &core->gpu3D.polygonsOut[polygonIndex];
 
     // Get the polygon vertices

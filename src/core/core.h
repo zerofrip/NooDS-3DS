@@ -63,7 +63,7 @@ enum CoreError {
     ERROR_ROM
 };
 
-enum SchedTask {
+enum SchedTask : int32_t {   // fixed size: written to save states (the 3DS build uses 1-byte enums)
     UPDATE_RUN,
     RESET_CYCLES,
     CART9_WORD_READY,

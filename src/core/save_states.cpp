@@ -19,6 +19,7 @@
 
 #include "core.h"
 
+void (*SaveStates::trace)(int, long) = nullptr;
 const char *SaveStates::stateTag = "NOOD";
 const uint32_t SaveStates::stateVersion = 10;
 
@@ -121,38 +122,40 @@ bool SaveStates::loadState() {
     if (!file) return false;
     fseek(file, 8, SEEK_SET);
 
-    // Load the state of every component
-    core->loadState(file);
-    core->aes.loadState(file);
-    core->cartridgeGba.loadState(file);
-    core->cartridgeNds.loadState(file);
-    core->cp15.loadState(file);
-    core->divSqrt.loadState(file);
-    core->dma[0].loadState(file);
-    core->dma[1].loadState(file);
-    core->gpu.loadState(file);
-    core->gpu2D[0].loadState(file);
-    core->gpu2D[1].loadState(file);
-    core->gpu3D.loadState(file);
-    core->gpu3DRenderer.loadState(file);
-    core->hleArm7.loadState(file);
-    core->hleBios[0].loadState(file);
-    core->hleBios[1].loadState(file);
-    core->hleBios[2].loadState(file);
-    core->i2c.loadState(file);
-    core->interpreter[0].loadState(file);
-    core->interpreter[1].loadState(file);
-    core->ipc.loadState(file);
-    core->memory.loadState(file);
-    core->ndma[0].loadState(file);
-    core->ndma[1].loadState(file);
-    core->rtc.loadState(file);
-    core->sdMmc.loadState(file);
-    core->spi.loadState(file);
-    core->spu.loadState(file);
-    core->timers[0].loadState(file);
-    core->timers[1].loadState(file);
-    core->wifi.loadState(file);
+    // Load the state of every component (trace: the file position after each one, for states moved between hosts)
+    int step = 0;
+    auto t = [&]() { if (trace) trace(step++, ftell(file)); };
+    core->loadState(file); t();
+    core->aes.loadState(file); t();
+    core->cartridgeGba.loadState(file); t();
+    core->cartridgeNds.loadState(file); t();
+    core->cp15.loadState(file); t();
+    core->divSqrt.loadState(file); t();
+    core->dma[0].loadState(file); t();
+    core->dma[1].loadState(file); t();
+    core->gpu.loadState(file); t();
+    core->gpu2D[0].loadState(file); t();
+    core->gpu2D[1].loadState(file); t();
+    core->gpu3D.loadState(file); t();
+    core->gpu3DRenderer.loadState(file); t();
+    core->hleArm7.loadState(file); t();
+    core->hleBios[0].loadState(file); t();
+    core->hleBios[1].loadState(file); t();
+    core->hleBios[2].loadState(file); t();
+    core->i2c.loadState(file); t();
+    core->interpreter[0].loadState(file); t();
+    core->interpreter[1].loadState(file); t();
+    core->ipc.loadState(file); t();
+    core->memory.loadState(file); t();
+    core->ndma[0].loadState(file); t();
+    core->ndma[1].loadState(file); t();
+    core->rtc.loadState(file); t();
+    core->sdMmc.loadState(file); t();
+    core->spi.loadState(file); t();
+    core->spu.loadState(file); t();
+    core->timers[0].loadState(file); t();
+    core->timers[1].loadState(file); t();
+    core->wifi.loadState(file); t();
     fclose(file);
     return true;
 }
