@@ -38,6 +38,7 @@ int Settings::dsiMode = 0;
 int Settings::arm7Hle = 0;
 int Settings::jit = 0;
 int Settings::jitQuantum = 256;
+int Settings::rtcFixed = 0;
 
 std::string Settings::gbaBiosPath = "gba_bios.bin";
 std::string Settings::ndsBios9Path = "bios9.bin";

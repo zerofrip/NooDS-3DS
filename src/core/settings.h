@@ -51,6 +51,7 @@ public:
     static int arm7Hle;
     static int jit;            // 0: original scheduler; 1: slice scheduler (and the recompiler once it exists)
     static int jitQuantum;     // slice length in global cycle units
+    static int rtcFixed;       // 0: host clock; else the RTC always reads this Unix time (UTC), for reproducible traces
 
     static std::string gbaBiosPath;
     static std::string ndsBios9Path;

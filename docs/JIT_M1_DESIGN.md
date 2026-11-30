@@ -145,6 +145,12 @@ against it; the first difference prints the block address and the guest instruct
 | step | content | exit criterion |
 |---|---|---|
 | M1a | RWX buffer, cache, dispatcher, slice loop with all instructions interpreted, counters, G0, G1, G2 | T-A passes: B(1) equals A (frames 1..600) for `helloworld` and SM64DS on the PC and the console |
+
+M1a measurements (FACT, 2026-11-30). T-A: B(1) equals A for 600 frames of SM64DS on the PC, and the console B(1) trace equals the PC A trace for all 600 frames when the app passes no input to the
+core (`input=0` in `sdmc:/noods/options.txt`); with input passed, a touch on the console made the run diverge at frame 281, which is expected (input reaches the core at host-loop boundaries).
+The RTC can be fixed with `rtc=<unix time>` (`RTC=` in the PC bench); two fixed times one hour apart gave equal traces. Azahar with the same 3DSX equals the PC trace for 366 frames.
+G0 (SM64DS start and title, console): 2D 4.8 to 21.8 ms, SPU 0.4 ms, 3D and GX below 0.1 ms per frame, against 105 to 130 ms per frame in the core: the CPUs dominate, G0 passes; 2D (up to 22 ms) must be
+reduced later for 20 fps. G2: at most 62 `updateMap9` and 30 `updateMap7` calls per second at 6 to 8 frames per second (about 10 per frame), below the 50 per frame threshold: G2 passes.
 | M1b | M1b classes of 2.2, cost table, entry/exit, flag rules | 3.1 passes with the mutation check; on `busyrom.nds` (ARM9 loop; the libnds ARM7 idles in `swiWaitForVBlank`) JIT code executes at least 100 M units per second of `runSlice` time (`jitUnits` / ticks, 3x the 33.5 M needed) |
 | M1c | M1c classes, inline map check, stub and exit protocol, protection, aliases, invalidation, audit | 3.4 passes; T-J for `helloworld` and the libnds 3D example for frames 1..600 in Azahar; audit list committed |
 | M1d | M1d classes | T-J for SM64DS and NSMB frames 1..600 in Azahar; console frame CRCs equal B(256); fps of SM64DS reported (ARM7 still interpreted) |

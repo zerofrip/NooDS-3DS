@@ -62,6 +62,7 @@ static uint32_t quickHash(const uint32_t *p) {
 
 // sdmc:/noods/options.txt: lines "jit=0|1", "q=<units>", "trace=0|1"
 static int g_trace = 0;
+static int g_input = 1;   // options.txt input=0: no keys or touches reach the core (reproducible traces)
 static void readOptions() {
     FILE *f = fopen("sdmc:/noods/options.txt", "r");
     if (!f) return;
@@ -70,7 +71,9 @@ static void readOptions() {
         int v;
         if (sscanf(line, "jit=%d", &v) == 1) Settings::jit = v;
         else if (sscanf(line, "q=%d", &v) == 1) Settings::jitQuantum = v;
+        else if (sscanf(line, "rtc=%d", &v) == 1) Settings::rtcFixed = v;
         else if (sscanf(line, "trace=%d", &v) == 1) g_trace = v;
+        else if (sscanf(line, "input=%d", &v) == 1) g_input = v;
     }
     fclose(f);
 }
@@ -195,7 +198,7 @@ int main() {
     }
     logf("bios: %s\n", realBios ? "files" : "HLE");
     readOptions();
-    logf("options: jit %d, quantum %d, trace %d\n", Settings::jit, Settings::jitQuantum, g_trace);
+    logf("options: jit %d, quantum %d, trace %d, rtc %d, input %d\n", Settings::jit, Settings::jitQuantum, g_trace, Settings::rtcFixed, g_input);
 
     Core *core = nullptr;
     try {
@@ -237,7 +240,11 @@ int main() {
         uint32_t held = hidKeysHeld();
         if ((held & (KEY_L | KEY_R | KEY_SELECT | KEY_START)) == (KEY_L | KEY_R | KEY_SELECT | KEY_START)) break;
 
+        if (g_trace && totalFrames < 600 && (held & (KEY_TOUCH | KEY_A | KEY_B | KEY_X | KEY_Y | KEY_L | KEY_R | KEY_SELECT | KEY_START | KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT)))
+            logf("in %d held %08lx%s\n", totalFrames + 1, (unsigned long)held, g_input ? "" : " (ignored)");
+        if (!g_input) held &= ~(uint32_t)KEY_TOUCH;
         for (int i = 0; i < 12; i++) {
+            if (!g_input) { core->input.releaseKey(i); continue; }
             if (held & keyMap[i]) core->input.pressKey(i);
             else core->input.releaseKey(i);
         }
