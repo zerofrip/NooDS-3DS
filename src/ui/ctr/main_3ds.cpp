@@ -67,7 +67,9 @@ static int g_input = 1;
 static int g_jitTest = 0;
 static int g_p3dProbe = 0;
 void picaStandaloneProbe(FILE *log, const char *tag);
-static int g_renderer3d = 0;  // options.txt renderer3d=1: the DS 3D layer on the PICA200 (docs/PICA3D_M3_DESIGN.md)
+static int g_renderer3d = 0;
+static int g_thread2D = 0;
+static int g_vsync = 0;  // options.txt renderer3d=1: the DS 3D layer on the PICA200 (docs/PICA3D_M3_DESIGN.md)
 static char g_rom[256] = "";   // options.txt rom=<path>: load this ROM without the chooser (automated tests)
 static int g_exitAfter = 0;    // options.txt exitafter=<s>: leave the app after this many seconds (automated tests)  // options.txt jittest=N: run the JIT opcode test with N cases after loading, then exit (mut=K selects a mutation)   // options.txt input=0: no keys or touches reach the core (reproducible traces)
 static void readOptions() {
@@ -83,6 +85,8 @@ static void readOptions() {
         else if (sscanf(line, "input=%d", &v) == 1) g_input = v;
         else if (sscanf(line, "jittest=%d", &v) == 1) g_jitTest = v;
         else if (sscanf(line, "renderer3d=%d", &v) == 1) g_renderer3d = v;
+        else if (sscanf(line, "thread2d=%d", &v) == 1) g_thread2D = v;
+        else if (sscanf(line, "vsync=%d", &v) == 1) g_vsync = v;
         else if (sscanf(line, "p3ddebug=%d", &v) == 1) Pica3D::debug = v;
         else if (sscanf(line, "p3dprobe=%d", &v) == 1) g_p3dProbe = v;
         else if (sscanf(line, "dump3d=%d", &v) == 1) { Settings::dump3DFrame = v; Settings::dump3DPath = "sdmc:/noods/dump3d.bin"; }
@@ -223,7 +227,7 @@ int main() {
     if (g_p3dProbe == 2) picaStandaloneProbe(g_log, "before core");
     Settings::directBoot = 1;
     Settings::fpsLimiter = 0;
-    Settings::threaded2D = 0;
+    Settings::threaded2D = g_thread2D;   // options.txt thread2d=1: the 2D scanlines on core 2 (New 3DS)
     Settings::threaded3D = 0;
     Settings::emulateAudio = 0;
     Settings::highRes3D = 0;
@@ -446,7 +450,9 @@ int main() {
         uint64_t td0 = svcGetSystemTick();
         Pica3D::stage = 2;
         if (Settings::renderer3D) C2D_Prepare();   // the 3D backend changed the GPU state inside runCore
-        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        // Without C3D_FRAME_SYNCDRAW the loop does not wait for V-blank (up to 16 ms per frame at 10 frames per second); the
+        // screens are still swapped at V-blank by citro3d. options.txt vsync=1 restores the wait.
+        C3D_FrameBegin(g_vsync ? C3D_FRAME_SYNCDRAW : 0);
         C2D_TargetClear(topTarget, 0xFF000000);
         C2D_TargetClear(botTarget, 0xFF000000);
         C2D_SceneBegin(topTarget);

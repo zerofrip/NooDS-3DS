@@ -38,6 +38,7 @@ int Settings::dsiMode = 0;
 int Settings::arm7Hle = 0;
 int Settings::jit = 0;
 int Settings::renderer3D = 0;
+int Settings::thread2DCore = 2;
 int Settings::dump3DFrame = 0;
 std::string Settings::dump3DPath = "dump3d.bin";
 int Settings::dump3DStep = 0;

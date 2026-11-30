@@ -19,6 +19,41 @@
 
 #include <cstring>
 #include "../core.h"
+#ifdef __3DS__
+#include <3ds.h>
+#endif
+
+// The 2D worker thread (B1 of docs/PICA3D_M3_DESIGN.md's follow-up): std::thread on the PC; on the 3DS a libctru thread on its own
+// core (std::thread cannot choose one, and a worker that spins on the emulation's core gains nothing)
+namespace {
+#ifdef __3DS__
+    struct WorkerArg { Gpu *gpu; void (Gpu::*fn)(); };
+    void workerEntry(void *p) { WorkerArg *a = (WorkerArg *)p; (a->gpu->*(a->fn))(); }
+#endif
+}
+
+static void *startWorker(Gpu *gpu, void (Gpu::*fn)()) {
+#ifdef __3DS__
+    static WorkerArg arg;
+    arg = { gpu, fn };
+    if (Settings::thread2DCore < 0) return nullptr;
+    Thread t = threadCreate(workerEntry, &arg, 32 * 1024, 0x2F, Settings::thread2DCore, false);
+    if (!t) Settings::thread2DCore = -1;   // core unavailable: draw on the main thread from now on
+    return t;
+#else
+    return new std::thread(fn, gpu);
+#endif
+}
+
+static void joinWorker(void *t) {
+#ifdef __3DS__
+    threadJoin((Thread)t, U64_MAX);
+    threadFree((Thread)t);
+#else
+    ((std::thread *)t)->join();
+    delete (std::thread *)t;
+#endif
+}
 
 Gpu::Gpu(Core *core): core(core) {
     // Mark the thread as not drawing to start
@@ -31,8 +66,7 @@ Gpu::~Gpu() {
     // Clean up the thread
     if (thread) {
         running.store(false);
-        thread->join();
-        delete thread;
+        joinWorker(thread);
     }
 
     // Clean up any queued framebuffers
@@ -259,8 +293,7 @@ void Gpu::gbaScanline308() {
         // Stop the thread now that the frame has been drawn
         if (thread) {
             running.store(false);
-            thread->join();
-            delete thread;
+            joinWorker(thread);
             thread = nullptr;
         }
 
@@ -309,7 +342,7 @@ void Gpu::gbaScanline308() {
         // Start the 2D thread if enabled
         if (Settings::threaded2D && frames == 0 && !thread) {
             running.store(true);
-            thread = new std::thread(&Gpu::drawGbaThreaded, this);
+            thread = startWorker(this, &Gpu::drawGbaThreaded);
         }
         break;
     }
@@ -486,8 +519,7 @@ void Gpu::scanline355() {
         // Stop the thread now that the frame has been drawn
         if (thread) {
             running.store(false);
-            thread->join();
-            delete thread;
+            joinWorker(thread);
             thread = nullptr;
         }
 
@@ -580,7 +612,7 @@ void Gpu::scanline355() {
         // Start the 2D thread if enabled
         if (Settings::threaded2D && frames == 0 && !thread) {
             running.store(true);
-            thread = new std::thread(&Gpu::drawThreaded, this);
+            thread = startWorker(this, &Gpu::drawThreaded);
         }
         break;
     }

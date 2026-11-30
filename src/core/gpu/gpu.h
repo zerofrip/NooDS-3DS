@@ -74,7 +74,7 @@ private:
 
     std::atomic<bool> running;
     std::atomic<int> drawing;
-    std::thread *thread = nullptr;
+    void *thread = nullptr;               // 2D worker: std::thread on the PC, a libctru thread on core 2 of a New 3DS
 
     int frames = 0;
     bool gbaBlock = true;

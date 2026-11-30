@@ -50,6 +50,7 @@ public:
     static int dsiMode;
     static int arm7Hle;
     static int renderer3D;
+    static int thread2DCore;   // 3DS: CPU core of the 2D thread (2 on a New 3DS; -1: the 2D thread cannot be placed, draw on the main thread)
     static int dump3DFrame;    // debug: write the native 3D samples of this 3D frame (1-based) to dump3DPath (docs/PICA3D_M3_DESIGN.md 9.3)
     static std::string dump3DPath;
     static int dump3DStep, dump3DCount;   // with a step: dump frames first, first + step, ... (count of them), path + "_<frame>"     // 0: software 3D renderer; 1: frontend backend (PICA200 on the 3DS)
