@@ -297,6 +297,23 @@ namespace {
                     batches[nb++] = { nv, 0, pass == 1, p.id, newDepth, p.depthTestEqual, te, wrap, p.mode, p.wBuffer };
                 }
                 float a = p.alpha / 63.0f;
+                // Texture coordinates half a sample back along the polygon's screen gradient: the PICA samples them at sample
+                // centres, NooDS at integer positions (coverage already matches; Pokemon B2 battle sprites: every other row
+                // one texel off). Gradient of the plane through the first three vertices (affine; small error with perspective)
+                float sOff = 0, tOff = 0;
+                if (te) {
+                    float x0 = v[0]->x, y0 = v[0]->y, x1 = v[1]->x - x0, y1 = v[1]->y - y0, x2 = v[2]->x - x0, y2 = v[2]->y - y0;
+                    float det = x1 * y2 - x2 * y1;
+                    if (det > 0.5f || det < -0.5f) {
+                        float s1 = v[1]->s - v[0]->s, s2 = v[2]->s - v[0]->s, t1 = v[1]->t - v[0]->t, t2 = v[2]->t - v[0]->t;
+                        sOff = 0.5f * ((s1 * y2 - s2 * y1) + (x1 * s2 - x2 * s1)) / det;   // 0.5 * (ds/dx + ds/dy)
+                        tOff = 0.5f * ((t1 * y2 - t2 * y1) + (x1 * t2 - x2 * t1)) / det;
+                    }
+                    // Plus 1/256 texel: NooDS lands exactly on texel edges at exact scales (2x sprites) and takes that texel;
+                    // the PICA's interpolation error could fall just below it
+                    sOff -= 1.0f / 16.0f;
+                    tOff -= 1.0f / 16.0f;
+                }
                 for (int k = 1; k + 1 < p.size; k++) {
                     const Vertex *tri[3] = { v[0], v[k], v[k + 1] };
                     for (int j = 0; j < 3; j++) {
@@ -313,14 +330,19 @@ namespace {
                         // Z polygons: z_ndc = -d (screen-linear, F5); W-buffer polygons (design 4, T2): the PICA's W-buffer mode takes the
                         // depth from clip z without the divide, interpolated perspective-correctly, so clip z = -w / 2^24 gives NooDS's order
                         if (p.wBuffer) o.z = -(float)s->w / 16777216.0f;
-                        else o.z = (Pica3D::debug & 4) ? -0.5f * w : -((float)(uint32_t)s->z / 16777216.0f) * w;
+                        else {
+                            // The DS depth can be negative (nearest; Pokemon B2 battle sprites at z = -512, which the unsigned
+                            // conversion put far outside the clip range): clamped to the 24-bit depth range
+                            int32_t zc = std::min<int32_t>(std::max<int32_t>(s->z, 0), 0xFFFFFF);
+                            o.z = (Pica3D::debug & 4) ? -0.5f * w : -((float)zc / 16777216.0f) * w;
+                        }
                         o.w = w;
                         o.r = ((s->color >> 0) & 0x3F) / 63.0f;
                         o.g = ((s->color >> 6) & 0x3F) / 63.0f;
                         o.b = ((s->color >> 12) & 0x3F) / 63.0f;
                         o.a = a;
-                        oc.s = te ? s->s / (16.0f * p.sizeS) : 0;
-                        oc.t = te ? 1.0f - s->t / (16.0f * p.sizeT) : 0;
+                        oc.s = te ? (s->s - sOff) / (16.0f * p.sizeS) : 0;
+                        oc.t = te ? 1.0f - (s->t - tOff) / (16.0f * p.sizeT) : 0;
                     }
                     st.triangles++;
                 }
