@@ -185,7 +185,16 @@ Audit of writers that bypass the maps (2.7): `ram`, `wram`, `instrTcm`, `wram7` 
 3.1 with loads and stores: 30,000 cases in Azahar (7,737 transfers: data window, unmapped addresses for the slow exit, stores into a protected page), 0 mismatches; mutations detected.
 3.4: one ROM (`tools/jittests`) instead of four, with the four cases each in its own page as a loop: a store rewriting an instruction four words ahead in the running loop block, DMA into a loop body,
 a write through the main RAM mirror (+4 MB), and a loop updating a counter in its own page. J(256) equals B(256) (B(1) equals A on the PC) for 254 frames in Azahar; 27 stale blocks, 3 pages interpreted.
-T-J in Azahar for 600 frames: `helloworld`, the libnds `Textured_Cube` example and (352 frames) SM64DS.
+T-J in Azahar for 600 frames: `helloworld`, the libnds `Textured_Cube` example and (352 frames) SM64DS. On the console (automated through InputRedirection and the netloader):
+3.1 100,000 cases, 0 mismatches; T-J for jittests (507 frames), Textured_Cube, helloworld and SM64DS (600 frames each). M1c is complete.
+
+M1d (FACT, 2026-11-30). Translated in addition: LDM/STM (no R15, no `^`, no writeback with Rn in the list; one page check for the whole range, the interpreter handles a range that crosses a page),
+LDRD/STRD (offset form, even Rd up to r12, two words at the address and the address + 4 as the interpreter reads them), CLZ, SMULxy, SMULWy, SMLALxy (not SMLAxy, SMLAWy: Q). After an untranslatable
+instruction or a slow exit the dispatcher interprets until the next change of the control flow or the first translatable instruction. 3.1: 100,000 cases on the console (10,450 LDM/STM, 3,496 LDRD/STRD,
+10,547 DSP multiplies and CLZ), 0 mismatches, mutations detected. T-J: Azahar SM64DS 356, NSMB 525, jittests 221, Textured_Cube 585 frames; console SM64DS and NSMB 600 frames each. M1d is complete.
+Measured with this build (console): the ARM9 of SM64DS and NSMB runs ARM code only (THUMB below 1,000 instructions per second), so M2 brings little for them. The frame rate did not change (SM64DS 5.0
+to 5.3, NSMB 4.7 frames per second) because the CPUs are not the bottleneck: in the SM64DS demo scene a frame costs 101 ms of software 3D rendering, 29.5 ms of 2D rendering and about 30 ms in both CPUs'
+slices (`sliceprof=1`). The next speed work is the 3D renderer on the PICA200 and the 2D compositing, not M1e or M2.
 | M1b | M1b classes of 2.2, cost table, entry/exit, flag rules | 3.1 passes with the mutation check; on `busyrom.nds` (ARM9 loop; the libnds ARM7 idles in `swiWaitForVBlank`) JIT code executes at least 100 M units per second of `runSlice` time (`jitUnits` / ticks, 3x the 33.5 M needed) |
 | M1c | M1c classes, inline map check, stub and exit protocol, protection, aliases, invalidation, audit | 3.4 passes; T-J for `helloworld` and the libnds 3D example for frames 1..600 in Azahar; audit list committed |
 | M1d | M1d classes | T-J for SM64DS and NSMB frames 1..600 in Azahar; console frame CRCs equal B(256); fps of SM64DS reported (ARM7 still interpreted) |
