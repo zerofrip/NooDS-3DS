@@ -69,7 +69,8 @@ static int g_p3dProbe = 0;
 void picaStandaloneProbe(FILE *log, const char *tag);
 static int g_renderer3d = 0;
 static int g_thread2D = 0;
-static int g_vsync = 0;  // options.txt renderer3d=1: the DS 3D layer on the PICA200 (docs/PICA3D_M3_DESIGN.md)
+static int g_vsync = 0;
+static int g_gpuMerge = 1;   // options.txt merge=0: the CPU alpha pass instead of the GPU merge (mask texture + alpha test; 1.8 ms against 10.3 ms on the console)  // options.txt renderer3d=1: the DS 3D layer on the PICA200 (docs/PICA3D_M3_DESIGN.md)
 static char g_rom[256] = "";   // options.txt rom=<path>: load this ROM without the chooser (automated tests)
 static int g_exitAfter = 0;    // options.txt exitafter=<s>: leave the app after this many seconds (automated tests)  // options.txt jittest=N: run the JIT opcode test with N cases after loading, then exit (mut=K selects a mutation)   // options.txt input=0: no keys or touches reach the core (reproducible traces)
 static void readOptions() {
@@ -87,6 +88,7 @@ static void readOptions() {
         else if (sscanf(line, "renderer3d=%d", &v) == 1) g_renderer3d = v;
         else if (sscanf(line, "thread2d=%d", &v) == 1) g_thread2D = v;
         else if (sscanf(line, "vsync=%d", &v) == 1) g_vsync = v;
+        else if (sscanf(line, "merge=%d", &v) == 1) g_gpuMerge = v;
         else if (sscanf(line, "p3ddebug=%d", &v) == 1) Pica3D::debug = v;
         else if (sscanf(line, "p3dprobe=%d", &v) == 1) g_p3dProbe = v;
         else if (sscanf(line, "dump3d=%d", &v) == 1) { Settings::dump3DFrame = v; Settings::dump3DPath = "sdmc:/noods/dump3d.bin"; }
@@ -328,7 +330,7 @@ int main() {
     uint64_t t0 = svcGetSystemTick(), tLast = t0;
     int frames = 0, shown = 0, totalFrames = 0, newFrames = 0, updTop = 0, updBot = 0;
     uint32_t lastTop = 0, lastBot = 0;
-    uint64_t coreTicks = 0, uploadTicks = 0, drawTicks = 0;
+    uint64_t coreTicks = 0, uploadTicks = 0, drawTicks = 0, overlayTicks = 0, endTicks = 0;
     char fpsText[64] = "";
 
     if (Prof::sliceTimer) {
@@ -442,8 +444,9 @@ int main() {
                 js.compiled = js.replaced = js.runs = js.steps = js.exits = js.units = js.noBudget = js.interp = js.slowExits = js.invalidated = 0;
             }
             for (int pi = 0; pi < P_MAX; pi++) { Prof::ticks[pi] = 0; Prof::counts[pi] = 0; }
+            logf("display ms per loop: overlay %.2f frame end %.2f\n", overlayTicks * msPerTick / frames, endTicks * msPerTick / frames);
             frames = 0; newFrames = 0; updTop = 0; updBot = 0;
-            coreTicks = uploadTicks = drawTicks = 0;
+            coreTicks = uploadTicks = drawTicks = overlayTicks = endTicks = 0;
             tLast = now;
         }
 
@@ -458,8 +461,12 @@ int main() {
         C2D_SceneBegin(topTarget);
         C2D_DrawImageAt(img[0], 40.0f, 0.0f, 0.0f, nullptr, 1.25f, 1.25f);
         C2D_Image hi3D;
-        bool haveHi3D = Settings::renderer3D && id3D && !(Pica3D::debug & 8) && Pica3D::overlay(id3D, top3D ? mask3D : mask3D + 256 * 192, &hi3D);
+        uint64_t to0 = svcGetSystemTick();
+        bool haveHi3D = !g_gpuMerge && Settings::renderer3D && id3D && !(Pica3D::debug & 8) && Pica3D::overlay(id3D, top3D ? mask3D : mask3D + 256 * 192, &hi3D);
+        bool gpuMerge = g_gpuMerge && Settings::renderer3D && id3D && !(Pica3D::debug & 8);
+        overlayTicks += svcGetSystemTick() - to0;
         if (haveHi3D && top3D) C2D_DrawImageAt(hi3D, 40.0f, 0.0f, 0.0f, nullptr, 0.625f, 0.625f);
+        if (gpuMerge && top3D) { C2D_Flush(); Pica3D::drawHiRes(id3D, mask3D, 40.0f, 0.0f, 1.25f, 400); C2D_Prepare(); }
         C2D_TextBufClear(textBuf);
         C2D_Text txt;
         C2D_TextParse(&txt, textBuf, fpsText);
@@ -469,7 +476,10 @@ int main() {
         C2D_SceneBegin(botTarget);
         C2D_DrawImageAt(img[1], 0.0f, 0.0f, 0.0f, nullptr, 1.25f, 1.25f);
         if (haveHi3D && !top3D) C2D_DrawImageAt(hi3D, 0.0f, 0.0f, 0.0f, nullptr, 0.625f, 0.625f);
+        if (gpuMerge && !top3D) { C2D_Flush(); Pica3D::drawHiRes(id3D, mask3D + 256 * 192, 0.0f, 0.0f, 1.25f, 320); C2D_Prepare(); }
+        uint64_t te0 = svcGetSystemTick();
         C3D_FrameEnd(0);
+        endTicks += svcGetSystemTick() - te0;
         drawTicks += svcGetSystemTick() - td0;
     }
 
