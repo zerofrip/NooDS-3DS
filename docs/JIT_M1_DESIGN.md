@@ -10,7 +10,7 @@ inside the NooDS core. Thumb (M2), DSi mode and GBA mode are out of scope. Revis
 Measured (FACT):
 - Interpreter on the console: SM64DS 6-8 real frames per second at idle, core 105-130 ms per frame (up to 245 ms); NooDS-3DS M0 is bit exact with the PC build (EQ-9a).
 - Executable memory without kernel code: `svcDuplicateHandle(CUR_PROCESS_HANDLE)` + `svcControlProcessMemory(dup, buf, 0, size, MEMOP_PROT, RWX)` (EQ-8c).
-  A one-word rewrite ran at once on the console (T1, T2); multi-word blocks and reused addresses are UNVERIFIED (gate G1). In Azahar a rewritten address keeps the old code.
+  A one-word rewrite ran at once on the console (T1, T2); multi-word blocks and reused addresses were tested in gate G1 (FACT, console, 2026-11-30): see 4, G1 result. In Azahar a rewritten address keeps the old code.
 - Prototype loop (guest r0-r9 in host r0-r9, region check, cycle budget): 377-412 M units per second, where a unit is the cost unit of section 2.5 and the loop costs 19 units per
   pass (EQ-8b). It is an upper bound for one hot block.
 
@@ -118,8 +118,9 @@ instruction) when any of: `events[0].cycles` is at or before the position of the
 
 ### 2.8 Code buffer and linking
 One bump-allocated RWX region (CHOICE: 32 MB in Azahar, 8 MB on the console; INFERENCE that this suffices for the tests, checked by a counter). Code is never rewritten in place: chaining uses link slots in a data table
-(`ldr pc, [pc, #slot]`), so linking changes data only. When the buffer is full the whole cache is dropped and the allocator restarts, which reuses addresses (not supported by Azahar's translation cache, untested on the console):
-in Azahar a wrap fails the test; on the console G1 must pass first.
+(`ldr pc, [pc, #slot]`), so linking changes data only. When the buffer is full the whole cache is dropped, Luma's `svcInvalidateEntireInstructionCache` (0x94) is called once and the allocator restarts at the start of the buffer (G1 method 4,
+PASS on the console). Every new block is written at a never-used address since the last wrap; a dropped block's space is not reused before the wrap. Azahar's translation cache does not follow a wrap, so in Azahar
+a wrap fails the test (tests there use a buffer large enough not to wrap).
 
 ## 3. Verification
 3.1 Opcode tests (console and Azahar): per translated class, random operands, flags and conditions; JIT block against `runOpcode()` from the same state (registers, flags, memory); `jitCost()` against `runOpcode()`. Mutation check: flip a condition
@@ -135,6 +136,10 @@ against it; the first difference prints the block address and the guest instruct
   otherwise the JIT needs a CPU time per frame below 50 ms - T_other for the 20 fps acceptance.
 - G1 (instruction cache): console test with blocks of 4, 16 and 64 words, 10^6 iterations, each iteration overwriting the block with different constant-returning code at the same address and running it; also a buffer wrap. Pass: every result
   correct. If it fails, in this order: (1) `svcFlushProcessDataCache` plus a repeated `PROT` call per new block; (2) Luma3DS's own SVCs `svcInvalidateInstructionCacheRange` (0x93) and `svcInvalidateEntireInstructionCache` (0x94), which `k11_extension/source/svc.c` installs in its SVC table (FACT, read in the Luma3DS tree; whether a homebrew process may call them is UNVERIFIED, they were not tried); repeat the test. If none passes the JIT stops. svcBackdoor is not used (it crashed twice in four runs, EQ-8c).
+  G1 result (FACT, console, `jit-3ds-g1` v1 and v2, 2026-11-30): data-cache flush only: FAIL (16 and 64 words: 996,090 of 10^6 results came from the old code; 4 words: 0 wrong, not relied on);
+  flush + repeated `PROT`: FAIL (74,103 and 99,606 of 10^5 wrong); svc 0x93 on a user address: kernel data abort with an instruction-cache maintenance fault (FSR 0x804, FAR = block address), never used;
+  svc 0x94 after every rewrite at one address: PASS (3 x 10^5, 0 wrong); fresh address per block in a 64-slot ring with svc 0x94 once per wrap: PASS (3 x 10^6, 0 wrong); the same ring without svc 0x94:
+  FAIL (11,615 wrong), so the wrap invalidation is required. svc 0x94 costs 3,298 ticks (about 12 us) per call. Consequence: section 2.8 policy (fresh addresses, svc 0x94 per wrap); G1 passes.
 - G2 (map updates): count `updateMap9`, `updateMap7`, VRAMCNT and WRAMCNT writes per frame on SM64DS and NSMB for frames 1..600. Pass: at most 50 per frame on average; otherwise the generation-counter design of 2.7 replaces the whole flush.
 
 | step | content | exit criterion |
