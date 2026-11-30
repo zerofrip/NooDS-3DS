@@ -25,6 +25,8 @@
 
 struct Pica3DStats {
     uint32_t frames = 0, polygons = 0, triangles = 0, drawCalls = 0;
+    uint32_t texDecoded = 0, texCached = 0, texBytes = 0;
+    uint64_t hashTicks = 0, decodeTicks = 0;
     uint32_t textured = 0, shadow = 0, wireframe = 0, wbuffer = 0, depthEqual = 0, skippedW = 0;   // per second, features not (yet) handled
     uint64_t buildTicks = 0, gpuTicks = 0, convTicks = 0;
 };
@@ -35,5 +37,8 @@ namespace Pica3D {
     Render3DBackend *backend();
     C3D_Tex *image(uint32_t id);                      // high-resolution 3D image of a returned id (512 x 512, 512 x 384 used)
     void setClipFix(const float m[16]);               // orientation of the offscreen target (TEST T4)
+    // Draws the high-resolution 3D image `id` over a native frame already drawn at (x, y) with the given scale on the current
+    // target (screen width w for the projection): sub-pixels whose 3D alpha is non-zero, inside pixels marked in `mask` (256 x 192)
+    void drawHiRes(uint32_t id, const uint8_t *mask, float x, float y, float scale, int screenWidth);
     extern int debug;                                 // bit 0: depth test always; bit 1: viewport 512 x 512; bit 2: z = -w / 2
 }

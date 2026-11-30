@@ -376,6 +376,8 @@ int main() {
                      (unsigned long)ps.frames, (unsigned long)ps.polygons, (unsigned long)ps.triangles, (unsigned long)ps.drawCalls,
                      ps.buildTicks / tpm / nf3, ps.gpuTicks / tpm / nf3, ps.convTicks / tpm / nf3, (unsigned long)ps.textured, (unsigned long)ps.shadow,
                      (unsigned long)ps.wireframe, (unsigned long)ps.wbuffer, (unsigned long)ps.depthEqual, (unsigned long)ps.skippedW);
+                logf("pica3d textures per second: decoded %lu cached %lu | ms per frame: hash %.2f decode %.2f | cache %lu KB\n", (unsigned long)ps.texDecoded,
+                     (unsigned long)ps.texCached, ps.hashTicks / tpm / nf3, ps.decodeTicks / tpm / nf3, (unsigned long)(ps.texBytes >> 10));
                 ps = Pica3DStats();
             }
             if (Settings::jit >= 2) {
@@ -406,6 +408,7 @@ int main() {
         C2D_TargetClear(botTarget, 0xFF000000);
         C2D_SceneBegin(topTarget);
         C2D_DrawImageAt(img[0], 40.0f, 0.0f, 0.0f, nullptr, 1.25f, 1.25f);
+        if (Settings::renderer3D && id3D && top3D) { C2D_Flush(); Pica3D::drawHiRes(id3D, mask3D, 40.0f, 0.0f, 1.25f, 400); C2D_Prepare(); }
         C2D_TextBufClear(textBuf);
         C2D_Text txt;
         C2D_TextParse(&txt, textBuf, fpsText);
@@ -413,6 +416,7 @@ int main() {
         C2D_DrawText(&txt, C2D_WithColor, 4.0f, 2.0f, 0.5f, 0.5f, 0.5f, 0xFF00FF00);
         C2D_SceneBegin(botTarget);
         C2D_DrawImageAt(img[1], 0.0f, 0.0f, 0.0f, nullptr, 1.25f, 1.25f);
+        if (Settings::renderer3D && id3D && !top3D) { C2D_Flush(); Pica3D::drawHiRes(id3D, mask3D + 256 * 192, 0.0f, 0.0f, 1.25f, 320); C2D_Prepare(); }
         C3D_FrameEnd(0);
         drawTicks += svcGetSystemTick() - td0;
     }

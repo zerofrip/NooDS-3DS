@@ -56,6 +56,8 @@ public:
     void dumpNative();                 // id returned by the backend for the frame being displayed
     uint8_t *texData(uint32_t address) { return getTexture(address); }
     uint8_t *palData(uint32_t address) { return getPalette(address); }
+    // One texel as the software renderer reads it (RGBA6), for decoding whole textures (s, t inside the texture)
+    uint32_t texel(const _Polygon *p, int s, int t) { return readTexture(const_cast<_Polygon*>(p), s, t); }
 
     Gpu3DRenderer(Core *core);
     ~Gpu3DRenderer();

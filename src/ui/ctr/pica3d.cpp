@@ -25,8 +25,10 @@
 #include <3ds.h>
 #include <citro3d.h>
 #include <cstring>
+#include <unordered_map>
 #include "pica3d.h"
 #include "pica3d_shbin.h"
+#include "display3d_shbin.h"
 #include "../../core/gpu/gpu_3d.h"
 
 Pica3DStats Pica3D::stats;
@@ -50,13 +52,185 @@ namespace {
 
     inline uint32_t rgb5To8(uint32_t c5) { return (c5 << 3) | (c5 >> 2); }
 
-    struct Batch { int first, count; bool translucent; uint8_t id; bool newDepth; bool equal; };
+    // Texture cache (design 6): key from the polygon's texture parameters, value the PICA texture and a hash of its source bytes
+    struct TexEntry { C3D_Tex tex; uint64_t hash = 0; uint32_t seenFrame = 0, lastUse = 0, bytes = 0; bool ok = false; };
+    std::unordered_map<uint64_t, TexEntry> texCache;
+    uint32_t frameCounter = 0, texBytesTotal = 0;
+    const uint32_t TEX_BUDGET = 16 << 20;
+    C3D_Tex toonTex;
+    uint16_t toonLast[32]; bool toonValid = false;
+
+    uint64_t texKey(const _Polygon &p) {
+        return (uint64_t)(p.textureAddr & 0x7FFFF) | ((uint64_t)(p.paletteAddr & 0x1FFFF) << 19) | ((uint64_t)p.textureFmt << 36) |
+               ((uint64_t)(__builtin_ctz(p.sizeS) - 3) << 39) | ((uint64_t)(__builtin_ctz(p.sizeT) - 3) << 42) | ((uint64_t)p.transparent0 << 45);
+    }
+
+    inline uint64_t mix(uint64_t h, uint32_t v) { h ^= v; h *= 0x9E3779B97F4A7C15ull; return h ^ (h >> 29); }
+
+    // Hash `len` bytes of texture (pal = false) or palette (pal = true) memory, slot by slot
+    uint64_t hashRange(Gpu3DRenderer *r, bool pal, uint32_t addr, uint32_t len, uint64_t h) {
+        uint32_t slotSize = pal ? 0x4000 : 0x20000;
+        while (len) {
+            uint32_t n = std::min(len, slotSize - (addr & (slotSize - 1)));
+            uint8_t *d = pal ? r->palData(addr) : r->texData(addr);
+            if (!d) { h = mix(h, 0xDEAD); }
+            else {
+                uint32_t i = 0, w;
+                for (; i + 4 <= n; i += 4) { memcpy(&w, d + i, 4); h = mix(h, w); }
+                for (; i < n; i++) h = mix(h, d[i]);
+            }
+            addr += n; len -= n;
+        }
+        return h;
+    }
+
+    uint64_t texHash(Gpu3DRenderer *r, const _Polygon &p) {
+        uint32_t texels = p.sizeS * p.sizeT;
+        uint64_t h = 0xCBF29CE484222325ull;
+        switch (p.textureFmt) {
+            case 1: return hashRange(r, true, p.paletteAddr, 64, hashRange(r, false, p.textureAddr, texels, h));
+            case 6: return hashRange(r, true, p.paletteAddr, 16, hashRange(r, false, p.textureAddr, texels, h));
+            case 2: return hashRange(r, true, p.paletteAddr, 8, hashRange(r, false, p.textureAddr, texels / 4, h));
+            case 3: return hashRange(r, true, p.paletteAddr, 32, hashRange(r, false, p.textureAddr, texels / 2, h));
+            case 4: return hashRange(r, true, p.paletteAddr, 512, hashRange(r, false, p.textureAddr, texels, h));
+            case 7: return hashRange(r, false, p.textureAddr, texels * 2, h);
+            case 5: {   // texels, the per-block palette data in slot 1, and the palette up to the highest block offset + 4 colours
+                h = hashRange(r, false, p.textureAddr, texels / 4, h);
+                uint32_t idx = 0x20000 + (p.textureAddr % 0x20000) / 2 + ((p.textureAddr / 0x20000 == 2) ? 0x10000 : 0);
+                h = hashRange(r, false, idx, texels / 8, h);
+                uint32_t maxOff = 0;
+                for (uint32_t b = 0; b < texels / 16; b++) {
+                    uint8_t *d = r->texData(idx + b * 2);
+                    if (!d) break;
+                    uint32_t off = (d[0] | (d[1] << 8)) & 0x3FFF;
+                    if (off > maxOff) maxOff = off;
+                }
+                return hashRange(r, true, p.paletteAddr, maxOff * 4 + 8, h);
+            }
+        }
+        return h;
+    }
+
+    inline uint32_t to8(uint32_t c6) { return (c6 << 2) | (c6 >> 4); }
+
+    // Decode with the software renderer's own texel function (exact) into a Morton-ordered RGBA8 texture;
+    // DS row t is stored at texture row t, and the vertex v coordinate is 1 - t / size (as uploadScreen in main_3ds)
+    bool decode(Gpu3DRenderer *r, const _Polygon &p, TexEntry &e) {
+        if (!e.ok) {
+            if (!C3D_TexInit(&e.tex, p.sizeS, p.sizeT, GPU_RGBA8)) return false;
+            C3D_TexSetFilter(&e.tex, GPU_NEAREST, GPU_NEAREST);
+            e.ok = true;
+            e.bytes = p.sizeS * p.sizeT * 4;
+            texBytesTotal += e.bytes;
+        }
+        uint32_t *dst = (uint32_t *)e.tex.data;
+        int w = p.sizeS, hgt = p.sizeT;
+        for (int t = 0; t < hgt; t++) {
+            for (int s = 0; s < w; s++) {
+                uint32_t c = r->texel(&p, s, t);
+                uint32_t rgba = (to8(c & 0x3F) << 24) | (to8((c >> 6) & 0x3F) << 16) | (to8((c >> 12) & 0x3F) << 8) | to8((c >> 18) & 0x3F);
+                int tile = (t >> 3) * (w >> 3) + (s >> 3);
+                int ix = s & 7, iy = t & 7;
+                int morton = (ix & 1) | ((iy & 1) << 1) | ((ix & 2) << 1) | ((iy & 2) << 2) | ((ix & 4) << 2) | ((iy & 4) << 3);
+                dst[tile * 64 + morton] = rgba;
+            }
+        }
+        C3D_TexFlush(&e.tex);
+        return true;
+    }
+
+    TexEntry *texture(Gpu3DRenderer *r, const _Polygon &p) {
+        Pica3DStats &st = Pica3D::stats;
+        uint64_t key = texKey(p);
+        TexEntry &e = texCache[key];
+        e.lastUse = frameCounter;
+        if (e.seenFrame != frameCounter || !e.ok) {
+            uint64_t t0 = svcGetSystemTick();
+            uint64_t h = texHash(r, p);
+            st.hashTicks += svcGetSystemTick() - t0;
+            e.seenFrame = frameCounter;
+            if (!e.ok || h != e.hash) {
+                uint64_t t1 = svcGetSystemTick();
+                if (!decode(r, p, e)) return nullptr;
+                e.hash = h;
+                st.texDecoded++;
+                st.decodeTicks += svcGetSystemTick() - t1;
+            }
+            else st.texCached++;
+        }
+        return &e;
+    }
+
+    void evictTextures() {
+        if (texBytesTotal <= TEX_BUDGET) return;
+        for (auto it = texCache.begin(); it != texCache.end() && texBytesTotal > TEX_BUDGET * 3 / 4; ) {
+            if (frameCounter - it->second.lastUse > 60 && it->second.ok) {
+                C3D_TexDelete(&it->second.tex);
+                texBytesTotal -= it->second.bytes;
+                it = texCache.erase(it);
+            }
+            else ++it;
+        }
+    }
+
+    void updateToon(const uint16_t *table) {
+        if (toonValid && !memcmp(toonLast, table, sizeof(toonLast))) return;
+        memcpy(toonLast, table, sizeof(toonLast));
+        toonValid = true;
+        uint32_t *dst = (uint32_t *)toonTex.data;
+        for (int t = 0; t < 8; t++) {
+            for (int s = 0; s < 32; s++) {
+                uint32_t c = table[s];
+                uint32_t r5 = c & 0x1F, g5 = (c >> 5) & 0x1F, b5 = (c >> 10) & 0x1F;
+                uint32_t rgba = (rgb5To8(r5) << 24) | (rgb5To8(g5) << 16) | (rgb5To8(b5) << 8) | 0xFF;
+                int tile = (t >> 3) * 4 + (s >> 3);
+                int ix = s & 7, iy = t & 7;
+                int morton = (ix & 1) | ((iy & 1) << 1) | ((ix & 2) << 1) | ((iy & 2) << 2) | ((ix & 4) << 2) | ((iy & 4) << 3);
+                dst[tile * 64 + morton] = rgba;
+            }
+        }
+        C3D_TexFlush(&toonTex);
+    }
+
+    // Texture environment per mode (design 5); tex = polygon textured, mode 0 modulate, 1 decal, 2 toon/highlight
+    void setTexEnv(bool tex, int mode, bool highlight) {
+        C3D_TexEnv *e0 = C3D_GetTexEnv(0), *e1 = C3D_GetTexEnv(1);
+        C3D_TexEnvInit(e0);
+        C3D_TexEnvInit(e1);   // stage 1 passes the previous result by default
+        if (mode == 2 && !highlight) {          // toon
+            if (tex) { C3D_TexEnvSrc(e0, C3D_RGB, GPU_TEXTURE0, GPU_TEXTURE1, GPU_PRIMARY_COLOR); C3D_TexEnvFunc(e0, C3D_RGB, GPU_MODULATE);
+                       C3D_TexEnvSrc(e0, C3D_Alpha, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR); C3D_TexEnvFunc(e0, C3D_Alpha, GPU_MODULATE); }
+            else { C3D_TexEnvSrc(e0, C3D_RGB, GPU_TEXTURE1, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR); C3D_TexEnvFunc(e0, C3D_RGB, GPU_REPLACE);
+                   C3D_TexEnvSrc(e0, C3D_Alpha, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR); C3D_TexEnvFunc(e0, C3D_Alpha, GPU_REPLACE); }
+            return;
+        }
+        if (mode == 1 && tex) {                 // decal
+            C3D_TexEnvSrc(e0, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_TEXTURE0);
+            C3D_TexEnvOpRgb(e0, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA);
+            C3D_TexEnvFunc(e0, C3D_RGB, GPU_INTERPOLATE);
+            C3D_TexEnvSrc(e0, C3D_Alpha, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR); C3D_TexEnvFunc(e0, C3D_Alpha, GPU_REPLACE);
+        }
+        else if (tex) {                         // modulate, and the first stage of highlight
+            C3D_TexEnvSrc(e0, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR); C3D_TexEnvFunc(e0, C3D_Both, GPU_MODULATE);
+        }
+        else {
+            C3D_TexEnvSrc(e0, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR); C3D_TexEnvFunc(e0, C3D_Both, GPU_REPLACE);
+        }
+        if (mode == 2 && highlight) {           // highlight: previous + toon colour
+            C3D_TexEnvSrc(e1, C3D_RGB, GPU_PREVIOUS, GPU_TEXTURE1, GPU_PRIMARY_COLOR); C3D_TexEnvFunc(e1, C3D_RGB, GPU_ADD);
+            C3D_TexEnvSrc(e1, C3D_Alpha, GPU_PREVIOUS, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR); C3D_TexEnvFunc(e1, C3D_Alpha, GPU_REPLACE);
+        }
+    }
+
+    struct Batch { int first, count; bool translucent; uint8_t id; bool newDepth; bool equal; TexEntry *tex; uint32_t wrap; uint8_t mode; };
 
     uint32_t renderFrame(void *, const Render3DFrame &f, uint32_t *out) {
         if (!ready) return 0;
         uint64_t t0 = svcGetSystemTick();
         Pica3DStats &st = Pica3D::stats;
         st.frames++;
+        frameCounter++;
+        updateToon(f.toonTable);
 
         // Vertex buffer: opaque polygons first, then the deferred ones (F5 order), fans after uncrossing (F2)
         static Batch batches[4096];
@@ -68,7 +242,10 @@ namespace {
                 if (deferred != (pass == 1)) continue;
                 if (p.mode == 3) { st.shadow++; continue; }          // shadow polygons are not drawn in M3a/M3b
                 if (p.alpha == 0) { st.wireframe++; continue; }      // wireframe: not drawn (counted)
-                if (p.textureFmt) st.textured++;
+                TexEntry *te = nullptr;
+                if (p.textureFmt && p.sizeS >= 8 && p.sizeT >= 8) { te = texture(f.renderer, p); st.textured++; }
+                uint32_t wrap = GPU_TEXTURE_WRAP_S(p.repeatS ? (p.flipS ? GPU_MIRRORED_REPEAT : GPU_REPEAT) : GPU_CLAMP_TO_EDGE) |
+                                GPU_TEXTURE_WRAP_T(p.repeatT ? (p.flipT ? GPU_MIRRORED_REPEAT : GPU_REPEAT) : GPU_CLAMP_TO_EDGE);
                 if (p.wBuffer) st.wbuffer++;
                 if (p.depthTestEqual) st.depthEqual++;
                 const Vertex *v[10];
@@ -80,9 +257,9 @@ namespace {
                 // Batch: pass 2 never spans two polygon IDs or depth rules (design 5)
                 bool newDepth = (pass == 0) || p.transNewDepth;
                 if (!nb || batches[nb - 1].translucent != (pass == 1) || (pass == 1 && (batches[nb - 1].id != p.id || batches[nb - 1].newDepth != newDepth))
-                    || batches[nb - 1].equal != p.depthTestEqual) {
+                    || batches[nb - 1].equal != p.depthTestEqual || batches[nb - 1].tex != te || (te && batches[nb - 1].wrap != wrap) || batches[nb - 1].mode != p.mode) {
                     if (nb == 4096) break;
-                    batches[nb++] = { nv, 0, pass == 1, p.id, newDepth, p.depthTestEqual };
+                    batches[nb++] = { nv, 0, pass == 1, p.id, newDepth, p.depthTestEqual, te, wrap, p.mode };
                 }
                 float a = p.alpha / 63.0f;
                 for (int k = 1; k + 1 < p.size; k++) {
@@ -99,7 +276,8 @@ namespace {
                         o.g = ((s->color >> 6) & 0x3F) / 63.0f;
                         o.b = ((s->color >> 12) & 0x3F) / 63.0f;
                         o.a = a;
-                        o.s = 0; o.t = 0;
+                        o.s = te ? s->s / (16.0f * p.sizeS) : 0;
+                        o.t = te ? 1.0f - s->t / (16.0f * p.sizeT) : 0;
                     }
                     st.triangles++;
                 }
@@ -140,11 +318,9 @@ namespace {
         BufInfo_Init(bi);
         BufInfo_Add(bi, vbuf, sizeof(Vtx), 3, 0x210);
 
-        C3D_TexEnv *env = C3D_GetTexEnv(0);
-        C3D_TexEnvInit(env);
-        C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-        C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
-        for (int k = 1; k < 6; k++) C3D_TexEnvInit(C3D_GetTexEnv(k));
+        for (int k = 2; k < 6; k++) C3D_TexEnvInit(C3D_GetTexEnv(k));
+        C3D_TexBind(1, &toonTex);
+        bool highlight = f.disp3DCnt & BIT(1);
         C3D_CullFace(GPU_CULL_NONE);
         C3D_DepthMap(true, -1.0f, 0.0f);
         C3D_AlphaTest(true, GPU_GREATER, 0);                  // alpha-0 pixels are never written (F5)
@@ -153,7 +329,9 @@ namespace {
         for (int b = 0; b < nb; b++) {
             const Batch &bt = batches[b];
             if (!bt.count) continue;
-            GPU_TESTFUNC df = (Pica3D::debug & 1) ? GPU_ALWAYS : bt.equal ? GPU_LEQUAL : GPU_LESS;   // smaller depth is nearer (F5); depth-equal approximated (TEST T3)
+            GPU_TESTFUNC df = (Pica3D::debug & 1) ? GPU_ALWAYS : bt.equal ? GPU_LEQUAL : GPU_LESS;
+            if (bt.tex) { bt.tex->tex.param = (bt.tex->tex.param & ~(GPU_TEXTURE_WRAP_S(3) | GPU_TEXTURE_WRAP_T(3))) | bt.wrap; C3D_TexBind(0, &bt.tex->tex); }
+            setTexEnv(bt.tex != nullptr, bt.mode, highlight);   // smaller depth is nearer (F5); depth-equal approximated (TEST T3)
             if (!bt.translucent) {
                 C3D_DepthTest(true, df, GPU_WRITE_ALL);
                 C3D_StencilTest(true, GPU_ALWAYS, 1, 0xFF, 0xFF);
@@ -200,6 +378,8 @@ namespace {
             }
         }
         st.convTicks += svcGetSystemTick() - t2;
+        evictTextures();
+        st.texBytes = texBytesTotal;
         return id;
     }
 }
@@ -215,6 +395,9 @@ bool Pica3D::init() {
         target[i] = C3D_RenderTargetCreateFromTex(&images[i], GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
         if (!target[i]) return false;
     }
+    if (!C3D_TexInit(&toonTex, 32, 8, GPU_RGBA8)) return false;
+    C3D_TexSetFilter(&toonTex, GPU_NEAREST, GPU_NEAREST);
+    C3D_TexSetWrap(&toonTex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
     vbuf = (Vtx *)linearAlloc(MAX_VTX * sizeof(Vtx));
     lin = (uint32_t *)linearAlloc(512 * 512 * 4);
     if (!vbuf || !lin) return false;
@@ -222,6 +405,85 @@ bool Pica3D::init() {
     be.user = nullptr;
     ready = true;
     return true;
+}
+
+namespace {
+    DVLB_s *dispDvlb = nullptr;
+    shaderProgram_s dispProgram;
+    int locProj = -1;
+    C3D_Tex maskTex;
+    struct DVtx { float x, y, z, u0, v0, u1, v1; };   // 28 bytes: float3, float2, float2
+    DVtx *dquad = nullptr;
+    bool dispReady = false, dispTried = false;
+}
+
+static bool initDisplay() {
+    dispDvlb = DVLB_ParseFile((u32 *)display3d_shbin, display3d_shbin_size);
+    if (!dispDvlb) return false;
+    shaderProgramInit(&dispProgram);
+    shaderProgramSetVsh(&dispProgram, &dispDvlb->DVLE[0]);
+    locProj = shaderInstanceGetUniformLocation(dispProgram.vertexShader, "projection");
+    if (!C3D_TexInit(&maskTex, 256, 256, GPU_A8)) return false;
+    C3D_TexSetFilter(&maskTex, GPU_NEAREST, GPU_NEAREST);
+    memset(maskTex.data, 0, 256 * 256);
+    dquad = (DVtx *)linearAlloc(4 * sizeof(DVtx));
+    return dquad != nullptr;
+}
+
+void Pica3D::drawHiRes(uint32_t id, const uint8_t *mask, float x, float y, float scale, int screenWidth) {
+    if (Pica3D::debug & 8) return;          // debug: no merge
+    if (!dispTried) { dispTried = true; dispReady = initDisplay(); }
+    C3D_Tex *img = Pica3D::image(id);
+    if (!img || !dispReady) return;
+    // Mask: A8, 255 where the composited native pixel came from the 3D layer (F4), Morton order, row y at texture row y
+    uint8_t *dst = (uint8_t *)maskTex.data;
+    for (int yy = 0; yy < 192; yy++)
+        for (int xx = 0; xx < 256; xx++) {
+            int tile = (yy >> 3) * 32 + (xx >> 3), ix = xx & 7, iy = yy & 7;
+            int morton = (ix & 1) | ((iy & 1) << 1) | ((ix & 2) << 1) | ((iy & 2) << 2) | ((ix & 4) << 2) | ((iy & 4) << 3);
+            dst[tile * 64 + morton] = mask[yy * 256 + xx] ? 255 : 0;
+        }
+    C3D_TexFlush(&maskTex);
+    // Quad: the 256 x 192 frame at (x, y) scaled; the 3D image uses rows 0..383 of 512, the mask rows 0..191 of 256 (v = 1 is row 0)
+    float w = 256 * scale, h = 192 * scale;
+    DVtx q[4] = {
+        { x,     y,     0.5f, 0.0f, 1.0f, 0.0f, 1.0f },
+        { x,     y + h, 0.5f, 0.0f, 1.0f - 384.0f / 512, 0.0f, 1.0f - 192.0f / 256 },
+        { x + w, y,     0.5f, 1.0f, 1.0f, 1.0f, 1.0f },
+        { x + w, y + h, 0.5f, 1.0f, 1.0f - 384.0f / 512, 1.0f, 1.0f - 192.0f / 256 },
+    };
+    memcpy(dquad, q, sizeof(q));
+    GSPGPU_FlushDataCache(dquad, sizeof(q));
+    C3D_BindProgram(&dispProgram);
+    C3D_Mtx proj;
+    Mtx_OrthoTilt(&proj, 0.0f, (float)screenWidth, 240.0f, 0.0f, 1.0f, -1.0f, true);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, locProj, &proj);
+    C3D_AttrInfo *ai = C3D_GetAttrInfo();
+    AttrInfo_Init(ai);
+    AttrInfo_AddLoader(ai, 0, GPU_FLOAT, 3);
+    AttrInfo_AddLoader(ai, 1, GPU_FLOAT, 2);
+    AttrInfo_AddLoader(ai, 2, GPU_FLOAT, 2);
+    C3D_BufInfo *bi = C3D_GetBufInfo();
+    BufInfo_Init(bi);
+    BufInfo_Add(bi, dquad, sizeof(DVtx), 3, 0x210);
+    C3D_TexSetFilter(img, GPU_LINEAR, GPU_LINEAR);   // 512 -> 320 pixels
+    if (!(Pica3D::debug & 32)) C3D_TexBind(0, img); else C3D_TexBind(0, &maskTex);
+    if (!(Pica3D::debug & 16)) C3D_TexBind(1, &maskTex);
+    C3D_TexEnv *e0 = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(e0);
+    C3D_TexEnvSrc(e0, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+    C3D_TexEnvFunc(e0, C3D_RGB, GPU_REPLACE);
+    C3D_TexEnvSrc(e0, C3D_Alpha, GPU_TEXTURE0, (Pica3D::debug & 16) ? GPU_PRIMARY_COLOR : GPU_TEXTURE1, GPU_PRIMARY_COLOR);
+    C3D_TexEnvFunc(e0, C3D_Alpha, GPU_MODULATE);
+    for (int k = 1; k < 6; k++) C3D_TexEnvInit(C3D_GetTexEnv(k));
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_StencilTest(false, GPU_ALWAYS, 0, 0, 0);
+    C3D_AlphaTest(true, GPU_GREATER, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_DrawArrays(GPU_TRIANGLE_STRIP, 0, 4);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    C3D_TexSetFilter(img, GPU_NEAREST, GPU_NEAREST);
 }
 
 Render3DBackend *Pica3D::backend() { return &be; }
