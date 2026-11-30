@@ -86,6 +86,8 @@ static void readOptions() {
         else if (sscanf(line, "p3ddebug=%d", &v) == 1) Pica3D::debug = v;
         else if (sscanf(line, "p3dprobe=%d", &v) == 1) g_p3dProbe = v;
         else if (sscanf(line, "dump3d=%d", &v) == 1) { Settings::dump3DFrame = v; Settings::dump3DPath = "sdmc:/noods/dump3d.bin"; }
+        else if (sscanf(line, "dump3dstep=%d", &v) == 1) Settings::dump3DStep = v;
+        else if (sscanf(line, "dump3dcount=%d", &v) == 1) Settings::dump3DCount = v;
         else if (sscanf(line, "rom=%255s", g_rom) == 1) {}
         else if (sscanf(line, "exitafter=%d", &v) == 1) g_exitAfter = v;
         else if (sscanf(line, "mut=%d", &v) == 1) Jit::mutation = v;

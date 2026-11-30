@@ -53,7 +53,8 @@ public:
     bool usesBackend();
     uint32_t backendId = 0;
     int frameNo = 0;                        // 3D frames drawn (drawScanline(0) calls)
-    void dumpNative();                 // id returned by the backend for the frame being displayed
+    void dumpNative();
+    bool dumpDue();                 // id returned by the backend for the frame being displayed
     uint8_t *texData(uint32_t address) { return getTexture(address); }
     uint8_t *palData(uint32_t address) { return getPalette(address); }
     // One texel as the software renderer reads it (RGBA6), for decoding whole textures (s, t inside the texture)

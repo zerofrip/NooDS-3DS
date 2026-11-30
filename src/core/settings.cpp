@@ -40,6 +40,8 @@ int Settings::jit = 0;
 int Settings::renderer3D = 0;
 int Settings::dump3DFrame = 0;
 std::string Settings::dump3DPath = "dump3d.bin";
+int Settings::dump3DStep = 0;
+int Settings::dump3DCount = 1;
 int Settings::jitQuantum = 256;
 int Settings::rtcFixed = 0;
 

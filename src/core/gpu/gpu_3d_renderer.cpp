@@ -71,9 +71,17 @@ uint32_t Gpu3DRenderer::rgba5ToRgba6(uint32_t color) {
     return (a << 18) | (b << 12) | (g << 6) | r;
 }
 
+bool Gpu3DRenderer::dumpDue() {
+    if (!Settings::dump3DFrame) return false;
+    if (!Settings::dump3DStep) return frameNo == Settings::dump3DFrame;
+    int d = frameNo - Settings::dump3DFrame;
+    return d >= 0 && d % Settings::dump3DStep == 0 && d / Settings::dump3DStep < Settings::dump3DCount;
+}
+
 void Gpu3DRenderer::dumpNative() {
     // The native samples as the 2D engine reads them: word getLine(y)[x << resShift], 256 x 192 little-endian words
-    FILE *f = fopen(Settings::dump3DPath.c_str(), "wb");
+    std::string path = Settings::dump3DStep ? Settings::dump3DPath + "_" + std::to_string(frameNo) : Settings::dump3DPath;
+    FILE *f = fopen(path.c_str(), "wb");
     if (!f) return;
     for (int y = 0; y < 192; y++)
         for (int x = 0; x < 256; x++) {
@@ -138,7 +146,7 @@ void Gpu3DRenderer::drawScanline(int line) {
             Render3DFrame f = { core->gpu3D.polygonsOut, core->gpu3D.polygonCountOut, core->gpu3D.verticesOut, core->gpu3D.vertexCountOut,
                 disp3DCnt, clearColor, clearDepth, toonTable, edgeColor, fogColor, fogOffset, fogTable, this };
             backendId = backend->renderFrame(backend->user, f, framebuffer[0]);
-            if (frameNo == Settings::dump3DFrame) dumpNative();
+            if (dumpDue()) dumpNative();
         }
         return;
     }
@@ -190,7 +198,7 @@ void Gpu3DRenderer::drawScanline(int line) {
                 if (i > 0) finishScanline(i - 1);
                 if (i == 383) finishScanline(383);
             }
-            if (line == 191 && frameNo == Settings::dump3DFrame) dumpNative();
+            if (line == 191 && dumpDue()) dumpNative();
         }
         else {
             // Draw one scanline at a time

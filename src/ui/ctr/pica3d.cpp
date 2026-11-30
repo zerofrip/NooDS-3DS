@@ -232,7 +232,7 @@ namespace {
         }
     }
 
-    struct Batch { int first, count; bool translucent; uint8_t id; bool newDepth; bool equal; TexEntry *tex; uint32_t wrap; uint8_t mode; };
+    struct Batch { int first, count; bool translucent; uint8_t id; bool newDepth; bool equal; TexEntry *tex; uint32_t wrap; uint8_t mode; bool wbuf; };
 
     uint32_t renderFrame(void *, const Render3DFrame &f, uint32_t *out) {
         if (!ready) return 0;
@@ -268,9 +268,10 @@ namespace {
                 // Batch: pass 2 never spans two polygon IDs or depth rules (design 5)
                 bool newDepth = (pass == 0) || p.transNewDepth;
                 if (!nb || batches[nb - 1].translucent != (pass == 1) || (pass == 1 && (batches[nb - 1].id != p.id || batches[nb - 1].newDepth != newDepth))
-                    || batches[nb - 1].equal != p.depthTestEqual || batches[nb - 1].tex != te || (te && batches[nb - 1].wrap != wrap) || batches[nb - 1].mode != p.mode) {
+                    || batches[nb - 1].equal != p.depthTestEqual || batches[nb - 1].tex != te || (te && batches[nb - 1].wrap != wrap) || batches[nb - 1].mode != p.mode
+                    || batches[nb - 1].wbuf != p.wBuffer) {
                     if (nb == 4096) break;
-                    batches[nb++] = { nv, 0, pass == 1, p.id, newDepth, p.depthTestEqual, te, wrap, p.mode };
+                    batches[nb++] = { nv, 0, pass == 1, p.id, newDepth, p.depthTestEqual, te, wrap, p.mode, p.wBuffer };
                 }
                 float a = p.alpha / 63.0f;
                 for (int k = 1; k + 1 < p.size; k++) {
@@ -282,7 +283,10 @@ namespace {
                         Vtx &o = vbuf[nv++];
                         o.x = (s->x / 256.0f - 1.0f) * w;
                         o.y = (1.0f - s->y / 192.0f) * w;
-                        o.z = (Pica3D::debug & 4) ? -0.5f * w : -((float)(uint32_t)s->z / 16777216.0f) * w;
+                        // Z polygons: z_ndc = -d (screen-linear, F5); W-buffer polygons (design 4, T2): the PICA's W-buffer mode takes the
+                        // depth from clip z without the divide, interpolated perspective-correctly, so clip z = -w / 2^24 gives NooDS's order
+                        if (p.wBuffer) o.z = -w / 16777216.0f;
+                        else o.z = (Pica3D::debug & 4) ? -0.5f * w : -((float)(uint32_t)s->z / 16777216.0f) * w;
                         o.w = w;
                         o.r = ((s->color >> 0) & 0x3F) / 63.0f;
                         o.g = ((s->color >> 6) & 0x3F) / 63.0f;
@@ -346,6 +350,7 @@ namespace {
             const Batch &bt = batches[b];
             if (!bt.count) continue;
             GPU_TESTFUNC df = (Pica3D::debug & 1) ? GPU_ALWAYS : bt.equal ? GPU_LEQUAL : GPU_LESS;
+            C3D_DepthMap(!bt.wbuf, -1.0f, 0.0f);
             Pica3D::stage = 1000 + b;
             if (bt.tex) { bt.tex->tex.param = (bt.tex->tex.param & ~(GPU_TEXTURE_WRAP_S(3) | GPU_TEXTURE_WRAP_T(3))) | bt.wrap; C3D_TexBind(0, &bt.tex->tex); }
             setTexEnv(bt.tex != nullptr, bt.mode, highlight);   // smaller depth is nearer (F5); depth-equal approximated (TEST T3)
