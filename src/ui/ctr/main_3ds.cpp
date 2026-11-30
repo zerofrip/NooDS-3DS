@@ -67,8 +67,8 @@ static int g_input = 1;        // options.txt input=0: no keys or touches reach 
 static int g_jitTest = 0;      // options.txt jittest=N: run the JIT opcode test with N cases after loading, then exit (mut=K selects a mutation)
 static int g_p3dProbe = 0;
 void picaStandaloneProbe(FILE *log, const char *tag);
-static int g_renderer3d = 0;   // options.txt renderer3d=1: the DS 3D layer on the PICA200 (docs/PICA3D_M3_DESIGN.md)
-static int g_thread2D = 0;     // options.txt thread2d=1: the 2D scanlines on core 2 of a New 3DS
+static int g_renderer3d = 1;   // options.txt renderer3d=0: software 3D instead of the PICA200 (docs/PICA3D_M3_DESIGN.md; default since 2026-11-30)
+static int g_thread2D = 1;     // options.txt thread2d=0: the 2D scanlines on the main thread instead of core 2 of a New 3DS (default 1 since 2026-11-30)
 static int g_vsync = 0;        // options.txt vsync=1: wait for V-blank before each display frame
 static int g_gpuMerge = 1;   // options.txt merge=0: the CPU alpha pass instead of the GPU merge (mask texture + alpha test; 1.8 ms against 10.3 ms on the console)
 static char g_rom[256] = "";   // options.txt rom=<path>: load this ROM without the chooser (automated tests)
