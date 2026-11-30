@@ -91,7 +91,19 @@ void Gpu3DRenderer::dumpNative() {
     fclose(f);
 }
 
+void Gpu3DRenderer::finishBackend() {
+    // The first caller (emulation thread or the 2D thread) waits for the GPU and converts; a second caller waits for it
+    int expected = 1;
+    if (backendPending.compare_exchange_strong(expected, 2)) {
+        backend->finishFrame(backend->user, framebuffer[0]);
+        if (dumpDue()) dumpNative();
+        backendPending.store(0);
+    }
+    while (backendPending.load() == 2) std::this_thread::yield();
+}
+
 uint32_t *Gpu3DRenderer::getLine(int line) {
+    if (backendPending.load()) finishBackend();
     // Get 2 lines when high-res is enabled, to ensure they're both finished
     if (resShift) {
         uint32_t *data = getLine1(line * 2);
@@ -145,8 +157,10 @@ void Gpu3DRenderer::drawScanline(int line) {
             resShift = Settings::highRes3D;
             Render3DFrame f = { core->gpu3D.polygonsOut, core->gpu3D.polygonCountOut, core->gpu3D.verticesOut, core->gpu3D.vertexCountOut,
                 disp3DCnt, clearColor, clearDepth, toonTable, edgeColor, fogColor, fogOffset, fogTable, this };
+            finishBackend();   // a previous frame whose lines were never read
             backendId = backend->renderFrame(backend->user, f, framebuffer[0]);
-            if (dumpDue()) dumpNative();
+            if (backend->finishFrame) backendPending.store(1);
+            else if (dumpDue()) dumpNative();
         }
         return;
     }

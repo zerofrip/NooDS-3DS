@@ -633,6 +633,10 @@ void Gpu::scanline355() {
         core->gpu2D[0].reloadRegisters();
         core->gpu2D[1].reloadRegisters();
 
+        // A 3D backend's frame (submitted 48 scanlines ago) is finished here, on the emulation thread, before line 0 is drawn
+        if (core->gpu3DRenderer.backendPending.load())
+            core->gpu3DRenderer.finishBackend();
+
         // Start the 2D thread if enabled
         if (Settings::threaded2D && frames == 0 && !thread) {
             running.store(true);

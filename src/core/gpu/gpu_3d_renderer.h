@@ -44,6 +44,9 @@ struct Render3DBackend {
     // Renders the frame; writes the native samples into `out` at word (2y) * 512 + 2x for y < 192, x < 256, as
     // BIT(26) | RGB6 | A6 << 18; returns the id of the high-resolution image kept for the display (0 = none)
     uint32_t (*renderFrame)(void *user, const Render3DFrame &frame, uint32_t *out);
+    // Optional: when set, renderFrame only submits the GPU work and finishFrame waits for it and writes `out`; the core calls it
+    // before the first use of the 3D lines (the GPU then overlaps the 48 scanlines NooDS draws the 3D in advance)
+    void (*finishFrame)(void *user, uint32_t *out);
     void *user;
 };
 
@@ -52,6 +55,8 @@ public:
     void setBackend(Render3DBackend *b) { backend = b; }
     bool usesBackend();
     uint32_t backendId = 0;
+    std::atomic<int> backendPending{0};     // 1: submitted, not finished; 2: being finished
+    void finishBackend();
     int frameNo = 0;                        // 3D frames drawn (drawScanline(0) calls)
     void dumpNative();
     bool dumpDue();                 // id returned by the backend for the frame being displayed

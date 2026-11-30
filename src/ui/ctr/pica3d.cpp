@@ -393,12 +393,20 @@ namespace {
             GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
         Pica3D::stage = 150;
         C3D_FrameEnd(GX_CMDLIST_FLUSH);
+        st.gpuTicks += svcGetSystemTick() - t1;   // submission; the wait is counted in finishFrame
+        return id;
+    }
+
+    void finishFrame(void *, uint32_t *out) {
+        // Wait for the submitted render, transfer and copy, then write the native samples
+        Pica3DStats &st = Pica3D::stats;
+        uint64_t t1 = svcGetSystemTick();
         C3D_FrameBegin(0);                                    // waits until the queue (render, transfer, copy) is done
         C3D_FrameEnd(GX_CMDLIST_FLUSH);
         Pica3D::stage = 160;
         GSPGPU_InvalidateDataCache(lin, 512 * 512 * 4);
         uint64_t t2 = svcGetSystemTick();
-        st.gpuTicks += t2 - t1;
+        st.waitTicks += t2 - t1;
 
         // Native samples (2x, 2y) of the 512 x 384 image (row order: TEST T4)
         for (int y = 0; y < 192; y++) {
@@ -411,7 +419,6 @@ namespace {
         st.convTicks += svcGetSystemTick() - t2;
         evictTextures();
         st.texBytes = texBytesTotal;
-        return id;
     }
 }
 
@@ -435,6 +442,7 @@ bool Pica3D::init() {
     lin = (uint32_t *)linearAlloc(512 * 512 * 4);
     if (!vbuf || !lin) return false;
     be.renderFrame = renderFrame;
+    be.finishFrame = finishFrame;
     be.user = nullptr;
     ready = true;
     return true;

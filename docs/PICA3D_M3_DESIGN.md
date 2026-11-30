@@ -208,6 +208,20 @@ struct Render3DBackend {
 - Open: 9.2 as a separate unit test (the decoders call the software renderer's own texel function, so only the swizzle and the V orientation
   are new; T4 covers both), 9.4 final-image comparison, fog/shadow/edge marking (M3c).
 
+## 12a. Speed work after M3 (console, SM64DS demo scene, 2026-11-30)
+| Step | Frames per second |
+|---|---|
+| Software 3D, interpreter | 5.0 |
+| PICA 3D (renderer3d=1) | 9.2 |
+| 2D scanlines on core 2 (thread2d=1), no V-blank wait in the display loop | 11.6 |
+| High-resolution merge on the GPU (mask texture and alpha test; the earlier hang was the command-list flush) | 12.9 |
+| Memory read/write as one load/store; inlined 2D pixel helpers (gprof) | 13.5 |
+| `jit=0` instead of `jit=2` (the JIT is slower in SM64DS: short blocks, many dispatcher exits) | 15.4 |
+| Asynchronous 3D: `renderFrame` submits at NooDS's own time (48 scanlines ahead, scanline 215), `finishFrame` waits and converts at the start of scanline 0 on the emulation thread (3.2 ms wait left of 7.3) | 16.6 |
+Every step: CPU traces equal (600 frames) and, for 2D changes, frame CRCs equal on six ROMs on the PC. Rejected: an engine B worker on core 1
+(`thread2d=2`, 11.5 frames per second: the system core is shared). Defaults since then: `renderer3d=1`, `thread2d=1`, `jit=0`. A GPU 2D compositor (B2) is not
+started: per-scanline register effects would have to be reproduced on the GPU.
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,

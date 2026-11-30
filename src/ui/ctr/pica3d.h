@@ -29,7 +29,7 @@ struct Pica3DStats {
     uint32_t texDecoded = 0, texCached = 0, texBytes = 0;
     uint64_t hashTicks = 0, decodeTicks = 0;
     uint32_t textured = 0, shadow = 0, wireframe = 0, wbuffer = 0, depthEqual = 0, skippedW = 0;   // per second, features not (yet) handled
-    uint64_t buildTicks = 0, gpuTicks = 0, convTicks = 0;
+    uint64_t buildTicks = 0, gpuTicks = 0, convTicks = 0, waitTicks = 0;   // gpu: submission; wait: the overlap that was left
 };
 
 namespace Pica3D {
