@@ -200,7 +200,13 @@ struct Render3DBackend {
   of the covered pixels (7.3 % of the cube's pixels); SM64DS frame 200: 735 of 755 3D pixels in both, 0.27 % colour difference. Console: CPU traces
   equal to the software renderer's (9.1) for 422 frames of Textured_Cube and 600 frames of SM64DS; SM64DS demo scene: 3D 10.6 ms per frame (101 ms
   before), 9.2 frames per second (5.0 before); 2D (27.9 ms per frame) is now the largest cost.
-- Open: T1-T5 (`gx3dtests`), W-buffer mode (T2), 9.3/9.4 on the console, 9.2 decoder unit test, fog/shadow/edge marking (M3c).
+- T1-T5 (`tools/gx3dtests`, scenes T1, T2, T3, T4, T5a with blending, T5b without; 3D frames 30, 90, ..., 330): native samples equal to
+  the software renderer's (coverage and colour, 0 differing pixels) in Azahar and on the console. W-buffer polygons now use the PICA's W-buffer
+  mode with clip z = -w / 2^24 (T2 decided it; the Z path gave 30 % of T2's polygon pixels in the wrong order).
+- SM64DS title (3D frame 200, Azahar): 725 of 755 polygon pixels in both (the 30 others on right and bottom edges: fill rule, not fixed in M3),
+  colour difference above 4 in 0.27 % of the covered pixels. Console with the W-buffer mode: CPU trace equal for 600 frames, 9.2 frames per second.
+- Open: 9.2 as a separate unit test (the decoders call the software renderer's own texel function, so only the swizzle and the V orientation
+  are new; T4 covers both), 9.4 final-image comparison, fog/shadow/edge marking (M3c).
 
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
