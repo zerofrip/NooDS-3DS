@@ -84,7 +84,8 @@ void Gpu2D::loadState(FILE *file) {
     fread(&masterBright, sizeof(masterBright), 1, file);
 }
 
-uint32_t Gpu2D::rgb5ToRgb6(uint32_t color) {
+// Inlined (only this file uses it): the 2D hot paths call it per pixel (gprof, 2026-11-30)
+FORCE_INLINE uint32_t Gpu2D::rgb5ToRgb6(uint32_t color) {
     // Convert an RGB5 value to an RGB6 value (the way the 2D engine does it)
     // Also keep the extra bits because some of them are used to keep track of stuff
     uint8_t r = ((color << 1) & 0x3E);
@@ -443,7 +444,7 @@ void Gpu2D::drawScanline(int line) {
     }
 }
 
-void Gpu2D::drawBgPixel(int bg, int line, int x, uint32_t pixel) {
+FORCE_INLINE void Gpu2D::drawBgPixel(int bg, int line, int x, uint32_t pixel) {
     // Skip the pixel if it's in the bounds of a window that has its layer disabled
     if (dispCnt & 0xE000) { // Windows enabled
         uint8_t enabled;
@@ -478,7 +479,7 @@ void Gpu2D::drawBgPixel(int bg, int line, int x, uint32_t pixel) {
     }
 }
 
-void Gpu2D::drawObjPixel(int line, int x, uint32_t pixel, int8_t priority) {
+FORCE_INLINE void Gpu2D::drawObjPixel(int line, int x, uint32_t pixel, int8_t priority) {
     // Skip the pixel if it's in the bounds of a window that has objects disabled
     if (dispCnt & 0xE000) { // Windows enabled
         uint8_t enabled;
