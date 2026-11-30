@@ -31,32 +31,74 @@
 #endif
 
 JitStats Jit::stats;
+int Jit::mutation = 0;
 
 namespace {
     const uint32_t BUFFER_BYTES = 8 << 20;    // CHOICE (design 2.8): 8 MB on the console
+    const uint32_t MAX_BLOCK_WORDS = 1024;    // upper bound of one block's code (64 instructions)
     uint32_t *buffer = nullptr;               // code buffer (RWX on the 3DS, plain memory elsewhere)
     uint32_t used = 0;                        // words allocated since the last wrap
     uint32_t generation = 1;                  // bumped by flushAll(); table entries of older generations are stale
     bool ready = false, tried = false;
+    JitCtx ctx[2];                            // per CPU (index = arm7)
 
 #ifdef __3DS__
-    // Luma3DS svc 0x94 (invalidate the entire instruction cache). G1 (design 4): data-cache flush per block plus this call
-    // once per buffer wrap is the only tested correct scheme; svc 0x93 faults on user addresses.
+    // Luma3DS svc 0x94 (invalidate the entire instruction cache). Design 4, G1: needed once per buffer wrap and, because
+    // blocks share cache lines, after every newly written block.
     void invalidateIcache() {
         __asm__ volatile("svc 0x94" ::: "r0", "r1", "r2", "r3", "r12", "memory", "cc");
     }
 #endif
 
-    // ARM encodings used by the M1a block (A32, ARMv6K)
-    const uint32_t PUSH_R4_R6_LR = 0xE92D4070;   // push {r4, r5, r6, lr}  (16 bytes, keeps the stack 8-byte aligned)
-    const uint32_t MOV_R4_R0     = 0xE1A04000;   // mov r4, r0   (Interpreter*)
-    const uint32_t MOV_R5_R1     = 0xE1A05001;   // mov r5, r1   (Interpreter::jitStep)
-    const uint32_t MOV_R0_R4     = 0xE1A00004;   // mov r0, r4
-    const uint32_t LDR_R1_PC     = 0xE59F1000;   // ldr r1, [pc, #imm12]
-    const uint32_t BLX_R5        = 0xE12FFF35;   // blx r5
-    const uint32_t CMP_R0_0      = 0xE3500000;   // cmp r0, #0
-    const uint32_t BNE           = 0x1A000000;   // bne <imm24>
-    const uint32_t POP_R4_R6_PC  = 0xE8BD8070;   // pop {r4, r5, r6, pc}
+    // Host registers: r0-r8 guest r0-r8, r9/r12/lr scratch, r10 JitCtx*, r11 executed cost
+    const int S1 = 9, S2 = 12, S3 = 14;
+    const uint32_t OFF_FLAGS = 64, OFF_NEXT = 68, OFF_COST = 72;
+    const uint32_t AL = 0xE;
+
+    // Small ARM assembler with a literal pool and forward branches
+    struct Emitter {
+        uint32_t *base, *p;
+        uint32_t litPos[160], litVal[160]; int nLit = 0;
+        uint32_t brPos[160]; int brLabel[160]; int nBr = 0;
+        uint32_t label[8] = {};
+
+        explicit Emitter(uint32_t *b) : base(b), p(b) {}
+        uint32_t pos() const { return (uint32_t)(p - base); }
+        void w(uint32_t v) { *p++ = v; }
+        void ldrLit(uint32_t cond, int rd, uint32_t value) {   // ldr{cond} rd, =value
+            litPos[nLit] = pos(); litVal[nLit++] = value;
+            w((cond << 28) | 0x059F0000 | (rd << 12));
+        }
+        void b(uint32_t cond, int lab) {                        // b{cond} label
+            brPos[nBr] = pos(); brLabel[nBr++] = lab;
+            w((cond << 28) | 0x0A000000);
+        }
+        void bind(int lab) { label[lab] = pos(); }
+        void finish() {
+            for (int i = 0; i < nBr; i++)
+                base[brPos[i]] |= ((label[brLabel[i]] - brPos[i] - 2) & 0xFFFFFF);
+            for (int i = 0; i < nLit; i++) {
+                uint32_t at = pos();
+                w(litVal[i]);
+                base[litPos[i]] |= (at - litPos[i] - 2) * 4;   // offset from the ldr's PC (its address + 8)
+            }
+        }
+    };
+
+    const uint32_t PUSH_R4_R11_LR = 0xE92D4FF0, POP_R4_R11_PC = 0xE8BD8FF0;
+    const uint32_t MOV_R10_R0 = 0xE1A0A000, MOV_R11_0 = 0xE3A0B000;
+    const uint32_t LDM_R10_R0_R8 = 0xE89A01FF, STM_R10_R0_R8 = 0xE88A01FF;
+    const uint32_t MSR_CPSR_F_R9 = 0xE128F009, MRS_R9_CPSR = 0xE10F9000;
+    uint32_t ldrCtx(int rd, uint32_t off) { return 0xE59A0000 | (rd << 12) | off; }   // ldr rd, [r10, #off]
+    uint32_t strCtx(int rd, uint32_t off) { return 0xE58A0000 | (rd << 12) | off; }   // str rd, [r10, #off]
+    uint32_t addCost(uint32_t cond, uint32_t c) { return (cond << 28) | 0x028BB000 | c; } // add{cond} r11, r11, #c
+
+    // Cost accounting before an instruction (its condition is evaluated on the flags before it): cost when executed, 1 when not
+    void emitCost(Emitter &e, uint32_t cond, int cost) {
+        if (cond == AL || cost == 1) { e.w(addCost(AL, cost)); return; }
+        e.w(addCost(cond, cost));
+        e.w(addCost(cond ^ 1, 1));
+    }
 }
 
 bool Jit::init() {
@@ -87,8 +129,7 @@ bool Jit::native() {
 }
 
 void Jit::flushAll() {
-    // Blocks are never rewritten in place; after a flush the allocator restarts at the start of the buffer, which reuses
-    // addresses, so the instruction cache is invalidated once here (G1 method 4)
+    // Blocks are never rewritten in place; after a flush the allocator restarts at the start of the buffer
     generation++;
     used = 0;
     stats.flushes++;
@@ -98,29 +139,184 @@ void Jit::flushAll() {
 }
 
 bool Jit::endsBlock(uint32_t op) {
-    // Conservative end test (design 2.2): the block ends after anything that is not a plain data-processing, multiply or
-    // single load/store instruction that leaves R15 alone; condition 0xF also ends it
+    // Conservative end test of the call-block form: the block ends after anything that is not a plain data-processing,
+    // multiply or single load/store instruction that leaves R15 alone; condition 0xF also ends it
     if ((op >> 28) == 0xF) return true;
     uint32_t rd = (op >> 12) & 0xF;
     switch ((op >> 25) & 7) {
-        case 0: // data processing (register), multiplies, misc
-            if ((op & 0x0FFFFFF0) == 0x012FFF10 || (op & 0x0FFFFFF0) == 0x012FFF30) return true;   // BX, BLX register
-            if ((op & 0x0F900000) == 0x01000000) return true;                                        // MRS, MSR, misc without S
-            if ((op & 0x0E000090) == 0x00000090) return ((op >> 16) & 0xF) == 15 || rd == 15;      // multiplies, halfword transfers, SWP
-            return rd == 15 && ((op >> 23) & 3) != 2;                                              // TST/TEQ/CMP/CMN do not write Rd
-        case 1: // data processing (immediate)
-            if ((op & 0x0F900000) == 0x03000000) return true;                                        // MSR immediate and hints
+        case 0:
+            if ((op & 0x0FFFFFF0) == 0x012FFF10 || (op & 0x0FFFFFF0) == 0x012FFF30) return true;
+            if ((op & 0x0F900000) == 0x01000000) return true;
+            if ((op & 0x0E000090) == 0x00000090) return ((op >> 16) & 0xF) == 15 || rd == 15;
             return rd == 15 && ((op >> 23) & 3) != 2;
-        case 2: case 3: // single load/store
-            return rd == 15 || ((op & 0x02000010) == 0x02000010);                                    // R15 destination, undefined space
-        default: // LDM/STM, branches, coprocessor, SWI
+        case 1:
+            if ((op & 0x0F900000) == 0x03000000) return true;
+            return rd == 15 && ((op >> 23) & 3) != 2;
+        case 2: case 3:
+            return rd == 15 || ((op & 0x02000010) == 0x02000010);
+        default:
             return true;
     }
 }
 
-Jit::Entry *Jit::compile(Interpreter *cpu, uint32_t addr, Entry *slot) {
-    // Instructions up to 64, the end of the 4 KB page or the first instruction that may change the control flow (inclusive).
-    // The words are read through the instruction read map; an unmapped page gives a block of one instruction.
+int Jit::classify(uint32_t op, int &cost) {
+    uint32_t cond = op >> 28;
+    if (cond == 0xF) return K_NONE;
+    int regs[4], n = 0;   // registers the instruction uses
+    int kind = K_NONE;
+
+    if ((op & 0x0E000000) == 0x0A000000) {            // B, BL
+        cost = 3;
+        return K_B;
+    }
+    if ((op & 0x0FC000F0) == 0x00000090) {            // MUL, MLA
+        kind = K_MUL;
+        cost = (op & BIT(20)) ? 4 : 2;
+        regs[n++] = (op >> 16) & 0xF; regs[n++] = op & 0xF; regs[n++] = (op >> 8) & 0xF;
+        if (op & BIT(21)) regs[n++] = (op >> 12) & 0xF;
+    }
+    else if ((op & 0x0F8000F0) == 0x00800090) {       // UMULL, UMLAL, SMULL, SMLAL
+        kind = K_MULL;
+        cost = (op & BIT(20)) ? 5 : 3;
+        regs[n++] = (op >> 16) & 0xF; regs[n++] = (op >> 12) & 0xF; regs[n++] = op & 0xF; regs[n++] = (op >> 8) & 0xF;
+        if (regs[0] == regs[1]) return K_NONE;        // RdHi == RdLo is unpredictable on the host
+    }
+    else if ((op & 0x0C000000) == 0) {                // data processing
+        bool imm = op & BIT(25);
+        if (!imm && (op & 0x90) == 0x90) return K_NONE;   // multiply space and extra loads/stores
+        uint32_t opc = (op >> 21) & 0xF;
+        bool s = op & BIT(20);
+        if (opc >= 8 && opc <= 11 && !s) return K_NONE;   // MRS, MSR, BX and other miscellaneous instructions
+        // RSCS stays interpreted: the interpreter keeps the old C and V bits ORed into the new ones (it clears only N and Z),
+        // which the host instruction does not reproduce (found by the opcode test, 2026-11-30)
+        if (opc == 7 && s) return K_NONE;
+        kind = K_DP;
+        cost = (!imm && (op & BIT(4))) ? 2 : 1;
+        if (opc < 8 || opc > 11) regs[n++] = (op >> 12) & 0xF;   // Rd (not for TST, TEQ, CMP, CMN)
+        if (opc != 13 && opc != 15) regs[n++] = (op >> 16) & 0xF; // Rn (not for MOV, MVN)
+        if (!imm) {
+            regs[n++] = op & 0xF;
+            if (op & BIT(4)) regs[n++] = (op >> 8) & 0xF;
+        }
+    }
+    else return K_NONE;
+
+    // No R15 anywhere (reads of R15 and writes to it stay interpreted); at most three distinct registers of r9-r14
+    int high[4], nh = 0;
+    for (int i = 0; i < n; i++) {
+        if (regs[i] == 15) return K_NONE;
+        if (regs[i] >= 9) {
+            bool seen = false;
+            for (int j = 0; j < nh; j++) seen |= high[j] == regs[i];
+            if (!seen) high[nh++] = regs[i];
+        }
+    }
+    if (nh > 3) return K_NONE;
+    return kind;
+}
+
+void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent) {
+    // Code for n translatable ARM9 instructions starting at guest address `addr`
+    if (used + MAX_BLOCK_WORDS > BUFFER_BYTES / 4) flushAll();
+    Emitter e(buffer + used);
+    enum { L_END = 0, L_TAKEN = 1, L_COMMON = 2 };
+    uint32_t maxCost = 0, takenTarget = 0;
+    bool branchAtEnd = false;
+
+    e.w(PUSH_R4_R11_LR);
+    e.w(MOV_R10_R0);
+    e.w(LDM_R10_R0_R8);
+    e.w(ldrCtx(S1, OFF_FLAGS));
+    e.w(MSR_CPSR_F_R9);
+    e.w(MOV_R11_0);
+
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t op = words[i], a = addr + 4 * i;
+        int cost = 0, kind = classify(op, cost);
+        uint32_t cond = op >> 28;
+        maxCost += cost;
+        emitCost(e, cond, cost);
+
+        if (kind == K_B) {
+            // R15 reads as the address + 8; BL stores the address + 4 in R14 (kept in the JitCtx)
+            takenTarget = a + 8 + ((int32_t)(op << 8) >> 6);
+            if (op & BIT(24)) {
+                e.ldrLit(AL, S1, a + 4);
+                e.w((cond << 28) | 0x058A0000 | (S1 << 12) | (14 * 4));   // str{cond} r9, [r10, #56]
+            }
+            e.b(cond, L_TAKEN);
+            branchAtEnd = true;
+            break;
+        }
+
+        // Map guest registers r9-r14 to scratch registers; load them all first (a conditional instruction leaves its
+        // destination unchanged, so a destination is loaded too), then store the written ones back
+        const int scratch[3] = { S1, S2, S3 };
+        int mapG[3], nMap = 0;
+        auto host = [&](int g) -> int {
+            if (g < 9) return g;
+            for (int j = 0; j < nMap; j++) if (mapG[j] == g) return scratch[j];
+            mapG[nMap] = g;
+            e.w(ldrCtx(scratch[nMap], g * 4));
+            return scratch[nMap++];
+        };
+
+        uint32_t h = op;
+        int dst[2] = { -1, -1 };
+        auto field = [&](int shift) { int g = (op >> shift) & 0xF; h = (h & ~(0xFu << shift)) | ((uint32_t)host(g) << shift); return g; };
+        if (kind == K_DP) {
+            uint32_t opc = (op >> 21) & 0xF;
+            bool imm = op & BIT(25);
+            if (opc < 8 || opc > 11) dst[0] = field(12);
+            if (opc != 13 && opc != 15) field(16);
+            if (!imm) { field(0); if (op & BIT(4)) field(8); }
+            if (mutation == 2 && !imm) h ^= 0x20;
+        }
+        else if (kind == K_MUL) {
+            dst[0] = field(16); field(0); field(8);
+            if (op & BIT(21)) field(12);
+        }
+        else { // K_MULL
+            dst[0] = field(16); dst[1] = field(12); field(0); field(8);
+        }
+        if (mutation == 1 && cond != AL) h ^= 0x10000000;
+        e.w(h);
+        for (int d = 0; d < 2; d++) {
+            if (dst[d] >= 9) e.w(strCtx(host(dst[d]), dst[d] * 4));
+        }
+    }
+
+    // Fall-through exit: the instruction after the last translated one
+    e.bind(L_END);
+    e.ldrLit(AL, S1, addr + 4 * n);
+    e.b(AL, L_COMMON);
+    e.bind(L_TAKEN);
+    e.ldrLit(AL, S1, branchAtEnd ? takenTarget : addr + 4 * n);
+    e.bind(L_COMMON);
+    e.w(strCtx(S1, OFF_NEXT));
+    e.w(STM_R10_R0_R8);
+    e.w(MRS_R9_CPSR);
+    e.w(strCtx(S1, OFF_FLAGS));
+    e.w(strCtx(11, OFF_COST));
+    e.w(POP_R4_R11_PC);
+    e.finish();
+
+    uint32_t words_used = e.pos();
+    ent->code = buffer + used;
+    used += words_used;
+#ifdef __3DS__
+    svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)ent->code, words_used * 4);
+    invalidateIcache();
+#endif
+    ent->count = n;
+    ent->maxCost = maxCost;
+    stats.compiled++;
+}
+
+void Jit::compileCalls(Interpreter *cpu, uint32_t addr, Entry *ent) {
+    // M1a form: up to 64 instructions, the end of the page or the first instruction that may change the control flow; the
+    // block stores the expected R15 after each instruction (the next straight-line instruction plus 4)
+    if (used + 64 > BUFFER_BYTES / 4) flushAll();
     uint32_t limit = std::min<uint32_t>(64, (0x1000 - (addr & 0xFFF)) >> 2);
     uint8_t *page = (cpu->arm7 ? cpu->core->memory.readMap7 : cpu->core->memory.readMap9A)[addr >> 12];
     uint32_t count = 0;
@@ -128,54 +324,16 @@ Jit::Entry *Jit::compile(Interpreter *cpu, uint32_t addr, Entry *slot) {
         count++;
         if (!page || endsBlock(U8TO32(page, (addr + 4 * (count - 1)) & 0xFFC))) break;
     }
-    uint32_t words = 3 + count * 5 + 1 + count;  // prologue, per instruction 5, epilogue, literal pool
-    if (used + words > BUFFER_BYTES / 4) flushAll();
-    uint32_t *code = buffer + used;
-    used += words;
-
-    if (native()) {
-        uint32_t *p = code, *lits = code + 3 + count * 5 + 1, *exitInstr = lits - 1;
-        *p++ = PUSH_R4_R6_LR;
-        *p++ = MOV_R4_R0;
-        *p++ = MOV_R5_R1;
-        for (uint32_t i = 0; i < count; i++) {
-            // jitStep(cpu, expected R15 after instruction i): the next straight-line instruction plus 8
-            lits[i] = addr + 4 * i + 12;
-            *p++ = MOV_R0_R4;
-            uint32_t ldrAt = (uint32_t)(p - code);
-            *p++ = LDR_R1_PC | ((uint32_t)((lits + i) - (code + ldrAt) - 2) * 4);
-            *p++ = BLX_R5;
-            *p++ = CMP_R0_0;
-            *p = BNE | ((uint32_t)(exitInstr - p - 2) & 0xFFFFFF);
-            p++;
-        }
-        *p++ = POP_R4_R6_PC;
-#ifdef __3DS__
-        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)code, words * 4);
-        // Console crash (2026-11-30, undefined instruction at the second word of the second block): blocks share 32-byte
-        // cache lines and the CPU fetches ahead past the end of a block, so a line can be cached before the next block is
-        // written into it. G1 kept its slots 1 KB apart and did not see this. The whole instruction cache is therefore
-        // invalidated after every new block (about 12 us; compiles are rare after start-up).
-        invalidateIcache();
-#endif
-    }
-    else {
-        // Portable form: the literal pool only (expected R15 per instruction)
-        for (uint32_t i = 0; i < count; i++) code[i] = addr + 4 * i + 12;
-    }
-
-    // Entry may have been invalidated by a flush above; it is filled now with the current generation
-    slot->addr = addr;
-    slot->gen = generation;
-    slot->code = code;
-    slot->count = count;
+    ent->code = buffer + used;
+    for (uint32_t i = 0; i < count; i++) ent->code[i] = addr + 4 * i + 8;
+    used += count;
+    ent->count = count;
+    ent->maxCost = 0;
     stats.compiled++;
-    return slot;
 }
 
-bool Jit::run(Interpreter *cpu, uint32_t addr) {
-    if (!init()) return false;
-    // Two-way set chosen by Fibonacci hashing of the word address (neighbouring words and aliased regions spread over all sets)
+Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr) {
+    // Two-way set chosen by Fibonacci hashing of the word address
     uint32_t set = (((addr >> 2) * 2654435761u) >> (32 - (TABLE_BITS - 1))) << 1;
     Entry *e = &table[set];
     if (e->addr != addr || e->gen != generation) {
@@ -184,20 +342,166 @@ bool Jit::run(Interpreter *cpu, uint32_t addr) {
         else if (e->gen == generation && table[set + 1].gen == generation && (lru[set >> 1] & 1)) e = &table[set + 1];
     }
     lru[set >> 1] = (e == &table[set]) ? 1 : 0;
-    if (e->addr != addr || e->gen != generation) {
-        if (e->gen == generation) stats.replaced++;
-        e = compile(cpu, addr, e);
-    }
-    stats.runs++;
-    int stopped = 0;
+    if (e->addr == addr && e->gen == generation) return e;
+    if (e->gen == generation) stats.replaced++;
+
+    uint32_t gen = generation;
     if (native()) {
-        typedef int (*BlockFn)(Interpreter *, int (*)(Interpreter *, uint32_t));
-        stopped = ((BlockFn)(void *)e->code)(cpu, &Interpreter::jitStep);
+        // The longest run of translatable instructions (ending after a branch) within 64 and the page
+        uint32_t limit = std::min<uint32_t>(64, (0x1000 - (addr & 0xFFF)) >> 2), n = 0, words[64];
+        uint8_t *page = cpu->core->memory.readMap9A[addr >> 12];
+        while (page && n < limit) {
+            int cost, kind = classify(words[n] = U8TO32(page, (addr + 4 * n) & 0xFFC), cost);
+            if (kind == K_NONE) break;
+            n++;
+            if (kind == K_B) break;
+        }
+        if (n) translate(words, n, addr, e);
+        else { e->code = nullptr; e->count = 0; e->maxCost = 0; }
     }
-    else {
-        const uint32_t *lits = e->code;
-        for (uint32_t n = 0; n < e->count && !stopped; n++) stopped = Interpreter::jitStep(cpu, lits[n]);
+    else compileCalls(cpu, addr, e);
+    (void)gen;
+    e->addr = addr;
+    e->gen = generation;   // a flush inside the compile bumped the generation; the new entry belongs to the new one
+    return e;
+}
+
+void Jit::execute(Interpreter *cpu, Entry *e) {
+    // Copy the guest state in, run the block, copy it out and refill the pipeline at the next instruction
+    JitCtx &c = ctx[cpu->arm7];
+    for (int i = 0; i < 15; i++) c.r[i] = *cpu->registers[i];
+    c.flags = cpu->cpsr & 0xF0000000;
+    typedef void (*BlockFn)(JitCtx *);
+    ((BlockFn)(void *)e->code)(&c);
+    for (int i = 0; i < 15; i++) *cpu->registers[i] = c.r[i];
+    cpu->cpsr = (cpu->cpsr & 0x0FFFFFFF) | (c.flags & 0xF0000000);
+    cpu->cycles += c.cost << cpu->sliceShift;
+    stats.units += c.cost << cpu->sliceShift;
+    *cpu->registers[15] = c.next;
+    cpu->flushPipeline();
+}
+
+bool Jit::run(Interpreter *cpu, uint32_t addr) {
+    if (!init()) return false;
+    if (native() && cpu->arm7) return false;   // ARM7 translation is M1e
+    Entry *e = lookup(cpu, addr);
+
+    if (!native()) {
+        stats.runs++;
+        int stopped = 0;
+        for (uint32_t n = 0; n < e->count && !stopped; n++) stopped = Interpreter::jitStep(cpu, e->code[n]);
+        if (stopped) stats.exits++;
+        return true;
     }
-    if (stopped) stats.exits++;
+
+    if (!e->count) { stats.interp++; return false; }
+    // B(Q) stops after the instruction at which cycles reaches min(target, next task); with a budget of at least the
+    // block's maximum cost it cannot stop before the block's last instruction
+    uint32_t limit = std::min<uint32_t>(cpu->sliceTarget, cpu->core->events[0].cycles);
+    if (limit <= cpu->cycles || ((limit - cpu->cycles) >> cpu->sliceShift) < e->maxCost) { stats.noBudget++; return false; }
+    stats.runs++;
+    execute(cpu, e);
     return true;
+}
+
+int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
+    // Design 3.1: per case a random translatable ARM9 instruction and random registers and flags; the interpreter
+    // (Interpreter::jitStep on the instruction placed in the pipeline) against a translated one-instruction block
+    // from the same state. Compared: r0-r15, CPSR, cost, both pipeline words.
+    if (!native() || !init()) { if (log) fprintf(log, "jit selftest: needs native code\n"); return -1; }
+    uint32_t x = seed ? seed : 1;
+    auto rnd = [&]() { x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x; };
+    auto val = [&]() -> uint32_t {
+        switch (rnd() % 8) {
+            case 0: return 0; case 1: return 0xFFFFFFFF; case 2: return 0x80000000; case 3: return 0x7FFFFFFF;
+            case 4: return rnd() % 300;   // shift amounts around 0, 31, 32, 33 and above 255 through the low byte
+            default: return rnd();
+        }
+    };
+    const uint32_t A = 0x02100000;   // main RAM: the address of the tested instruction
+    int fails = 0, done = 0, skipped = 0, kinds[5] = {};
+    uint32_t saveRegs[16], saveCpsr = cpu->cpsr, saveCycles = cpu->cycles;
+    for (int i = 0; i < 16; i++) saveRegs[i] = *cpu->registers[i];
+    uint32_t oldTarget = cpu->sliceTarget, oldGlobal = cpu->core->globalCycles; int oldShift = cpu->sliceShift;
+    cpu->sliceShift = 0;
+    cpu->sliceTarget = 0xFFFFFFFF;
+
+    while (done < count) {
+        // Instruction
+        uint32_t cond = (rnd() & 1) ? AL : rnd() % 15, op;
+        int r[5]; for (int i = 0; i < 5; i++) r[i] = rnd() % 15;
+        switch (rnd() % 8) {
+            case 0: case 1: case 2: case 3: { // data processing
+                uint32_t opc = rnd() & 0xF, s = (opc >= 8 && opc <= 11) ? 1 : (rnd() & 1), form = rnd() % 3, op2;
+                if (form == 0) op2 = rnd() & 0xFFF;                                             // immediate (I set below)
+                else if (form == 1) op2 = (rnd() & 0xF80) | ((rnd() & 3) << 5) | r[3];        // shift by immediate
+                else op2 = (r[4] << 8) | ((rnd() & 3) << 5) | 0x10 | r[3];                     // shift by register
+                op = (cond << 28) | ((form == 0) << 25) | (opc << 21) | (s << 20) | (r[1] << 16) | (r[0] << 12) | op2;
+                break;
+            }
+            case 4: // MUL, MLA
+                op = (cond << 28) | 0x90 | ((rnd() & 1) << 21) | ((rnd() & 1) << 20) | (r[0] << 16) | (r[1] << 12) | (r[2] << 8) | r[3];
+                break;
+            case 5: case 6: // long multiplies
+                op = (cond << 28) | 0x00800090 | ((rnd() & 7) << 20) | (r[0] << 16) | (r[1] << 12) | (r[2] << 8) | r[3];
+                break;
+            default: // B, BL with a small offset
+                op = (cond << 28) | 0x0A000000 | ((rnd() & 1) << 24) | ((rnd() % 0x4000 - 0x2000) & 0xFFFFFF);
+                break;
+        }
+        int cost, kind = classify(op, cost);
+        if (!kind) { skipped++; continue; }
+
+        // State
+        uint32_t regs[15];
+        for (int i = 0; i < 15; i++) regs[i] = val();
+        uint32_t flags = rnd() & 0xF0000000;
+
+        // Interpreter
+        for (int i = 0; i < 15; i++) *cpu->registers[i] = regs[i];
+        cpu->cpsr = (saveCpsr & 0x0FFFFFFF) | flags;
+        *cpu->registers[15] = A;
+        cpu->flushPipeline();                 // R15 = A + 4, pipeline and fetch pointer valid
+        cpu->pipeline[0] = op;
+        cpu->cycles = 0;
+        Interpreter::jitStep(cpu, 0);
+        uint32_t iRegs[16], iCpsr = cpu->cpsr, iCost = cpu->cycles, iPipe[2] = { cpu->pipeline[0], cpu->pipeline[1] };
+        for (int i = 0; i < 16; i++) iRegs[i] = *cpu->registers[i];
+
+        // Translated block
+        for (int i = 0; i < 15; i++) *cpu->registers[i] = regs[i];
+        cpu->cpsr = (saveCpsr & 0x0FFFFFFF) | flags;
+        *cpu->registers[15] = A;
+        cpu->flushPipeline();
+        cpu->cycles = 0;
+        Entry ent;
+        translate(&op, 1, A, &ent);
+        execute(cpu, &ent);
+        uint32_t jRegs[16], jCpsr = cpu->cpsr, jCost = cpu->cycles, jPipe[2] = { cpu->pipeline[0], cpu->pipeline[1] };
+        for (int i = 0; i < 16; i++) jRegs[i] = *cpu->registers[i];
+
+        bool ok = iCpsr == jCpsr && iCost == jCost && iPipe[0] == jPipe[0] && iPipe[1] == jPipe[1];
+        for (int i = 0; i < 16; i++) ok &= iRegs[i] == jRegs[i];
+        if (!ok) {
+            if (fails < 12 && log) {
+                fprintf(log, "jit selftest mismatch: op %08x flags %08x | interp cpsr %08x cost %u | jit cpsr %08x cost %u\n", op, flags, iCpsr, iCost, jCpsr, jCost);
+                for (int i = 0; i < 16; i++)
+                    if (iRegs[i] != jRegs[i]) fprintf(log, "  r%d: in %08x interp %08x jit %08x\n", i, i < 15 ? regs[i] : A, iRegs[i], jRegs[i]);
+            }
+            fails++;
+        }
+        kinds[kind]++;
+        done++;
+    }
+
+    for (int i = 0; i < 16; i++) *cpu->registers[i] = saveRegs[i];
+    cpu->cpsr = saveCpsr;
+    cpu->cycles = saveCycles;
+    cpu->sliceTarget = oldTarget; cpu->sliceShift = oldShift;
+    cpu->core->globalCycles = oldGlobal;
+    *cpu->registers[15] = saveRegs[15] - 4;
+    cpu->flushPipeline();
+    if (log) fprintf(log, "jit selftest: %d cases (dp %d mul %d mull %d branch %d), %d skipped, %d mismatches, mutation %d\n",
+                     done, kinds[K_DP], kinds[K_MUL], kinds[K_MULL], kinds[K_B], skipped, fails, mutation);
+    return fails;
 }

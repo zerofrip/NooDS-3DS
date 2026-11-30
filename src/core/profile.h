@@ -8,7 +8,7 @@
 #include <chrono>
 #endif
 
-enum ProfId { P_2D, P_3D, P_SPU, P_GPU3DCMD, P_MAP9, P_MAP7, P_VRAMCNT, P_WRAMCNT, P_MAX };
+enum ProfId { P_2D, P_3D, P_SPU, P_GPU3DCMD, P_MAP9, P_MAP7, P_VRAMCNT, P_WRAMCNT, P_SLICE9, P_SLICE7, P_MAX };
 
 struct Prof {
     static uint64_t ticks[P_MAX];

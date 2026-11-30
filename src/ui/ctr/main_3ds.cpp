@@ -62,7 +62,8 @@ static uint32_t quickHash(const uint32_t *p) {
 
 // sdmc:/noods/options.txt: lines "jit=0|1", "q=<units>", "trace=0|1"
 static int g_trace = 0;
-static int g_input = 1;   // options.txt input=0: no keys or touches reach the core (reproducible traces)
+static int g_input = 1;
+static int g_jitTest = 0;  // options.txt jittest=N: run the JIT opcode test with N cases after loading, then exit (mut=K selects a mutation)   // options.txt input=0: no keys or touches reach the core (reproducible traces)
 static void readOptions() {
     FILE *f = fopen("sdmc:/noods/options.txt", "r");
     if (!f) return;
@@ -74,6 +75,8 @@ static void readOptions() {
         else if (sscanf(line, "rtc=%d", &v) == 1) Settings::rtcFixed = v;
         else if (sscanf(line, "trace=%d", &v) == 1) g_trace = v;
         else if (sscanf(line, "input=%d", &v) == 1) g_input = v;
+        else if (sscanf(line, "jittest=%d", &v) == 1) g_jitTest = v;
+        else if (sscanf(line, "mut=%d", &v) == 1) Jit::mutation = v;
     }
     fclose(f);
 }
@@ -215,6 +218,33 @@ int main() {
         return 1;
     }
 
+    if (g_jitTest > 0) {
+        // Design 3.1 opcode test on the ARM9 of the loaded core; the log holds the result
+        uint64_t t = svcGetSystemTick();
+        // Without mutation every case must match; each mutation of the translator must be detected (design 3.1)
+        Jit::mutation = 0;
+        int fails = Jit::selfTest(&core->interpreter[0], g_jitTest, 12345, g_log);
+        int caught = 0;
+        for (int m = 1; m <= 2; m++) {
+            Jit::mutation = m;
+            caught += Jit::selfTest(&core->interpreter[0], g_jitTest / 10, 777 + m, g_log) > 0;
+        }
+        Jit::mutation = 0;
+        fails += (caught != 2);
+        logf("jit selftest result: %s (mutations detected %d of 2, %.1f s)\n", fails == 0 ? "PASS" : "FAIL", caught, (svcGetSystemTick() - t) / (double)SYSCLOCK_ARM11);
+        if (g_log) fflush(g_log);
+        std::vector<std::string> lines = { std::string("JIT opcode test: ") + (fails == 0 ? "PASS" : "FAIL"), "See sdmc:/noods/log.txt", "Press START." };
+        while (aptMainLoop()) {
+            hidScanInput();
+            if (hidKeysDown() & KEY_START) break;
+            drawTextScreen("NooDS 3DS", lines, -1);
+        }
+        delete core;
+        if (g_log) fclose(g_log);
+        C2D_Fini(); C3D_Fini(); gfxExit();
+        return 0;
+    }
+
     C3D_RenderTarget *topTarget = g_top, *botTarget = g_bot;
 
     C3D_Tex tex[2];
@@ -310,9 +340,13 @@ int main() {
             }
             if (Settings::jit >= 2) {
                 JitStats &js = Jit::stats;
-                logf("jit per second: compiled %lu replaced %lu runs %lu steps %lu exits %lu | total flushes %lu failed %lu\n", (unsigned long)js.compiled, (unsigned long)js.replaced,
-                     (unsigned long)js.runs, (unsigned long)js.steps, (unsigned long)js.exits, (unsigned long)js.flushes, (unsigned long)js.failed);
-                js.compiled = js.replaced = js.runs = js.steps = js.exits = 0;
+                double sliceMs9 = Prof::ticks[P_SLICE9] / Prof::ticksPerMs(), sliceMs7 = Prof::ticks[P_SLICE7] / Prof::ticksPerMs();
+                logf("slice ms per second: arm9 %.1f arm7 %.1f | jit units per second of arm9 slice time: %.1f M\n", sliceMs9, sliceMs7,
+                     sliceMs9 > 0 ? js.units / (sliceMs9 * 1000.0) : 0.0);
+                logf("jit per second: compiled %lu replaced %lu runs %lu units %lu noBudget %lu interp %lu | total flushes %lu failed %lu\n",
+                     (unsigned long)js.compiled, (unsigned long)js.replaced, (unsigned long)js.runs, (unsigned long)js.units, (unsigned long)js.noBudget,
+                     (unsigned long)js.interp, (unsigned long)js.flushes, (unsigned long)js.failed);
+                js.compiled = js.replaced = js.runs = js.steps = js.exits = js.units = js.noBudget = js.interp = 0;
             }
             for (int pi = 0; pi < P_MAX; pi++) { Prof::ticks[pi] = 0; Prof::counts[pi] = 0; }
             frames = 0; newFrames = 0; updTop = 0; updBot = 0;

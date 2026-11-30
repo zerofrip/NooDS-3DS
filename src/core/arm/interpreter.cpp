@@ -18,6 +18,7 @@
 */
 
 #include "../core.h"
+#include "../profile.h"
 
 Interpreter::Interpreter(Core *core, bool arm7): core(core), arm7(arm7) {
     // Initialize the registers for user mode
@@ -169,11 +170,12 @@ void Interpreter::runSlice(uint32_t base, uint32_t target, int shift) {
     if (cycles < base) cycles = base;
 
     if (Settings::jit >= 2) {
+        ProfScope profSlice(arm7 ? P_SLICE7 : P_SLICE9);   // time in runSlice: the denominator of the M1b speed gate
         // J(Q): the same loop, with ARM-state runs handed to blocks (each block executes the loop body per instruction)
         sliceTarget = target;
         sliceShift = shift;
         do {
-            if (!(cpsr & BIT(5)) && jit.run(this, *registers[15] - 8)) continue;
+            if (!(cpsr & BIT(5)) && jit.run(this, *registers[15] - 4)) continue;   // R15 is the next instruction + 4 between instructions
             uint32_t start = cycles;
             core->globalCycles = start;
             cycles = start + (runOpcode() << shift);

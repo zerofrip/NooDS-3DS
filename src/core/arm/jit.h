@@ -18,44 +18,72 @@
 */
 
 
-// M1a scaffolding of the ARM recompiler (docs/JIT_M1_DESIGN.md): code buffer, block cache and dispatcher.
-// A block covers up to 64 ARM-state instructions from one address inside one 4 KB page. In M1a every instruction of a block
-// is a call of Interpreter::jitStep (the body of the slice loop), so J(Q) equals B(Q) by construction; M1b..M1d replace
-// the calls by translated code. On a 3DS the block is generated ARM code in an RWX buffer; elsewhere (PC tests) the same
-// block is walked by a C loop, which exercises the cache and the dispatcher but no generated code.
+// ARM recompiler (docs/JIT_M1_DESIGN.md). A block starts at the address of the next ARM-state instruction (R15 - 4 between
+// instructions) and lies inside one 4 KB page.
+// - On a 3DS (native) the ARM9 blocks are translated host code (M1b: data processing, multiplies, B, BL). A block is the
+//   longest run of translatable instructions from its address (at most 64, ending after a branch); an address whose first
+//   instruction is not translatable is interpreted. ARM7 code is interpreted until M1e.
+// - Elsewhere (PC tests) a block is a list of calls of the slice-loop body (the M1a form), which exercises cache and dispatcher.
+// Exactness against B(Q): a translated block runs only when the remaining budget of the slice is at least the block's maximum
+// cost, so B(Q) cannot stop inside it; translated instructions touch no memory, so no task can become due inside it.
 
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 
 class Interpreter;
 
 struct JitStats {
     uint32_t compiled = 0;   // blocks generated
-    uint32_t runs = 0;       // block entries
-    uint32_t steps = 0;      // instructions executed inside blocks
-    uint32_t exits = 0;      // block runs ended by the stop condition of the slice loop or by a PC that left the straight line
     uint32_t replaced = 0;   // compiles that evicted a valid block of another address (table conflicts)
+    uint32_t runs = 0;       // block entries
+    uint32_t steps = 0;      // instructions executed by jitStep inside call blocks (portable form)
+    uint32_t units = 0;      // cycle units executed in translated code
+    uint32_t noBudget = 0;   // translated blocks skipped because the slice budget was below their maximum cost
+    uint32_t interp = 0;     // dispatches to an address whose first instruction is not translatable
+    uint32_t exits = 0;      // call-block runs ended by the stop condition or a PC that left the straight line
     uint32_t flushes = 0;    // whole-cache flushes (code buffer full)
     uint32_t failed = 0;     // 1 if the RWX buffer could not be set up (the JIT then stays off)
+};
+
+// State block shared with translated code (r10 points to it)
+struct JitCtx {
+    uint32_t r[16];   // guest registers of the current mode (r0-r14 copied in and out by the dispatcher)
+    uint32_t flags;   // guest CPSR in, host CPSR (NZCV) out
+    uint32_t next;    // address of the next guest instruction at exit
+    uint32_t cost;    // cycle units of the executed instructions
 };
 
 class Jit {
 public:
     static JitStats stats;
+    static int mutation;                      // test only: 1 flips the condition of translated instructions, 2 flips the shift type
     static bool init();                       // sets up the code buffer once; false when no executable memory is available
     static void flushAll();                   // drops every block of both CPUs
     static bool native();                     // true when blocks are generated host code
 
-    // Runs the block at the current ARM-state address of `cpu`, compiling it first if needed.
-    // Executes at least one instruction. Returns false (nothing executed) when the JIT is unavailable.
+    // Runs the block at `addr` (the next ARM-state instruction of `cpu`), compiling it first if needed.
+    // Returns false (nothing executed) when the instruction must be interpreted.
     bool run(Interpreter *cpu, uint32_t addr);
 
+    // Opcode test of design 3.1: random translatable instructions and states, translated single-instruction block
+    // against the interpreter. Returns the number of mismatches; writes a summary and the first mismatches to `log`.
+    static int selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log);
+
+    // Classification shared by the translator and the tests: 0 = not translatable, else the kind; `cost` is the ARM9 cost
+    // when executed (a failed condition costs 1)
+    enum Kind { K_NONE = 0, K_DP, K_MUL, K_MULL, K_B };
+    static int classify(uint32_t op, int &cost);
+
 private:
-    struct Entry { uint32_t addr = 0xFFFFFFFF; uint32_t gen = 0; uint32_t *code = nullptr; uint32_t count = 0; };
+    struct Entry { uint32_t addr = 0xFFFFFFFF; uint32_t gen = 0; uint32_t *code = nullptr; uint32_t count = 0; uint32_t maxCost = 0; };
     static const int TABLE_BITS = 15;
     uint8_t lru[1 << (TABLE_BITS - 1)] = {};   // per set: 1 = way 0 was used last
     Entry table[1 << TABLE_BITS];
-    Entry *compile(Interpreter *cpu, uint32_t addr, Entry *slot);
+    Entry *lookup(Interpreter *cpu, uint32_t addr);
+    static void compileCalls(Interpreter *cpu, uint32_t addr, Entry *e);
+    static void translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *e);
+    static void execute(Interpreter *cpu, Entry *e);
     static bool endsBlock(uint32_t op);
 };
