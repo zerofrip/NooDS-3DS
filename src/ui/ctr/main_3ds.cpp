@@ -63,16 +63,16 @@ static uint32_t quickHash(const uint32_t *p) {
 
 // sdmc:/noods/options.txt: lines "jit=0|1", "q=<units>", "trace=0|1"
 static int g_trace = 0;
-static int g_input = 1;
-static int g_jitTest = 0;
+static int g_input = 1;        // options.txt input=0: no keys or touches reach the core (reproducible traces)
+static int g_jitTest = 0;      // options.txt jittest=N: run the JIT opcode test with N cases after loading, then exit (mut=K selects a mutation)
 static int g_p3dProbe = 0;
 void picaStandaloneProbe(FILE *log, const char *tag);
-static int g_renderer3d = 0;
-static int g_thread2D = 0;
-static int g_vsync = 0;
-static int g_gpuMerge = 1;   // options.txt merge=0: the CPU alpha pass instead of the GPU merge (mask texture + alpha test; 1.8 ms against 10.3 ms on the console)  // options.txt renderer3d=1: the DS 3D layer on the PICA200 (docs/PICA3D_M3_DESIGN.md)
+static int g_renderer3d = 0;   // options.txt renderer3d=1: the DS 3D layer on the PICA200 (docs/PICA3D_M3_DESIGN.md)
+static int g_thread2D = 0;     // options.txt thread2d=1: the 2D scanlines on core 2 of a New 3DS
+static int g_vsync = 0;        // options.txt vsync=1: wait for V-blank before each display frame
+static int g_gpuMerge = 1;   // options.txt merge=0: the CPU alpha pass instead of the GPU merge (mask texture + alpha test; 1.8 ms against 10.3 ms on the console)
 static char g_rom[256] = "";   // options.txt rom=<path>: load this ROM without the chooser (automated tests)
-static int g_exitAfter = 0;    // options.txt exitafter=<s>: leave the app after this many seconds (automated tests)  // options.txt jittest=N: run the JIT opcode test with N cases after loading, then exit (mut=K selects a mutation)   // options.txt input=0: no keys or touches reach the core (reproducible traces)
+static int g_exitAfter = 0;    // options.txt exitafter=<s>: leave the app after this many seconds (automated tests)
 static void readOptions() {
     FILE *f = fopen("sdmc:/noods/options.txt", "r");
     if (!f) return;
@@ -412,6 +412,8 @@ int main() {
             if (shown <= 300) {
                 double tpm = Prof::ticksPerMs();
                 double nf = newFrames ? newFrames : 1;
+                logf("2D parts per frame ms: objects %.2f backgrounds %.2f blend and output %.2f | emulation waiting for the 2D thread %.2f\n",
+                     Prof::ticks[P_2D_OBJ] / tpm / nf, Prof::ticks[P_2D_BG] / tpm / nf, Prof::ticks[P_2D_BLEND] / tpm / nf, Prof::ticks[P_2D_WAIT] / tpm / nf);
                 logf("prof per frame ms: 2D %.2f 3D %.2f SPU %.2f GX %.2f | per second: updateMap9 %llu updateMap7 %llu VRAMCNT %llu WRAMCNT %llu\n",
                      Prof::ticks[P_2D] / tpm / nf, Prof::ticks[P_3D] / tpm / nf, Prof::ticks[P_SPU] / tpm / nf, Prof::ticks[P_GPU3DCMD] / tpm / nf,
                      (unsigned long long)Prof::counts[P_MAP9], (unsigned long long)Prof::counts[P_MAP7],

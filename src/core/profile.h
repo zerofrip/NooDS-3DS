@@ -8,7 +8,7 @@
 #include <chrono>
 #endif
 
-enum ProfId { P_2D, P_3D, P_SPU, P_GPU3DCMD, P_MAP9, P_MAP7, P_VRAMCNT, P_WRAMCNT, P_SLICE9, P_SLICE7, P_MAX };
+enum ProfId { P_2D, P_3D, P_SPU, P_GPU3DCMD, P_MAP9, P_MAP7, P_VRAMCNT, P_WRAMCNT, P_SLICE9, P_SLICE7, P_2D_OBJ, P_2D_BG, P_2D_BLEND, P_2D_WAIT, P_MAX };
 
 struct Prof {
     static bool sliceTimer;   // time every runSlice (two timer reads per slice); off unless requested

@@ -120,11 +120,14 @@ void Gpu2D::drawGbaScanline(int line) {
     memset(blendBits, 5, sizeof(blendBits));
 
     // Draw the objects, object window first if enabled
+    uint64_t pt0 = Prof::now();
     if (dispCnt & BIT(12)) {
         if (dispCnt & BIT(15)) drawObjects<1>(line, true);
         drawObjects<1>(line, false);
     }
 
+    uint64_t pt1 = Prof::now();
+    Prof::ticks[P_2D_OBJ] += pt1 - pt0;
     // Draw the background layers depending on the BG mode
     switch (uint8_t mode = (dispCnt & 0x7)) {
     case 0:
@@ -230,11 +233,14 @@ void Gpu2D::drawScanline(int line) {
     memset(blendBits, 5, sizeof(blendBits));
 
     // Draw the objects, object window first if enabled
+    uint64_t pt0 = Prof::now();
     if (dispCnt & BIT(12)) {
         if (dispCnt & BIT(15)) drawObjects<0>(line, true);
         drawObjects<0>(line, false);
     }
 
+    uint64_t pt1 = Prof::now();
+    Prof::ticks[P_2D_OBJ] += pt1 - pt0;
     // Draw the background layers depending on the BG mode
     switch (uint8_t mode = (dispCnt & 0x7)) {
     case 0:
@@ -288,6 +294,9 @@ void Gpu2D::drawScanline(int line) {
         break;
     }
 
+    uint64_t pt2 = Prof::now();
+    Prof::ticks[P_2D_BG] += pt2 - pt1;
+    struct BlendTimer { uint64_t t; ~BlendTimer() { Prof::ticks[P_2D_BLEND] += Prof::now() - t; } } blendTimer = { pt2 };
     // Blend the layers to form the final image
     for (int mode = (bldCnt >> 6) & 0x3, i = 0; i < 256; i++) {
         // Check if blending can/should be performed

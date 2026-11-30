@@ -19,6 +19,7 @@
 
 #include <cstring>
 #include "../core.h"
+#include "../profile.h"
 #ifdef __3DS__
 #include <3ds.h>
 #endif
@@ -375,6 +376,7 @@ void Gpu::gbaScanline308() {
 void Gpu::scanline256() {
     if (vCount < 192) {
         if (thread) {
+            PROF_SCOPE(P_2D_WAIT);   // the emulation waiting for (or helping) the 2D thread
             // Make sure the thread has started before changing the state
             while (drawing.load() == 1)
                 std::this_thread::yield();
