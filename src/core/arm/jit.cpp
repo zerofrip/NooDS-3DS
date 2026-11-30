@@ -54,7 +54,7 @@ namespace {
 
     // Host registers: r0-r8 guest r0-r8, r9/r12/lr scratch, r10 JitCtx*, r11 executed cost
     const int S1 = 9, S2 = 12, S3 = 14;
-    const uint32_t OFF_FLAGS = 64, OFF_NEXT = 68, OFF_COST = 72, OFF_BUDGET = 76, OFF_TMP = 80, OFF_SLOW = 84, OFF_RMAP = 88, OFF_WMAP = 92;
+    const uint32_t OFF_FLAGS = 64, OFF_NEXT = 68, OFF_COST = 72, OFF_BUDGET = 76, OFF_TMP = 80, OFF_FLAGTMP = 84, OFF_SLOW = 88, OFF_RMAP = 92, OFF_WMAP = 96;
     uint32_t dp(uint32_t opc, int rd, int rn, uint32_t op2, bool imm) { return 0xE0000000 | (imm << 25) | (opc << 21) | (rn << 16) | (rd << 12) | op2; }
     const uint32_t OPC_AND = 0, OPC_SUB = 2, OPC_ADD = 4, OPC_MOV = 13, OPC_BIC = 14;
     const uint32_t AL = 0xE;
@@ -185,6 +185,27 @@ int Jit::classify(uint32_t op, int &cost) {
         regs[n++] = (op >> 16) & 0xF; regs[n++] = (op >> 12) & 0xF; regs[n++] = op & 0xF; regs[n++] = (op >> 8) & 0xF;
         if (regs[0] == regs[1]) return K_NONE;        // RdHi == RdLo is unpredictable on the host
     }
+    else if ((op & 0x0FFF0FF0) == 0x016F0F10) {       // CLZ
+        kind = K_DSP; cost = 1;
+        regs[n++] = (op >> 12) & 0xF; regs[n++] = op & 0xF;
+    }
+    else if ((op & 0x0F900090) == 0x01000080) {       // ARMv5TE signed multiplies
+        uint32_t o = (op >> 21) & 3;
+        if (o == 0 || (o == 1 && !(op & BIT(5)))) return K_NONE;   // SMLAxy, SMLAWy set Q (the host Q is not the guest's)
+        kind = K_DSP;
+        cost = (o == 2) ? 2 : 1;
+        regs[n++] = (op >> 16) & 0xF; regs[n++] = op & 0xF; regs[n++] = (op >> 8) & 0xF;
+        if (o == 2) { regs[n++] = (op >> 12) & 0xF; if (regs[0] == regs[3]) return K_NONE; }
+        else if (op & 0xF000) return K_NONE;
+    }
+    else if ((op & 0x0E1000D0) == 0x000000D0) {       // LDRD, STRD: offset form, even Rd up to r12
+        if (!(op & BIT(24)) || (op & BIT(21))) return K_NONE;
+        int rd = (op >> 12) & 0xF;
+        if ((rd & 1) || rd > 12) return K_NONE;
+        kind = K_LDRD; cost = 2;
+        regs[n++] = (op >> 16) & 0xF;
+        if (!(op & BIT(22))) { if (op & 0xF00) return K_NONE; regs[n++] = op & 0xF; }
+    }
     else if ((op & 0x0E000090) == 0x00000090 && (op & 0x60)) {   // LDRH, STRH, LDRSB, LDRSH (not LDRD, STRD, SWP)
         bool load = op & BIT(20), pre = op & BIT(24), wb = op & BIT(21);
         uint32_t sh = (op >> 5) & 3;
@@ -196,6 +217,15 @@ int Jit::classify(uint32_t op, int &cost) {
         cost = 1;
         regs[n++] = rn; regs[n++] = rd;
         if (!(op & BIT(22))) { if (op & 0xF00) return K_NONE; regs[n++] = op & 0xF; }
+    }
+    else if ((op & 0x0E000000) == 0x08000000) {       // LDM, STM without R15, without ^
+        uint32_t list = op & 0xFFFF;
+        int rn = (op >> 16) & 0xF;
+        if ((op & BIT(22)) || (list & BIT(15)) || !list || rn == 15) return K_NONE;
+        if ((op & BIT(21)) && (list & BIT(rn))) return K_NONE;     // writeback with Rn in the list: the interpreter's rules
+        int m = __builtin_popcount(list);
+        cost = m + (m < 2);
+        return K_LDM;
     }
     else if ((op & 0x0C000000) == 0x04000000) {       // LDR, STR, LDRB, STRB
         bool reg = op & BIT(25), pre = op & BIT(24), wb = op & BIT(21);
@@ -253,7 +283,7 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
         if ((words[i] >> 28) == AL) alCost += c;
     }
     for (int i = (int)n - 1; i >= 0; i--) { int c = 0; classify(words[i], c); alFrom[i] = alFrom[i + 1] + (((words[i] >> 28) == AL) ? c : 0); }
-    struct Slow { int label; uint32_t refund, addr; } slow[64]; int nSlow = 0;
+    struct Slow { int label; uint32_t refund, addr; bool flagsInCtx; } slow[64]; int nSlow = 0;
 
     e.w(PUSH_R4_R11_LR);
     e.w(MOV_R10_R0);
@@ -283,6 +313,75 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
             e.b(cond, L_TAKEN);
             branchAtEnd = true;
             break;
+        }
+
+        if (kind == K_LDM || kind == K_LDRD) {
+            // Several words from one page (LDM/STM: the list in ascending order; LDRD/STRD: Rd, Rd + 1 at the address and
+            // the address + 4, as the interpreter reads them). The interpreter handles a range that crosses a page.
+            bool load, isLdm = kind == K_LDM;
+            int rn = (op >> 16) & 0xF, regsList[16], m = 0;
+            uint32_t list;
+            if (isLdm) { load = op & BIT(20); list = op & 0xFFFF; }
+            else { load = ((op >> 5) & 3) == 2; int r0 = (op >> 12) & 0xF; list = BIT(r0) | BIT(r0 + 1); }
+            for (int r = 0; r < 16; r++) if (list & BIT(r)) regsList[m++] = r;
+            int skip = 100 + i;
+            if (cond != AL) e.b(cond ^ 1, skip);
+            int base = rn;
+            if (rn >= 9) { e.w(ldrCtx(S1, rn * 4)); base = S1; }
+            if (isLdm) {   // start address: IA rn, IB rn + 4, DA rn - 4m + 4, DB rn - 4m
+                bool pre = op & BIT(24), up = op & BIT(23);
+                int startOff = up ? (pre ? 4 : 0) : (pre ? -4 * m : -4 * m + 4);
+                if (startOff > 0) e.w(dp(OPC_ADD, S1, base, startOff, true));
+                else if (startOff < 0) e.w(dp(OPC_SUB, S1, base, -startOff, true));
+                else if (base != S1) e.w(dp(OPC_MOV, S1, 0, base, false));
+            }
+            else {
+                int addOpc = (op & BIT(23)) ? OPC_ADD : OPC_SUB;
+                if (op & BIT(22)) {
+                    uint32_t imm = ((op >> 4) & 0xF0) | (op & 0xF);
+                    if (imm) e.w(dp(addOpc, S1, base, imm, true)); else if (base != S1) e.w(dp(OPC_MOV, S1, 0, base, false));
+                }
+                else {
+                    int mreg = op & 0xF; if (mreg >= 9) { e.w(ldrCtx(S2, mreg * 4)); mreg = S2; }
+                    e.w(dp(addOpc, S1, base, mreg, false));
+                }
+            }
+            e.w(0xE10F0000 | (S3 << 12));                                            // mrs s3, cpsr
+            e.w(strCtx(S3, OFF_FLAGTMP));
+            e.w(dp(OPC_MOV, S3, 0, (12 << 7) | (1 << 5) | S1, false));             // mov s3, s1, lsr #12
+            e.w(ldrCtx(S2, load ? OFF_RMAP : OFF_WMAP));
+            e.w(0xE7900000 | (S2 << 16) | (S2 << 12) | (2 << 7) | S3);             // ldr s2, [s2, s3, lsl #2]
+            e.w(dp(OPC_MOV, S3, 0, (20 << 7) | S1, false));                         // offset in the page, word aligned
+            e.w(dp(OPC_MOV, S3, 0, (20 << 7) | (1 << 5) | S3, false));
+            e.w(dp(OPC_BIC, S3, S3, 3, true));
+            e.w(0xE3500000 | (S2 << 16));                                            // cmp s2, #0
+            slow[nSlow] = { 8 + nSlow, alFrom[i] + (cond != AL ? (uint32_t)cost : 0), a, true };
+            e.b(0x0, slow[nSlow].label);
+            e.w(dp(OPC_ADD, S2, S2, S3, false));                                     // add s2, s2, s3: the first word
+            if (m > 1) e.w(dp(OPC_ADD, S3, S3, 4 * (m - 1), true));
+            e.w(0xE3100A01 | (S3 << 16));                                            // tst s3, #0x1000: the last word in the next page
+            e.b(0x1, slow[nSlow].label);                                             // bne slow
+            nSlow++;
+            e.w(ldrCtx(S3, OFF_FLAGTMP));
+            e.w(0xE128F000 | S3);                                                    // msr cpsr_f, s3
+            for (int k = 0; k < m; k++) {
+                int r = regsList[k];
+                if (load) {
+                    if (r < 9) e.w(0xE5900000 | (S2 << 16) | (r << 12) | (4 * k));
+                    else { e.w(0xE5900000 | (S2 << 16) | (S3 << 12) | (4 * k)); e.w(strCtx(S3, r * 4)); }
+                }
+                else {
+                    if (r < 9) e.w(0xE5800000 | (S2 << 16) | (r << 12) | (4 * k));
+                    else { e.w(ldrCtx(S3, r * 4)); e.w(0xE5800000 | (S2 << 16) | (S3 << 12) | (4 * k)); }
+                }
+            }
+            if (isLdm && (op & BIT(21))) {   // writeback rn +/- 4m (rn is not in the list)
+                int opc = (op & BIT(23)) ? OPC_ADD : OPC_SUB;
+                if (rn < 9) e.w(dp(opc, rn, rn, 4 * m, true));
+                else { e.w(ldrCtx(S3, rn * 4)); e.w(dp(opc, S3, S3, 4 * m, true)); e.w(strCtx(S3, rn * 4)); }
+            }
+            if (cond != AL) e.bind(skip);
+            continue;
         }
 
         if (kind == K_LS || kind == K_LSH) {
@@ -337,7 +436,7 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
             e.w(0xE7900000 | (S2 << 16) | (S2 << 12) | (2 << 7) | S3);             // ldr s2, [s2, s3, lsl #2]
             e.w(0xE10F0000 | (S3 << 12));                                            // mrs s3, cpsr
             e.w(0xE3500000 | (S2 << 16));                                            // cmp s2, #0
-            slow[nSlow] = { 8 + nSlow, alFrom[i] + (cond != AL ? (uint32_t)cost : 0), a };
+            slow[nSlow] = { 8 + nSlow, alFrom[i] + (cond != AL ? (uint32_t)cost : 0), a, false };
             e.b(0x0, slow[nSlow].label);                                             // beq slow_i
             nSlow++;
             e.w(0xE128F000 | S3);                                                    // msr cpsr_f, s3
@@ -400,6 +499,11 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
             dst[0] = field(16); field(0); field(8);
             if (op & BIT(21)) field(12);
         }
+        else if (kind == K_DSP) {
+            if ((op & 0x0FFF0FF0) == 0x016F0F10) { dst[0] = field(12); field(0); }          // CLZ
+            else if (((op >> 21) & 3) == 2) { dst[0] = field(16); dst[1] = field(12); field(0); field(8); }   // SMLALxy
+            else { dst[0] = field(16); field(0); field(8); }                                 // SMULxy, SMULWy
+        }
         else { // K_MULL
             dst[0] = field(16); dst[1] = field(12); field(0); field(8);
         }
@@ -434,6 +538,7 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
     // Exits before a load or store that needs the interpreter: flags back, refund of the prepaid costs, slow flag
     for (int k = 0; k < nSlow; k++) {
         e.bind(slow[k].label);
+        if (slow[k].flagsInCtx) e.w(ldrCtx(S3, OFF_FLAGTMP));
         e.w(0xE128F000 | S3);                                                        // msr cpsr_f, s3
         for (uint32_t left = slow[k].refund; left; ) { uint32_t c = std::min<uint32_t>(left, 255); e.w(0xE24BB000 | c); left -= c; }
         e.w(0xE3A00001 | (S1 << 12));                                                // mov s1, #1
@@ -464,6 +569,8 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
     for (uint32_t i = 0; i < n; i++) {
         uint32_t op = words[i];
         if ((op & 0x0E000000) == 0x0A000000) { if (op & BIT(24)) mask |= BIT(14); continue; }
+        if ((op & 0x0E000000) == 0x08000000) { mask |= (op & 0xFFFF) | BIT((op >> 16) & 0xF); continue; }   // LDM, STM: the list
+        if ((op & 0x0E1000D0) == 0x000000D0) mask |= BIT(((op >> 12) & 0xF) + 1);                         // LDRD, STRD: Rd + 1
         mask |= BIT(op & 0xF) | BIT((op >> 8) & 0xF) | BIT((op >> 12) & 0xF) | BIT((op >> 16) & 0xF);
     }
     ent->regMask = mask & 0x7FFF;
@@ -527,7 +634,7 @@ Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr) {
         while (page && n < limit) {
             int cost, kind = classify(words[n] = U8TO32(page, (addr + 4 * n) & 0xFFC), cost);
             if (kind == K_NONE) break;
-            size += (kind == K_LS || kind == K_LSH) ? 40 : 10;   // upper bound of the host words (the literal pool must stay in reach)
+            size += (kind == K_LS || kind == K_LSH) ? 40 : (kind == K_LDM || kind == K_LDRD) ? 60 : 10;   // upper bound of the host words (the literal pool must stay in reach)
             if (size > 640) break;
             n++;
             if (kind == K_B) break;
@@ -596,7 +703,7 @@ int Jit::run(Interpreter *cpu, uint32_t addr) {
     if (!init()) return RUN_STEP;
     if (native() && cpu->arm7) return RUN_REST;   // ARM7 translation is M1e
     Entry *e = lookup(cpu, addr);
-    if (!e) { stats.interp++; return RUN_STEP; }
+    if (!e) { stats.interp++; return RUN_UNTRANSLATABLE; }
 
     if (!native()) {
         stats.runs++;
@@ -613,7 +720,7 @@ int Jit::run(Interpreter *cpu, uint32_t addr) {
     if (limit <= cpu->cycles || ((limit - cpu->cycles) >> cpu->sliceShift) < e->maxCost) { stats.noBudget++; return RUN_REST; }
     stats.runs++;
     // A block that left before a load or store hands that instruction to the interpreter
-    return execute(cpu, e, (limit - cpu->cycles) >> cpu->sliceShift) ? RUN_STEP : RUN_DONE;
+    return execute(cpu, e, (limit - cpu->cycles) >> cpu->sliceShift) ? RUN_UNTRANSLATABLE : RUN_DONE;
 }
 
 int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
@@ -631,10 +738,10 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         }
     };
     const uint32_t A = 0x02100000;   // main RAM: the address of the tested instruction
-    int fails = 0, done = 0, skipped = 0, kinds[7] = {};
+    int fails = 0, done = 0, skipped = 0, kinds[10] = {};
     Memory &mem = cpu->core->memory;
-    const uint32_t W = 0x02180400, WN = 0x800;   // data window for loads and stores (own page range)
-    static uint8_t before[0x800], afterI[0x800];
+    const uint32_t W = 0x02180800, WN = 0x1000;  // data window for loads and stores (two pages, own range)
+    static uint8_t before[0x1000], afterI[0x1000];
     uint32_t saveRegs[16], saveCpsr = cpu->cpsr, saveCycles = cpu->cycles;
     for (int i = 0; i < 16; i++) saveRegs[i] = *cpu->registers[i];
     uint32_t oldTarget = cpu->sliceTarget, oldGlobal = cpu->core->globalCycles; int oldShift = cpu->sliceShift;
@@ -645,7 +752,7 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         // Instruction
         uint32_t cond = (rnd() & 1) ? AL : rnd() % 15, op;
         int r[5]; for (int i = 0; i < 5; i++) r[i] = rnd() % 15;
-        switch (rnd() % 12) {
+        switch (rnd() % 16) {
             case 0: case 1: case 2: case 3: { // data processing
                 uint32_t opc = rnd() & 0xF, s = (opc >= 8 && opc <= 11) ? 1 : (rnd() & 1), form = rnd() % 3, op2;
                 if (form == 0) op2 = rnd() & 0xFFF;                                             // immediate (I set below)
@@ -669,6 +776,23 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
                 op = (cond << 28) | 0x04000000 | (reg << 25) | ((rnd() & 0x1F) << 20) | (r[1] << 16) | (r[0] << 12) | off;
                 break;
             }
+            case 12: case 13: { // LDM, STM (no R15, no ^)
+                op = (cond << 28) | 0x08000000 | ((rnd() & 3) << 23) | ((rnd() & 3) << 20) | (r[1] << 16) | ((rnd() & 0x7FFF) | 1u << (rnd() % 15));
+                break;
+            }
+            case 14: { // LDRD, STRD offset form, CLZ
+                if (rnd() & 1) { op = (cond << 28) | 0x016F0F10 | (r[0] << 12) | r[2]; break; }
+                bool imm = rnd() & 1; uint32_t imm8 = rnd() & 0xFF;
+                op = (cond << 28) | 0x01000000 | ((rnd() & 1) << 23) | (imm << 22) | (r[1] << 16) | ((2 * (rnd() % 7)) << 12) |
+                     (2 + (rnd() & 1)) << 5 | 0x90 | (imm ? (((imm8 >> 4) << 8) | (imm8 & 0xF)) : r[2]);
+                break;
+            }
+            case 15: { // SMULWy, SMLALxy, SMULxy
+                uint32_t o = 1 + rnd() % 3, xy = (rnd() & 3) << 5;
+                if (o == 1) xy |= 0x20;
+                op = (cond << 28) | 0x01000080 | (o << 21) | (r[0] << 16) | ((o == 2 ? r[3] : 0) << 12) | (r[2] << 8) | xy | r[4];
+                break;
+            }
             default: { // LDRH, STRH, LDRSB, LDRSH
                 bool load = rnd() & 1, imm = rnd() & 1;
                 uint32_t sh = load ? 1 + rnd() % 3 : 1, imm8 = rnd() & 0xFF;
@@ -684,15 +808,18 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         uint32_t regs[15];
         for (int i = 0; i < 15; i++) regs[i] = val();
         uint32_t flags = rnd() & 0xF0000000;
-        bool ls = kind == K_LS || kind == K_LSH, protect = false;
+        bool ls = kind == K_LS || kind == K_LSH || kind == K_LDM || kind == K_LDRD, protect = false;
         if (ls) {
             int rn = (op >> 16) & 0xF, rm = op & 0xF;
-            bool regOff = (kind == K_LS) ? (op & BIT(25)) : !(op & BIT(22));
+            bool regOff = (kind == K_LS) ? (op & BIT(25)) : (kind == K_LDM) ? false : !(op & BIT(22));
             if (regOff && rm == rn) { skipped++; continue; }
-            // Mostly the data window; one in eight an unmapped address (the slow exit); stores sometimes into a protected page
-            regs[rn] = (rnd() % 8) ? W + 0x400 + (rnd() % 0x200) - 0x100 : 0x08000000 + (rnd() & 0xFF);
+            // Mostly the data window; one in eight an unmapped address (the slow exit), one in eight next to the page end
+            // (multiple transfers that cross a page); stores sometimes into a protected page
+            uint32_t pick = rnd() % 8;
+            regs[rn] = pick == 0 ? 0x08000000 + (rnd() & 0xFF) : pick == 1 ? W + 0x800 - 4 * (rnd() % 12) : W + 0x400 + (rnd() % 0x200) - 0x100;
             if (regOff) regs[rm] = (rnd() % 129) - 64;
-            protect = !(op & BIT(20)) && !(rnd() % 4);
+            bool store = (kind == K_LDRD) ? ((op >> 5) & 3) == 3 : !(op & BIT(20));
+            protect = store && !(rnd() % 4);
             for (uint32_t k = 0; k < WN; k += 4) mem.write<uint32_t>(false, W + k, rnd());
             for (uint32_t k = 0; k < WN; k++) before[k] = mem.read<uint8_t>(false, W + k);
         }
@@ -748,8 +875,8 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
     cpu->core->globalCycles = oldGlobal;
     *cpu->registers[15] = saveRegs[15] - 4;
     cpu->flushPipeline();
-    if (log) fprintf(log, "jit selftest: %d cases (dp %d mul %d mull %d branch %d ls %d lsh %d), %d skipped, %d mismatches, mutation %d\n",
-                     done, kinds[K_DP], kinds[K_MUL], kinds[K_MULL], kinds[K_B], kinds[K_LS], kinds[K_LSH], skipped, fails, mutation);
+    if (log) fprintf(log, "jit selftest: %d cases (dp %d mul %d mull %d branch %d ls %d lsh %d ldm %d ldrd %d dsp %d), %d skipped, %d mismatches, mutation %d\n",
+                     done, kinds[K_DP], kinds[K_MUL], kinds[K_MULL], kinds[K_B], kinds[K_LS], kinds[K_LSH], kinds[K_LDM], kinds[K_LDRD], kinds[K_DSP], skipped, fails, mutation);
     return fails;
 }
 

@@ -43,6 +43,7 @@ struct JitStats {
     uint32_t noBudget = 0;   // translated blocks skipped because the slice budget was below their maximum cost
     uint32_t interp = 0;     // dispatches to an address whose first instruction is not translatable
     uint32_t slowExits = 0;  // blocks left before a load or store that needs the interpreter (I/O, protected or unmapped page)
+    uint32_t interpArm[2] = {}, interpThumb[2] = {};   // instructions interpreted in runSlice per CPU (J(Q) only)
     uint32_t interpOnlyPages = 0; // pages switched to interpretation (code and data mixed: 8 invalidations)
     uint32_t invalidated = 0;// blocks found stale (their page was written or remapped)
     uint32_t exits = 0;      // call-block runs ended by the stop condition or a PC that left the straight line
@@ -58,6 +59,7 @@ struct JitCtx {
     uint32_t cost;    // cycle units of the executed instructions
     uint32_t budget;  // units the block may execute (a self-loop repeats while cost + maximum block cost <= budget)
     uint32_t tmp;     // scratch word (post-indexed writeback value)
+    uint32_t flagTmp; // guest flags kept during a multiple-transfer page check
     uint32_t slow;    // set when the block left before a memory access it could not do (the interpreter runs it next)
     uint8_t **readMap, **writeMap;   // the ARM9 maps (TCM view)
 };
@@ -74,7 +76,7 @@ public:
     // Runs the block at `addr` (the next ARM-state instruction of `cpu`), compiling it first if needed. Returns RUN_DONE
     // when a block ran, RUN_STEP when the next instruction must be interpreted, RUN_REST when the rest of the slice must be
     // interpreted (the budget is below the block's maximum cost; it only shrinks, and interpreting is B(Q) itself)
-    enum { RUN_STEP = 0, RUN_DONE = 1, RUN_REST = 2 };
+    enum { RUN_STEP = 0, RUN_DONE = 1, RUN_REST = 2, RUN_UNTRANSLATABLE = 3 };
     int run(Interpreter *cpu, uint32_t addr);
 
     // Opcode test of design 3.1: random translatable instructions and states, translated single-instruction block
@@ -89,7 +91,7 @@ public:
 
     // Classification shared by the translator and the tests: 0 = not translatable, else the kind; `cost` is the ARM9 cost
     // when executed (a failed condition costs 1)
-    enum Kind { K_NONE = 0, K_DP, K_MUL, K_MULL, K_B, K_LS, K_LSH };
+    enum Kind { K_NONE = 0, K_DP, K_MUL, K_MULL, K_B, K_LS, K_LSH, K_LDM, K_LDRD, K_DSP };
     static int classify(uint32_t op, int &cost);
 
 private:

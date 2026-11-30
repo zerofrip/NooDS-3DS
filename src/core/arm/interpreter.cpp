@@ -206,13 +206,17 @@ void Interpreter::runSlice(uint32_t base, uint32_t target, int shift) {
             if (mode == 0 && !(cpsr & BIT(5))) {
                 int r = jit.run(this, *registers[15] - 4);   // R15 is the next instruction + 4 between instructions
                 if (r == Jit::RUN_DONE) continue;
-                mode = (r == Jit::RUN_REST) ? 2 : 1;
+                mode = (r == Jit::RUN_REST) ? 2 : (r == Jit::RUN_UNTRANSLATABLE) ? 3 : 1;
             }
             uint32_t expect = *registers[15] + 4;
+            if (cpsr & BIT(5)) Jit::stats.interpThumb[arm7]++; else Jit::stats.interpArm[arm7]++;
             uint32_t start = cycles;
             core->globalCycles = start;
             cycles = start + (runOpcode() << shift);
             if (mode == 1 && (*registers[15] != expect || (cpsr & BIT(5)))) mode = 0;
+            // mode 3 (after an untranslatable instruction): dispatch again at a change of the control flow or as soon as the
+            // next instruction is translatable
+            else if (mode == 3) { int c; if (*registers[15] != expect || (cpsr & BIT(5)) || Jit::classify(pipeline[0], c)) mode = 0; }
         } while (cycles < target && cycles < core->events[0].cycles);
         if (Prof::sliceTimer) { Prof::ticks[arm7 ? P_SLICE7 : P_SLICE9] += Prof::now() - t0; Prof::counts[arm7 ? P_SLICE7 : P_SLICE9]++; }
         return;
