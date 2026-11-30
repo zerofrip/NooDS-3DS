@@ -546,9 +546,10 @@ int main() {
             if (Settings::renderer3D) {
                 Pica3DStats &ps = Pica3D::stats;
                 double tpm = Prof::ticksPerMs(), nf3 = ps.frames ? ps.frames : 1;
-                logf("pica3d per second: frames %lu polygons %lu triangles %lu draws %lu | ms per frame: build %.2f submit %.2f wait %.2f convert %.2f | not drawn or approximated: textured %lu shadow %lu wireframe %lu wbuffer %lu equal %lu badW %lu\n",
+                logf("pica3d per second: frames %lu polygons %lu triangles %lu draws %lu | ms per frame: build %.2f submit %.2f wait %.2f convert %.2f | not drawn or approximated: textured %lu shadow %lu (deviations D1 %lu D2 %lu D3 %lu D5 %lu D6 %lu) wireframe %lu wbuffer %lu equal %lu badW %lu\n",
                      (unsigned long)ps.frames, (unsigned long)ps.polygons, (unsigned long)ps.triangles, (unsigned long)ps.drawCalls,
                      ps.buildTicks / tpm / nf3, ps.gpuTicks / tpm / nf3, ps.waitTicks / tpm / nf3, ps.convTicks / tpm / nf3, (unsigned long)ps.textured, (unsigned long)ps.shadow,
+                     (unsigned long)ps.shadowD1, (unsigned long)ps.shadowD2, (unsigned long)ps.shadowD3, (unsigned long)ps.shadowD5, (unsigned long)ps.shadowD6,
                      (unsigned long)ps.wireframe, (unsigned long)ps.wbuffer, (unsigned long)ps.depthEqual, (unsigned long)ps.skippedW);
                 logf("pica3d textures per second: decoded %lu cached %lu | ms per frame: hash %.2f decode %.2f | cache %lu KB\n", (unsigned long)ps.texDecoded,
                      (unsigned long)ps.texCached, ps.hashTicks / tpm / nf3, ps.decodeTicks / tpm / nf3, (unsigned long)(ps.texBytes >> 10));

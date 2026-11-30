@@ -228,3 +228,100 @@ blending, display, conversion, mapping, interfaces, labels, verification), revis
 highlight colours, W-buffer clip z, queue length, shadow scope, line numbers), revision 3 FAIL (pass-2 batches across polygon IDs), revision 4 FAIL
 (a second vertex colour cannot reach the combiners: toon table as a texture on unit 1), revision 5 PASS (note: the toon index offset can shift the index
 by one at fractional reds; 9.3 measures it).
+Section 14 (M3c shadow polygons), Fable reviews: revision 1 FAIL (6 defects: missing deviations D1/D3/D5, D2 wording, placement of alpha-63
+shadow polygons, T6 could not detect a missing P1 or reach step b), revision 2 FAIL (D2 per scanline with its counter, D1 with a polygon of
+another kind between batches), revision 3 PASS (notes: D6's parenthetical does not hold for depth-equal masks, covered by D5; a state with
+clear alpha 1..30 may change towards the reference through the new clear code).
+
+## 14. M3c addendum A: shadow polygons (2026-12-01)
+Reference semantics (the software renderer, `gpu_3d_renderer.cpp`, mask group tracking and the shadow pixel tests in `drawPolygon`):
+- S1 Mask polygon (mode 3, ID 0): never drawn. It sets the pixel's shadow bit where its depth test FAILS (the stored depth is nearer or equal;
+  depth-equal polygons: outside the margin). No depth or colour write. The shadow bits are cleared at the start of each group of consecutive
+  mask polygons (NooDS per scanline: the previous polygon drawn on that line was not a mask polygon).
+- S2 Non-mask shadow polygon (mode 3, ID 1..63): drawn only where its depth test passes, the shadow bit is set, and the ID of the opaque polygon
+  stored at the pixel differs from its own ID. Colour: the vertex colour, with a texture the decal formula (texel alpha, polygon alpha kept);
+  then the normal write rules (alpha < 63: translucent write with blending and the translucent ID rule; alpha 63: opaque write). NooDS does
+  not clear the shadow bit when it draws.
+- The anti-aliasing back layer (`depthPass[1]`, shadow bit 1) is not modelled; the backend has no back layer (section 8).
+
+Stencil layout (replaces the one of section 5 and the clear in `renderFrame`): bits 0-6 hold a state code, bit 7 the shadow bit.
+Code 0 = stored alpha 0 (clear alpha 0, nothing written yet), 1 = alpha non-zero and no translucent ID, 2 + id = last written by a translucent
+polygon with ID `id` (0..63, so at most 65). The old layout (bit 7 alpha non-zero, bits 0-6 ID + 1) had no free bit; the new one keeps the
+same states because stored alpha 0 never comes with a translucent ID (a translucent write leaves alpha > 0, F5).
+- Clear: code 0 if the clear alpha is 0, 2 + clear polygon ID if it is 1..30 (NooDS's clear sets the translucent bit and both stored IDs to
+  the clear ID, `drawScanline1`; the old layout did not model this: a translucent polygon with the clear ID was drawn over such a clear plane),
+  1 if it is 31; shadow bit 0.
+- Opaque batches: stencil ALWAYS, REPLACE 1 under write mask 0x7F (the shadow bit is kept).
+- Translucent batches, code T = 2 + id: Draw B: test EQUAL 0 under mask 0x7F, INVERT under write mask T (0 becomes T); Draw A: test
+  NOTEQUAL T under mask 0x7F, REPLACE T under write mask 0x7F. (Same decisions as before; T5 must stay exact.)
+
+Passes for shadow polygons (frames without mode-3 polygons draw exactly as before). Placement: a mode-3 polygon is drawn where the list
+puts it, like any other polygon: alpha 63 without a translucent texture format in the opaque pass, otherwise in the deferred pass (section 5;
+the software renderer draws the same order). "List order" below is the draw order: the opaque pass, then the deferred pass.
+- P1 Group start: before a mask batch whose previous polygon in list order is not a mask polygon (not before the first mask
+  polygon of the frame: the clear already gives 0): a full-screen rectangle (6 vertices appended to the vertex buffer, w = 1), depth test
+  ALWAYS without depth write, colour kept (blend ZERO, ONE for colour and alpha), alpha test off, stencil ALWAYS, REPLACE 0 under write mask 0x80.
+- P2 Mask batch: the polygon's depth function (LESS, or LEQUAL for depth-equal) without depth write, colour kept as in P1, alpha test off,
+  stencil ALWAYS with reference 0x80, operations (fail KEEP, depth-fail REPLACE, pass KEEP) under write mask 0x80.
+- P3 Non-mask batch (consecutive non-mask polygons with the same ID, depth rule, texture and alpha class), ID N, code T = 2 + N (alpha < 63) or
+  T = 1 (alpha 63):
+  - a. Opaque ID rule: the opaque-pass batches with ID N are drawn again with depth test EQUAL, no depth write, colour kept, their own
+    texture and alpha test, stencil ALWAYS, ZERO under write mask 0x80: a pixel whose stored depth is that of an opaque polygon with ID N loses
+    the shadow bit. In frames with shadow polygons the opaque-pass batches are split by polygon ID (they are not otherwise).
+  - b. Translucent ID rule (alpha < 63 only): full-screen rectangle as P1, stencil EQUAL (0x80 | T) under mask 0xFF, ZERO under write mask 0x80.
+  - c. Draw B: stencil EQUAL 0x80 under mask 0xFF (shadow bit set, stored alpha 0), INVERT under write mask (0x80 | T): the pixel gets code T and
+    loses the shadow bit; blend: replace.
+  - d. Draw A: stencil NOTEQUAL T under mask 0x80 (the reference's bit 7 is 0, so this passes exactly where the shadow bit is set), REPLACE T
+    under write mask 0xFF: code T, shadow bit cleared; blend as Draw A of section 5 (alpha 63: replace).
+  - Both draws: the polygon's depth function, depth write when alpha is 63 or `transNewDepth`, alpha test GREATER 0, texture environment: decal
+    for a textured mode-3 polygon (S2), vertex colour without a texture.
+- Clearing the shadow bit on drawn pixels (c, d) is what keeps two polygons of one batch from blending twice at one pixel without a second
+  stencil field.
+
+Deviations from S1/S2 (each counted per frame in the log, so a game that hits them is visible):
+- D1 Steps a, b, c and d clear the shadow bit screen-wide for the batch's ID (a: opaque pixels of ID N, b: pixels last written by translucent
+  ID N, c/d: drawn pixels), while NooDS keeps it. A later non-mask batch of the same mask group with another ID or another alpha class is
+  therefore not drawn on those pixels where NooDS may draw it; so is a later batch with the same ID and alpha class where a polygon of
+  another kind drawn in between changed the stored ID (for example a translucent polygon with ID M over a pixel the first batch drew).
+  Non-mask batches of one ID and alpha class with no other polygon between them behave as in NooDS (its ID rules stop them on the same
+  pixels). Counter: mask groups with non-mask batches of more than one (ID, alpha class), or with a polygon that is not a non-mask shadow
+  polygon between two of their non-mask batches.
+- D2 P1 clears the shadow bits at every mask group start in list order on the whole screen. NooDS clears a scanline only when a mask
+  polygon is drawn on it and the previous polygon drawn on that scanline was not a mask polygon. It keeps an earlier group's bits on
+  (i) scanlines the new mask polygon does not cover, and (ii) scanlines where no other polygon lies between the two mask groups. Counter: the
+  CPU mirrors NooDS per scanline from the polygons' Y ranges in list order (per line: "bits of a mask group may be present" and "the
+  previous polygon on this line was a mask polygon") and counts a P1 when some line holding bits of an earlier group would keep them
+  in NooDS.
+- D3 The opaque ID rule (a) finds the opaque polygon by equal depth. Not excluded although NooDS excludes: a pixel whose depth was later
+  replaced by a translucent polygon with `transNewDepth`, and opaque pixels of deferred polygons (translucent-texture formats with texel
+  alpha 31). Excluded although NooDS does not: a pixel where an opaque polygon with another ID stored exactly the same depth over an ID-N
+  polygon (a coplanar depth-equal decal). Counter: frames with a non-mask batch of ID N and a depth-equal opaque batch with another ID.
+- D4 Anti-aliasing back layer: not modelled (as everywhere in the backend).
+- D5 Depth-equal mode-3 polygons use the LEQUAL approximation of T3 instead of NooDS's margin (0x200, W-buffer 0xFF); for masks this can
+  invert coverage near the stored depth. Counter: depth-equal mode-3 polygons per frame.
+- D6 The clear plane's polygon ID is stored as its opaque ID in NooDS: a non-mask polygon with the clear ID is not drawn over cleared pixels
+  there, but step a does not exclude them (a mask can only fail against cleared pixels when the clear depth is below the maximum).
+  Counter: frames with a non-mask batch whose ID is the clear ID and a clear depth below 0x7FFF.
+
+Verification:
+- V1 `gx3dtests` scene T6 (3D frames 361..420, compared at 390), manual translucent sort, in this order: an opaque floor (ID 1), an opaque
+  object with ID 5 (must stay unshadowed: a), an opaque object with ID 2 (shadowed), a translucent quad with ID 5 inside the first volume (must
+  stay unshadowed: b); mask 1 (a quad behind everything, also over a part of the clear background, which must stay unshadowed), non-mask 1
+  (untextured, ID 5, alpha 16) narrower in x than mask 1 on the same scanlines, so a strip of mask 1's area keeps its shadow bits; mask 2 (a
+  second group, right; it covers every scanline of the strip), non-mask 2 (textured, decal, ID 6, alpha 20) over mask 2's area and over the
+  strip, which must stay undrawn (P1; on those scanlines mask 2 is drawn and non-mask 1 lies between the groups, so D2 does not apply and
+  the D2 counter stays 0). Pass: native samples equal to the software renderer (coverage
+  and colour, 0 differing pixels) on the console; T1-T5 still exact.
+- V1b `gx3dtests` scene T7 (3D frames 421..480, compared at 450) for the clear code: clear alpha 16 and clear polygon ID 7, then two
+  translucent quads over the clear plane, ID 7 (must not be drawn) and ID 8 (blended). Pass as V1.
+- V2 Game scenes with shadows (SM64DS, NSMB, Pokemon B2; console states saved by the owner with ZL): 9.3 criteria against the PC software
+  renderer; the two states of 2026-12-01 (no shadow polygons) give the same numbers as before (2.7 %, 0.2-0.6 %).
+- V3 Speed: SM64DS state check (`tools/statecheck.sh`) not below 16.4 frames per second (16.7 before).
+
+Status (2026-12-01): implemented as designed (`pica3d.cpp`; counters in the log line "pica3d per second", `shadow N (deviations D1 .. D6)`).
+- V1/V1b, console: T1-T7 native samples equal to the software renderer (0 differing pixels in each of the eight scenes). Mutation check
+  (`p3ddebug=896`: P1, a and b left out): T6 differs in 12.5 % of the pixels, at the ID-5 object (a), the translucent ID-5 quad (b) and the
+  strip (P1); the deviation counters stay 0 in T6.
+- V2: the two states of 2026-12-01 give the same numbers as before (SM64DS 2.7 %, Pokemon B2 0.2-0.6 %, no coverage mismatch in SM64DS);
+  game scenes with shadows are open (states from the owner).
+- V3: 16.5-17.0 frames per second in the SM64DS state check (16.7 before).

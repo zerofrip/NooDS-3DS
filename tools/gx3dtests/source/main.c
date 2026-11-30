@@ -1,6 +1,7 @@
-// gx3dtests: test scenes T1-T5 of docs/PICA3D_M3_DESIGN.md section 9. Scene k is shown for 3D frames 60k+1 .. 60k+60
-// (k = 0..5), then the cycle repeats; the 3D frame number is counted from the first swap. Compared through dump3d frames 30, 90, ...
-// T1 Z order, T2 W-buffer, T3 depth-equal decal, T4 texture orientation, T5a translucency with blending, T5b without blending.
+// gx3dtests: test scenes T1-T5 of docs/PICA3D_M3_DESIGN.md section 9 and T6-T7 of section 14. Scene k is shown for 3D frames
+// 60k+1 .. 60k+60 (k = 0..7), then the cycle repeats; the 3D frame number is counted from the first swap. Compared through dump3d
+// frames 30, 90, ... T1 Z order, T2 W-buffer, T3 depth-equal decal, T4 texture orientation, T5a translucency with blending, T5b without
+// blending, T6 shadow polygons, T7 a translucent clear plane with a polygon ID.
 #include <nds.h>
 
 #define POLY_DEPTHTEST_EQUAL   BIT(14)   // POLYGON_ATTR bit 14 (GBATEK), not named in this libnds
@@ -15,6 +16,15 @@ static void quad(int x0, int y0, int x1, int y1, int z, int r, int g, int b) {
     glEnd();
 }
 // coordinates in units of the orthographic view (-8..8 x -6..6), z in v16 (negative is farther)
+static void quadT(int x0, int y0, int x1, int y1, int z) {   // textured, the whole 8 x 8 texture
+    glColor3b(255, 255, 255);
+    glBegin(GL_QUADS);
+    glTexCoord2t16(inttot16(0), inttot16(0)); glVertex3v16(inttov16(x0), inttov16(y1), z);
+    glTexCoord2t16(inttot16(8), inttot16(0)); glVertex3v16(inttov16(x1), inttov16(y1), z);
+    glTexCoord2t16(inttot16(8), inttot16(8)); glVertex3v16(inttov16(x1), inttov16(y0), z);
+    glTexCoord2t16(inttot16(0), inttot16(8)); glVertex3v16(inttov16(x0), inttov16(y0), z);
+    glEnd();
+}
 
 int main(void) {
     videoSetMode(MODE_0_3D);
@@ -44,10 +54,12 @@ int main(void) {
     glMatrixMode(GL_MODELVIEW);
 
     for (int frame = 0; ; frame++) {
-        int scene = (frame / 60) % 6;
+        int scene = (frame / 60) % 8;
         bool blend = (scene != 5);
         if (blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
-        glClearColor(4, 4, 8, (scene >= 4) ? 0 : 31);   // T5: clear alpha 0 (the left half) shows "over clear alpha 0"
+        // T5: clear alpha 0 (the left half) shows "over clear alpha 0"; T7: clear alpha 16 with clear polygon ID 7
+        glClearColor(4, 4, 8, (scene == 4 || scene == 5) ? 0 : (scene == 7) ? 16 : 31);
+        glClearPolyID((scene == 7) ? 7 : 63);
         glLoadIdentity();
         glBindTexture(0, 0);
         switch (scene) {
@@ -101,8 +113,34 @@ int main(void) {
             glPolyFmt(POLY_ALPHA(16) | POLY_CULL_NONE | POLY_ID(4));
             quad(-6, 2, 0, 5, -floattov16(0.3), 31, 31, 0);                // same ID as blue, overlapping it at the top
             break;
+        case 6: // T6 shadow polygons (design 14 V1), drawn in this order (manual translucent sort)
+            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(1));
+            quad(-7, -6, 7, 2, -floattov16(0.8), 80, 160, 80);             // floor (x 8 does not fit a v16); above y = 2 the clear background
+            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(5));
+            quad(-6, -3, -4, 0, -floattov16(0.4), 255, 0, 0);              // object with the shadow's ID: unshadowed (a)
+            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(2));
+            quad(-3, -3, -1, 0, -floattov16(0.4), 0, 0, 255);              // object with another ID: shadowed
+            glPolyFmt(POLY_ALPHA(16) | POLY_CULL_NONE | POLY_ID(5));
+            quad(-6, -5, -2, -4, -floattov16(0.5), 255, 255, 0);           // translucent, the shadow's ID: unshadowed (b)
+            glPolyFmt(POLY_ALPHA(16) | POLY_CULL_NONE | POLY_ID(0) | POLY_SHADOW);
+            quad(-7, -5, 1, 4, -floattov16(0.9), 0, 0, 0);                 // mask 1, behind everything, also over the background
+            glPolyFmt(POLY_ALPHA(16) | POLY_CULL_NONE | POLY_ID(5) | POLY_SHADOW);
+            quad(-7, -5, -1, 4, -floattov16(0.3), 0, 0, 0);                // non-mask 1, narrower: the strip x -1..1 keeps its bits
+            glPolyFmt(POLY_ALPHA(16) | POLY_CULL_NONE | POLY_ID(0) | POLY_SHADOW);
+            quad(2, -5, 7, 4, -floattov16(0.9), 0, 0, 0);                  // mask 2, a new group on the same scanlines (P1)
+            glPolyFmt(POLY_ALPHA(20) | POLY_CULL_NONE | POLY_ID(6) | POLY_SHADOW);
+            glBindTexture(0, tex);
+            quadT(-1, -5, 7, 4, -floattov16(0.3));                         // non-mask 2, textured (decal), over the strip: undrawn there
+            glBindTexture(0, 0);
+            break;
+        case 7: // T7: translucent quads over a translucent clear plane with clear ID 7 (design 14 V1b)
+            glPolyFmt(POLY_ALPHA(16) | POLY_CULL_NONE | POLY_ID(7));
+            quad(-6, -3, 0, 3, -floattov16(0.5), 255, 0, 0);               // the clear ID: not drawn
+            glPolyFmt(POLY_ALPHA(16) | POLY_CULL_NONE | POLY_ID(8));
+            quad(0, -3, 6, 3, -floattov16(0.5), 0, 0, 255);                // another ID: blended
+            break;
         }
-        glFlush((scene == 1) ? GL_WBUFFERING : 0);
+        glFlush((scene == 1) ? GL_WBUFFERING : (scene >= 6) ? GL_TRANS_MANUALSORT : 0);
         swiWaitForVBlank();
     }
     return 0;

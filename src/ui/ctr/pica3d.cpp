@@ -20,7 +20,7 @@
 
 // PICA200 backend of the DS 3D renderer, milestone M3a (docs/PICA3D_M3_DESIGN.md): geometry, vertex colours, depth, the opaque
 // and translucent passes with the stencil rule, alpha discard, the 512 x 384 render, the transfer and the native samples.
-// Textures (M3b), toon/highlight, fog, shadow, edge marking are not drawn yet; each is counted.
+// Textures (M3b), toon/highlight, shadow polygons (M3c, design 14); fog and edge marking are not drawn yet; each is counted.
 
 #include <3ds.h>
 #include <citro3d.h>
@@ -229,7 +229,7 @@ namespace {
                    C3D_TexEnvSrc(e0, C3D_Alpha, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR); C3D_TexEnvFunc(e0, C3D_Alpha, GPU_REPLACE); }
             return;
         }
-        if (mode == 1 && tex) {                 // decal
+        if ((mode == 1 || mode == 3) && tex) {  // decal (and textured shadow polygons, design 14 S2)
             C3D_TexEnvSrc(e0, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_TEXTURE0);
             C3D_TexEnvOpRgb(e0, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA);
             C3D_TexEnvFunc(e0, C3D_RGB, GPU_INTERPOLATE);
@@ -247,7 +247,9 @@ namespace {
         }
     }
 
-    struct Batch { int first, count; bool translucent; uint8_t id; bool newDepth; bool equal; TexEntry *tex; uint32_t wrap; uint8_t mode; bool wbuf; };
+    // kind: 0 ordinary, 1 shadow mask (mode 3, ID 0), 2 non-mask shadow (design 14); groupStart: P1 before a mask batch; opq: alpha 63
+    struct Batch { int first, count; bool translucent; uint8_t id; bool newDepth; bool equal; TexEntry *tex; uint32_t wrap; uint8_t mode; bool wbuf;
+                   uint8_t kind; bool groupStart; bool opq; };
 
     uint32_t renderFrame(void *, const Render3DFrame &f, uint32_t *out) {
         if (!ready) return 0;
@@ -261,15 +263,53 @@ namespace {
         // Vertex buffer: opaque polygons first, then the deferred ones (F5 order), fans after uncrossing (F2)
         static Batch batches[4096];
         int nb = 0, nv = 0;
+        // Shadow polygons (design 14): only frames with mode-3 polygons take the extra passes and split the opaque batches by ID
+        bool hasShadow = false;
+        for (int i = 0; i < f.polygonCount && !hasShadow; i++) hasShadow = f.polygons[i].mode == 3;
+        // Deviation counters D1-D6 (design 14). D2: NooDS's per-scanline mask group state mirrored on the CPU
+        static bool lineBits[192], lineMask[192];
+        if (hasShadow) { memset(lineBits, 0, sizeof(lineBits)); memset(lineMask, 0, sizeof(lineMask)); }
+        bool prevMask = false, maskSeen = false, grpOther = false, grpCounted = false;
+        int grpKey = -1;
+        uint64_t nmIds = 0, eqOpaqueIds = 0;
         for (int pass = 0; pass < 2; pass++) {
             for (int i = 0; i < f.polygonCount; i++) {
                 const _Polygon &p = f.polygons[i];
                 bool deferred = p.alpha < 63 || p.textureFmt == 1 || p.textureFmt == 6;
                 if (deferred != (pass == 1)) continue;
-                if (p.mode == 3) { st.shadow++; continue; }          // shadow polygons are not drawn in M3a/M3b
+                bool mask = p.mode == 3 && p.id == 0, nonMask = p.mode == 3 && p.id != 0;
+                bool groupStart = false;
+                if (hasShadow) {
+                    // List order is the draw order (opaque pass, then deferred pass); every polygon counts as the previous one
+                    int y0 = 191, y1 = 0;
+                    for (int k = 0; k < p.size; k++) { int y = f.vertices[p.vertices + k].y >> 1; y0 = std::min(y0, y); y1 = std::max(y1, y); }
+                    y0 = std::max(y0, 0); y1 = std::min(y1, 191);
+                    if (mask && !prevMask) {
+                        groupStart = maskSeen;                       // P1; the clear already gives 0 before the first group
+                        if (groupStart) {
+                            bool dev = false;                        // D2: a line on which NooDS keeps an earlier group's bits
+                            for (int y = 0; y < 192 && !dev; y++) dev = lineBits[y] && (y < y0 || y > y1 || lineMask[y]);
+                            if (dev) st.shadowD2++;
+                            memset(lineBits, 0, sizeof(lineBits));
+                        }
+                        maskSeen = true; grpKey = -1; grpOther = false; grpCounted = false;
+                    }
+                    for (int y = y0; y <= y1; y++) { if (mask) lineBits[y] = true; lineMask[y] = mask; }
+                    if (nonMask) {                                   // D1: more than one (ID, alpha class), or another polygon between
+                        int key = p.id * 2 + (p.alpha == 63);
+                        if (grpKey >= 0 && (key != grpKey || grpOther) && !grpCounted) { st.shadowD1++; grpCounted = true; }
+                        grpKey = key; grpOther = false;
+                        nmIds |= 1ULL << p.id;
+                    }
+                    else if (!mask && grpKey >= 0) grpOther = true;
+                    if (p.mode == 3 && p.depthTestEqual) st.shadowD5++;
+                    if (p.mode != 3 && !deferred && p.depthTestEqual) eqOpaqueIds |= 1ULL << p.id;
+                    prevMask = mask;
+                }
+                if (p.mode == 3) st.shadow++;
                 if (p.alpha == 0) { st.wireframe++; continue; }      // wireframe: not drawn (counted)
                 TexEntry *te = nullptr;
-                if (p.textureFmt && p.sizeS >= 8 && p.sizeT >= 8) { te = texture(f.renderer, p); st.textured++; }
+                if (p.textureFmt && p.sizeS >= 8 && p.sizeT >= 8 && !mask) { te = texture(f.renderer, p); st.textured++; }
                 if (te && Settings::dump3DFull == 4 && (int)p.textureAddr == Settings::dumpTexAddr && f.renderer->dumpDue()) {
                     // Debug: the cached decode (Morton-ordered RGBA8) used for this frame
                     static uint32_t dumped = 0;
@@ -290,11 +330,14 @@ namespace {
                 if (nv + (p.size - 2) * 3 > MAX_VTX) break;
                 // Batch: pass 2 never spans two polygon IDs or depth rules (design 5)
                 bool newDepth = (pass == 0) || p.transNewDepth;
+                uint8_t kind = mask ? 1 : nonMask ? 2 : 0;
+                bool opq = p.alpha == 63;
                 if (!nb || batches[nb - 1].translucent != (pass == 1) || (pass == 1 && (batches[nb - 1].id != p.id || batches[nb - 1].newDepth != newDepth))
                     || batches[nb - 1].equal != p.depthTestEqual || batches[nb - 1].tex != te || (te && batches[nb - 1].wrap != wrap) || batches[nb - 1].mode != p.mode
-                    || batches[nb - 1].wbuf != p.wBuffer) {
+                    || batches[nb - 1].wbuf != p.wBuffer || batches[nb - 1].kind != kind || groupStart || (hasShadow && batches[nb - 1].id != p.id)
+                    || (kind == 2 && batches[nb - 1].opq != opq)) {
                     if (nb == 4096) break;
-                    batches[nb++] = { nv, 0, pass == 1, p.id, newDepth, p.depthTestEqual, te, wrap, p.mode, p.wBuffer };
+                    batches[nb++] = { nv, 0, pass == 1, p.id, newDepth, p.depthTestEqual, te, wrap, p.mode, p.wBuffer, kind, groupStart, opq };
                 }
                 float a = p.alpha / 63.0f;
                 // Texture coordinates half a sample back along the polygon's screen gradient: the PICA samples them at sample
@@ -350,6 +393,17 @@ namespace {
                 st.polygons++;
             }
         }
+        if (hasShadow) {
+            // D3: a non-mask ID N together with a depth-equal opaque batch of another ID; D6: the clear ID with a clear depth below the maximum
+            if (nmIds && eqOpaqueIds && !(nmIds == eqOpaqueIds && !(nmIds & (nmIds - 1)))) st.shadowD3++;
+            if ((nmIds >> ((f.clearColor >> 24) & 0x3F)) & 1 && f.clearDepth < 0x7FFF) st.shadowD6++;
+        }
+        // Full-screen rectangle of the shadow passes P1 and b (design 14), after the polygons
+        int rectFirst = nv;
+        if (hasShadow) {
+            static const float q[6][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, -1 }, { 1, 1 }, { -1, 1 } };
+            for (int k = 0; k < 6; k++) { vbuf[nv] = { q[k][0], q[k][1], -0.5f, 1, 0, 0, 0, 1 }; tbuf[nv] = { 0, 0 }; nv++; }
+        }
         Pica3D::stage = 110;
         GSPGPU_FlushDataCache(vbuf, nv * sizeof(Vtx));
         GSPGPU_FlushDataCache(tbuf, nv * sizeof(VtxTc));
@@ -363,13 +417,15 @@ namespace {
 
         Pica3D::stage = 120;
         C3D_FrameBegin(0);
-        // Clear: the DS clear colour and alpha (RGB5, alpha 5), depth, stencil. Stencil: bit 7 "stored alpha non-zero" (design 5),
-        // bits 0-6 the ID + 1 of the translucent polygon that wrote the pixel (0: none); the stencil is 0 exactly when bit 7 is 0
+        // Clear: the DS clear colour and alpha (RGB5, alpha 5), depth, stencil. Stencil (design 14): bits 0-6 a state code, 0 stored
+        // alpha 0, 1 alpha non-zero without a translucent ID, 2 + ID last written by a translucent polygon with that ID; bit 7 the shadow
+        // bit. NooDS's clear with alpha 1..30 counts as translucent with the clear polygon ID
         uint32_t cc = f.clearColor;
         uint32_t ca = (cc >> 16) & 0x1F;
         uint32_t clr = (rgb5To8(cc & 0x1F) << 24) | (rgb5To8((cc >> 5) & 0x1F) << 16) | (rgb5To8((cc >> 10) & 0x1F) << 8) | rgb5To8(ca);
         uint32_t cd = (f.clearDepth == 0x7FFF) ? 0xFFFFFF : ((uint32_t)f.clearDepth << 9);
-        C3D_RenderTargetClear(tg, C3D_CLEAR_ALL, clr, cd | ((ca ? 0x80u : 0u) << 24));
+        uint32_t code = (ca == 0) ? 0 : (ca < 31) ? 2 + ((cc >> 24) & 0x3F) : 1;
+        C3D_RenderTargetClear(tg, C3D_CLEAR_ALL, clr, cd | (code << 24));
         C3D_FrameDrawOn(tg);
         C3D_SetViewport(0, 0, RTW, RTH);
 
@@ -394,20 +450,89 @@ namespace {
         bool highlight = f.disp3DCnt & BIT(1);
         C3D_CullFace(GPU_CULL_NONE);
         C3D_DepthMap(true, -1.0f, 0.0f);
-        C3D_AlphaTest(true, GPU_GREATER, 0);                  // alpha-0 pixels are never written (F5)
         bool blend = f.disp3DCnt & BIT(3);
+        // Batch state: depth mode, texture, texture environment (smaller depth is nearer, F5; depth-equal approximated, TEST T3)
+        auto setup = [&](const Batch &bt) {
+            C3D_DepthMap(!bt.wbuf, -1.0f, 0.0f);
+            if (bt.tex) { bt.tex->tex.param = (bt.tex->tex.param & ~(GPU_TEXTURE_WRAP_S(3) | GPU_TEXTURE_WRAP_T(3))) | bt.wrap; C3D_TexBind(0, &bt.tex->tex); }
+            setTexEnv(bt.tex != nullptr, bt.mode, highlight);
+        };
+        auto keepColour = []() { C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ZERO, GPU_ONE, GPU_ZERO, GPU_ONE); };
+        // Full-screen rectangle under the stencil test the caller set: depth ALWAYS without depth write, colour kept, no alpha test
+        auto drawRect = [&]() {
+            setTexEnv(false, 0, false);
+            C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_COLOR);
+            C3D_AlphaTest(false, GPU_ALWAYS, 0);
+            keepColour();
+            C3D_DrawArrays(GPU_TRIANGLES, rectFirst, 6);
+            st.drawCalls++;
+        };
 
         for (int b = 0; b < nb; b++) {
             const Batch &bt = batches[b];
             if (!bt.count) continue;
             GPU_TESTFUNC df = (Pica3D::debug & 1) ? GPU_ALWAYS : bt.equal ? GPU_LEQUAL : GPU_LESS;
-            C3D_DepthMap(!bt.wbuf, -1.0f, 0.0f);
             Pica3D::stage = 1000 + b;
-            if (bt.tex) { bt.tex->tex.param = (bt.tex->tex.param & ~(GPU_TEXTURE_WRAP_S(3) | GPU_TEXTURE_WRAP_T(3))) | bt.wrap; C3D_TexBind(0, &bt.tex->tex); }
-            setTexEnv(bt.tex != nullptr, bt.mode, highlight);   // smaller depth is nearer (F5); depth-equal approximated (TEST T3)
+            if (bt.kind == 1) {
+                // P1: a new mask group clears the shadow bits; P2: the mask sets the shadow bit where its depth test fails
+                if (bt.groupStart && !(Pica3D::debug & 128)) {   // debug 128/256/512: P1/a/b left out (mutation check of T6)
+                    C3D_StencilTest(true, GPU_ALWAYS, 0, 0xFF, 0x80);
+                    C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+                    drawRect();
+                }
+                setup(bt);
+                C3D_DepthTest(true, df, GPU_WRITE_COLOR);
+                C3D_AlphaTest(false, GPU_ALWAYS, 0);
+                keepColour();
+                C3D_StencilTest(true, GPU_ALWAYS, 0x80, 0xFF, 0x80);
+                C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE, GPU_STENCIL_KEEP);
+                C3D_DrawArrays(GPU_TRIANGLES, bt.first, bt.count);
+                st.drawCalls++;
+                continue;
+            }
+            if (bt.kind == 2) {
+                uint32_t code = bt.opq ? 1 : 2 + (bt.id & 0x3F);
+                // a: pixels whose stored depth is that of an opaque polygon with this ID (drawn so far) lose the shadow bit
+                for (int o = 0; o < b && !(Pica3D::debug & 256); o++) {
+                    const Batch &ob = batches[o];
+                    if (ob.kind != 0 || ob.translucent || ob.id != bt.id || !ob.count) continue;
+                    setup(ob);
+                    C3D_DepthTest(true, GPU_EQUAL, GPU_WRITE_COLOR);
+                    C3D_AlphaTest(true, GPU_GREATER, 0);
+                    keepColour();
+                    C3D_StencilTest(true, GPU_ALWAYS, 0, 0xFF, 0x80);
+                    C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_ZERO);
+                    C3D_DrawArrays(GPU_TRIANGLES, ob.first, ob.count);
+                    st.drawCalls++;
+                }
+                // b: pixels last written by a translucent polygon with this ID lose it (translucent batches only)
+                if (!bt.opq && !(Pica3D::debug & 512)) {
+                    C3D_StencilTest(true, GPU_EQUAL, 0x80 | code, 0xFF, 0x80);
+                    C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_ZERO);
+                    drawRect();
+                }
+                setup(bt);
+                C3D_DepthTest(true, df, (bt.opq || bt.newDepth) ? GPU_WRITE_ALL : GPU_WRITE_COLOR);
+                C3D_AlphaTest(true, GPU_GREATER, 0);
+                // c: shadow bit over stored alpha 0: replace; INVERT under 0x80 | code turns 0x80 into the code
+                C3D_StencilTest(true, GPU_EQUAL, 0x80, 0xFF, 0x80 | code);
+                C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_INVERT);
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+                C3D_DrawArrays(GPU_TRIANGLES, bt.first, bt.count);
+                // d: shadow bit set (the reference's bit 7 is 0): blend or replace, the code written and the shadow bit cleared
+                C3D_StencilTest(true, GPU_NOTEQUAL, code, 0x80, 0xFF);
+                C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+                if (blend && !bt.opq) C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_MAX, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE);
+                else C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+                C3D_DrawArrays(GPU_TRIANGLES, bt.first, bt.count);
+                st.drawCalls += 2;
+                continue;
+            }
+            setup(bt);
+            C3D_AlphaTest(true, GPU_GREATER, 0);                  // alpha-0 pixels are never written (F5)
             if (!bt.translucent) {
                 C3D_DepthTest(true, df, GPU_WRITE_ALL);
-                C3D_StencilTest(true, GPU_ALWAYS, 0x80, 0xFF, 0xFF);   // opaque: alpha non-zero, no translucent ID
+                C3D_StencilTest(true, GPU_ALWAYS, 1, 0xFF, 0x7F);      // opaque: code 1 (alpha non-zero, no translucent ID), shadow bit kept
                 C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
                 C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
                 C3D_DrawArrays(GPU_TRIANGLES, bt.first, bt.count);
@@ -418,15 +543,15 @@ namespace {
                 C3D_DepthTest(true, df, wm);
                 // DS rule: a translucent pixel is not drawn where the stored pixel came from a translucent polygon with the same ID
                 // (no double blending inside one translucent mesh); the stencil keeps that ID (SM64DS state of 2026-12-01, ID 22)
-                uint32_t tag = 0x80 | ((bt.id & 0x3F) + 1);
-                // Draw B: over stored alpha 0 (stencil 0): replace; INVERT under the write mask sets the stencil to the tag
-                C3D_StencilTest(true, GPU_EQUAL, 0, 0xFF, tag);
+                uint32_t tag = 2 + (bt.id & 0x3F);
+                // Draw B: over stored alpha 0 (code 0): replace; INVERT under the write mask sets the code to the tag
+                C3D_StencilTest(true, GPU_EQUAL, 0, 0x7F, tag);
                 C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_INVERT);
                 C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
                 C3D_DrawArrays(GPU_TRIANGLES, bt.first, bt.count);
                 // Draw A: over stored alpha non-zero from another ID: blend (colour by source alpha, alpha = max) or replace;
                 // the pixels Draw B wrote now carry the tag and fail here, the ones it rejected fail the same depth and alpha tests
-                C3D_StencilTest(true, GPU_NOTEQUAL, tag, 0xFF, 0xFF);
+                C3D_StencilTest(true, GPU_NOTEQUAL, tag, 0x7F, 0x7F);
                 C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
                 if (blend) C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_MAX, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE);
                 else C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
@@ -505,8 +630,8 @@ bool Pica3D::init() {
     if (!C3D_TexInit(&toonTex, 32, 8, GPU_RGBA8)) return false;
     C3D_TexSetFilter(&toonTex, GPU_NEAREST, GPU_NEAREST);
     C3D_TexSetWrap(&toonTex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-    vbuf = (Vtx *)linearAlloc(MAX_VTX * sizeof(Vtx));
-    tbuf = (VtxTc *)linearAlloc(MAX_VTX * sizeof(VtxTc));
+    vbuf = (Vtx *)linearAlloc((MAX_VTX + 6) * sizeof(Vtx));        // + the full-screen rectangle of the shadow passes
+    tbuf = (VtxTc *)linearAlloc((MAX_VTX + 6) * sizeof(VtxTc));
     if (!tbuf) return false;
     lin = (uint32_t *)linearAlloc(512 * 512 * 4);
     if (!vbuf || !lin) return false;
