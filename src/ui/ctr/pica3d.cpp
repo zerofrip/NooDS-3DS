@@ -61,6 +61,19 @@ namespace {
 
     inline uint32_t rgb5To8(uint32_t c5) { return (c5 << 3) | (c5 >> 2); }
 
+    // Leave the GPU state as citro2d expects it: C2D_Prepare resets the combiners and the depth test but not the stencil test,
+    // the alpha test or the depth map (left set, they corrupted citro2d's drawing over time: the stencil
+    // value incremented each frame; reported on the console 2026-11-30). Texture unit 1 stays bound: C3D_TexBind(1, NULL)
+    // dereferences NULL (C3D_TexGetType) and crashed the console; citro2d's modes reset the stages that could read it
+    void restoreState() {
+        C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0xFF);
+        C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP);
+        C3D_AlphaTest(false, GPU_ALWAYS, 0);
+        C3D_DepthMap(true, -1.0f, 0.0f);
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+        for (int k = 0; k < 6; k++) C3D_TexEnvInit(C3D_GetTexEnv(k));
+    }
+
     // Texture cache (design 6): key from the polygon's texture parameters, value the PICA texture and a hash of its source bytes
     struct TexEntry { C3D_Tex tex; uint64_t hash = 0; uint32_t seenFrame = 0, lastUse = 0, bytes = 0; bool ok = false; };
     std::unordered_map<uint64_t, TexEntry> texCache;
@@ -392,6 +405,7 @@ namespace {
             GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
             GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
         Pica3D::stage = 150;
+        restoreState();
         C3D_FrameEnd(GX_CMDLIST_FLUSH);
         st.gpuTicks += svcGetSystemTick() - t1;   // submission; the wait is counted in finishFrame
         return id;
@@ -523,7 +537,7 @@ void Pica3D::drawHiRes(uint32_t id, const uint8_t *mask, float x, float y, float
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
     C3D_CullFace(GPU_CULL_NONE);
     C3D_DrawArrays(GPU_TRIANGLE_STRIP, 0, 4);
-    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    restoreState();
     C3D_TexSetFilter(img, GPU_NEAREST, GPU_NEAREST);
 }
 
