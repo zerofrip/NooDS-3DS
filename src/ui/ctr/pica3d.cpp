@@ -29,21 +29,30 @@
 #include "pica3d.h"
 #include "pica3d_shbin.h"
 #include "display3d_shbin.h"
+#include "pica3dtc0_shbin.h"
 #include "../../core/gpu/gpu_3d.h"
 
 Pica3DStats Pica3D::stats;
 int Pica3D::debug = 0;
+volatile int Pica3D::stage = 0;
 
 namespace {
-    struct Vtx { float x, y, z, w; float r, g, b, a; float s, t; };   // 40 bytes, three attributes, no gap (design 4)
+    // CHOICE (console GPU hangs with one interleaved 40-byte buffer, 2026-11-30): the layout TWL-HD used on the console,
+    // two buffers: position + colour (32 bytes) and texture coordinates (8 bytes), each declaring exactly its stride
+    struct Vtx { float x, y, z, w; float r, g, b, a; };
+    struct VtxTc { float s, t; };
     const int MAX_VTX = 2048 * 8 * 3;
 
     DVLB_s *dvlb = nullptr;
     shaderProgram_s program;
     int locClipFix = -1;
-    C3D_Tex images[2];
-    C3D_RenderTarget *target[2] = {};
+    C3D_Tex copies[2];                    // tiled copies of the rendered image in normal memory, sampled by the display merge
+    // CHOICE after console GPU hangs with render targets on VRAM textures (2026-11-30, probe: random step): one ordinary
+    // 512 x 384 render target (the citro3d path TWL-HD used on the console); the transfer engine copies it out
+    C3D_RenderTarget *rt = nullptr;
+    const int RTW = 512, RTH = 384;
     Vtx *vbuf = nullptr;
+    VtxTc *tbuf = nullptr;
     uint32_t *lin = nullptr;              // linear copy of the 512 x 512 target
     uint32_t nextId = 1;
     float clipFix[16] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1 };
@@ -151,6 +160,7 @@ namespace {
             e.seenFrame = frameCounter;
             if (!e.ok || h != e.hash) {
                 uint64_t t1 = svcGetSystemTick();
+                Pica3D::stage = 105;
                 if (!decode(r, p, e)) return nullptr;
                 e.hash = h;
                 st.texDecoded++;
@@ -226,6 +236,7 @@ namespace {
 
     uint32_t renderFrame(void *, const Render3DFrame &f, uint32_t *out) {
         if (!ready) return 0;
+        Pica3D::stage = 100;
         uint64_t t0 = svcGetSystemTick();
         Pica3DStats &st = Pica3D::stats;
         st.frames++;
@@ -267,17 +278,18 @@ namespace {
                     for (int j = 0; j < 3; j++) {
                         const Vertex *s = tri[j];
                         float w = (float)s->w;
+                        VtxTc &oc = tbuf[nv];
                         Vtx &o = vbuf[nv++];
                         o.x = (s->x / 256.0f - 1.0f) * w;
-                        o.y = (1.0f - s->y / 256.0f) * w;
+                        o.y = (1.0f - s->y / 192.0f) * w;
                         o.z = (Pica3D::debug & 4) ? -0.5f * w : -((float)(uint32_t)s->z / 16777216.0f) * w;
                         o.w = w;
                         o.r = ((s->color >> 0) & 0x3F) / 63.0f;
                         o.g = ((s->color >> 6) & 0x3F) / 63.0f;
                         o.b = ((s->color >> 12) & 0x3F) / 63.0f;
                         o.a = a;
-                        o.s = te ? s->s / (16.0f * p.sizeS) : 0;
-                        o.t = te ? 1.0f - s->t / (16.0f * p.sizeT) : 0;
+                        oc.s = te ? s->s / (16.0f * p.sizeS) : 0;
+                        oc.t = te ? 1.0f - s->t / (16.0f * p.sizeT) : 0;
                     }
                     st.triangles++;
                 }
@@ -285,14 +297,17 @@ namespace {
                 st.polygons++;
             }
         }
+        Pica3D::stage = 110;
         GSPGPU_FlushDataCache(vbuf, nv * sizeof(Vtx));
+        GSPGPU_FlushDataCache(tbuf, nv * sizeof(VtxTc));
         uint64_t t1 = svcGetSystemTick();
         st.buildTicks += t1 - t0;
 
         uint32_t id = nextId;
         nextId = (nextId == 1) ? 2 : 1;
-        C3D_RenderTarget *tg = target[id - 1];
+        C3D_RenderTarget *tg = rt;
 
+        Pica3D::stage = 120;
         C3D_FrameBegin(0);
         // Clear: the DS clear colour and alpha (RGB5, alpha 5), depth, stencil = "stored alpha non-zero" (design 5)
         uint32_t cc = f.clearColor;
@@ -301,9 +316,9 @@ namespace {
         uint32_t cd = (f.clearDepth == 0x7FFF) ? 0xFFFFFF : ((uint32_t)f.clearDepth << 9);
         C3D_RenderTargetClear(tg, C3D_CLEAR_ALL, clr, cd | ((ca ? 1u : 0u) << 24));
         C3D_FrameDrawOn(tg);
-        // Full 512 x 512 viewport; the DS image is rows 0..383 (measured in Azahar: x maps to linear columns, y to rows from the top)
-        C3D_SetViewport(0, 0, 512, 512);
+        C3D_SetViewport(0, 0, RTW, RTH);
 
+        Pica3D::stage = 130;
         C3D_BindProgram(&program);
         // C3D_Mtx keeps each row as (w, z, y, x); clipFix is row-major (x, y, z, w)
         C3D_Mtx m;
@@ -316,7 +331,8 @@ namespace {
         AttrInfo_AddLoader(ai, 2, GPU_FLOAT, 2);
         C3D_BufInfo *bi = C3D_GetBufInfo();
         BufInfo_Init(bi);
-        BufInfo_Add(bi, vbuf, sizeof(Vtx), 3, 0x210);
+        BufInfo_Add(bi, vbuf, sizeof(Vtx), 2, 0x10);
+        BufInfo_Add(bi, tbuf, sizeof(VtxTc), 1, 0x2);
 
         for (int k = 2; k < 6; k++) C3D_TexEnvInit(C3D_GetTexEnv(k));
         C3D_TexBind(1, &toonTex);
@@ -330,6 +346,7 @@ namespace {
             const Batch &bt = batches[b];
             if (!bt.count) continue;
             GPU_TESTFUNC df = (Pica3D::debug & 1) ? GPU_ALWAYS : bt.equal ? GPU_LEQUAL : GPU_LESS;
+            Pica3D::stage = 1000 + b;
             if (bt.tex) { bt.tex->tex.param = (bt.tex->tex.param & ~(GPU_TEXTURE_WRAP_S(3) | GPU_TEXTURE_WRAP_T(3))) | bt.wrap; C3D_TexBind(0, &bt.tex->tex); }
             setTexEnv(bt.tex != nullptr, bt.mode, highlight);   // smaller depth is nearer (F5); depth-equal approximated (TEST T3)
             if (!bt.translucent) {
@@ -358,13 +375,20 @@ namespace {
                 st.drawCalls += 2;
             }
         }
+        Pica3D::stage = 140;
         // Transfer the target (tiled) to the linear buffer
-        C3D_SyncDisplayTransfer((u32 *)images[id - 1].data, GX_BUFFER_DIM(512, 512), (u32 *)lin, GX_BUFFER_DIM(512, 512),
+        C3D_SyncDisplayTransfer((u32 *)rt->frameBuf.colorBuf, GX_BUFFER_DIM(RTW, RTH), (u32 *)lin, GX_BUFFER_DIM(RTW, RTH),
             GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
             GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+        // Tiled copy into the texture used by the display merge (rows 0..383 of the 512 x 512 texture)
+        C3D_SyncDisplayTransfer((u32 *)rt->frameBuf.colorBuf, GX_BUFFER_DIM(RTW, RTH), (u32 *)copies[id - 1].data, GX_BUFFER_DIM(RTW, RTH),
+            GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+            GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+        Pica3D::stage = 150;
         C3D_FrameEnd(GX_CMDLIST_FLUSH);
-        C3D_FrameBegin(0);                                    // waits until the queue (render and transfer) is done
+        C3D_FrameBegin(0);                                    // waits until the queue (render, transfer, copy) is done
         C3D_FrameEnd(GX_CMDLIST_FLUSH);
+        Pica3D::stage = 160;
         GSPGPU_InvalidateDataCache(lin, 512 * 512 * 4);
         uint64_t t2 = svcGetSystemTick();
         st.gpuTicks += t2 - t1;
@@ -372,7 +396,7 @@ namespace {
         // Native samples (2x, 2y) of the 512 x 384 image (row order: TEST T4)
         for (int y = 0; y < 192; y++) {
             for (int x = 0; x < 256; x++) {
-                uint32_t p = lin[(2 * y) * 512 + 2 * x];
+                uint32_t p = lin[(2 * y) * RTW + 2 * x];
                 uint32_t r = p >> 24, g = (p >> 16) & 0xFF, b = (p >> 8) & 0xFF, a = p & 0xFF;
                 out[(2 * y) * 512 + 2 * x] = BIT(26) | (r >> 2) | ((g >> 2) << 6) | ((b >> 2) << 12) | ((a >> 2) << 18);
             }
@@ -390,15 +414,17 @@ bool Pica3D::init() {
     shaderProgramInit(&program);
     shaderProgramSetVsh(&program, &dvlb->DVLE[0]);
     locClipFix = shaderInstanceGetUniformLocation(program.vertexShader, "clipfix");
+    rt = C3D_RenderTargetCreate(RTW, RTH, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    if (!rt) return false;
     for (int i = 0; i < 2; i++) {
-        if (!C3D_TexInitVRAM(&images[i], 512, 512, GPU_RGBA8)) return false;
-        target[i] = C3D_RenderTargetCreateFromTex(&images[i], GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
-        if (!target[i]) return false;
+        if (!C3D_TexInit(&copies[i], 512, 512, GPU_RGBA8)) return false;
     }
     if (!C3D_TexInit(&toonTex, 32, 8, GPU_RGBA8)) return false;
     C3D_TexSetFilter(&toonTex, GPU_NEAREST, GPU_NEAREST);
     C3D_TexSetWrap(&toonTex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
     vbuf = (Vtx *)linearAlloc(MAX_VTX * sizeof(Vtx));
+    tbuf = (VtxTc *)linearAlloc(MAX_VTX * sizeof(VtxTc));
+    if (!tbuf) return false;
     lin = (uint32_t *)linearAlloc(512 * 512 * 4);
     if (!vbuf || !lin) return false;
     be.renderFrame = renderFrame;
@@ -486,6 +512,112 @@ void Pica3D::drawHiRes(uint32_t id, const uint8_t *mask, float x, float y, float
     C3D_TexSetFilter(img, GPU_NEAREST, GPU_NEAREST);
 }
 
+bool Pica3D::overlay(uint32_t id, const uint8_t *mask, C2D_Image *out) {
+    C3D_Tex *img = Pica3D::image(id);
+    if (!img) return false;
+    static Tex3DS_SubTexture sub = { 512, 384, 0.0f, 1.0f, 1.0f, 1.0f - 384.0f / 512.0f };
+    uint8_t *d = (uint8_t *)img->data;
+    GSPGPU_InvalidateDataCache(d, 512 * 512 * 4);
+    // Tiled 8 x 8 blocks in Morton order, tile rows from the image top (as written by the target), byte 0 of a texel is alpha
+    for (int ty = 0; ty < 48; ty++) {
+        for (int tx = 0; tx < 64; tx++) {
+            uint8_t *tile = d + ((ty * 64 + tx) * 64) * 4;
+            for (int m = 0; m < 64; m++) {
+                int ix = (m & 1) | ((m >> 1) & 2) | ((m >> 2) & 4), iy = ((m >> 1) & 1) | ((m >> 2) & 2) | ((m >> 3) & 4);
+                int sx = tx * 8 + ix, sy = ty * 8 + iy;
+                uint8_t &a = tile[m * 4];
+                a = (a && mask[(sy >> 1) * 256 + (sx >> 1)]) ? 255 : 0;
+            }
+        }
+    }
+    GSPGPU_FlushDataCache(d, 512 * 512 * 4);
+    out->tex = img;
+    out->subtex = &sub;
+    return true;
+}
+
+static bool waitGpu(int ms) {
+    for (int i = 0; i < ms; i++) {
+        if (C3D_FrameBegin(C3D_FRAME_NONBLOCK)) { C3D_FrameEnd(GX_CMDLIST_FLUSH); return true; }
+        svcSleepThread(1000000LL);
+    }
+    return false;
+}
+
+int Pica3D::probe(FILE *log) {
+    auto note = [&](const char *s) { if (log) { fprintf(log, "probe: %s\n", s); fflush(log); } };
+    if (!ready) { note("backend not initialised"); return 0; }
+    C3D_RenderTarget *plain = nullptr;
+    // one triangle in the middle of the target
+    Vtx tri[3] = { { -0.5f, -0.5f, -0.5f, 1, 1, 0, 0, 1 }, { 0.5f, -0.5f, -0.5f, 1, 0, 1, 0, 1 }, { 0.0f, 0.5f, -0.5f, 1, 0, 0, 1, 1 } };
+    VtxTc tc[3] = { { 0, 0 }, { 1, 0 }, { 0.5f, 1 } };
+    memcpy(vbuf, tri, sizeof(tri));
+    memcpy(tbuf, tc, sizeof(tc));
+    GSPGPU_FlushDataCache(vbuf, sizeof(tri));
+    GSPGPU_FlushDataCache(tbuf, sizeof(tc));
+    TexEntry dummy;
+    C3D_TexInit(&dummy.tex, 64, 64, GPU_RGBA8);
+    memset(dummy.tex.data, 0xFF, 64 * 64 * 4);
+    C3D_TexFlush(&dummy.tex);
+    DVLB_s *dv0 = DVLB_ParseFile((u32 *)pica3dtc0_shbin, pica3dtc0_shbin_size);
+    shaderProgram_s prog0;
+    shaderProgramInit(&prog0);
+    shaderProgramSetVsh(&prog0, &dv0->DVLE[0]);
+    int loc0 = shaderInstanceGetUniformLocation(prog0.vertexShader, "clipfix");
+    int done = 0;
+    for (int step = 1; step <= 8; step++) {
+        // step 4: texture with the texcoord0-only shader; step 5: texture with the backend shader (texcoord0 and texcoord1)
+        bool tc0only = (step == 4);
+        C3D_RenderTarget *tg = rt;
+        C3D_FrameBegin(0);
+        C3D_RenderTargetClear(tg, C3D_CLEAR_ALL, 0x000000FF, 0x00FFFFFF);
+        C3D_FrameDrawOn(tg);
+        C3D_SetViewport(0, 0, RTW, RTH);
+        C3D_BindProgram(tc0only ? &prog0 : &program);
+        C3D_Mtx m; Mtx_Identity(&m);
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, tc0only ? loc0 : locClipFix, &m);
+        C3D_AttrInfo *ai = C3D_GetAttrInfo(); AttrInfo_Init(ai);
+        AttrInfo_AddLoader(ai, 0, GPU_FLOAT, 4); AttrInfo_AddLoader(ai, 1, GPU_FLOAT, 4); AttrInfo_AddLoader(ai, 2, GPU_FLOAT, 2);
+        C3D_BufInfo *bi = C3D_GetBufInfo(); BufInfo_Init(bi); BufInfo_Add(bi, vbuf, sizeof(Vtx), 2, 0x10); BufInfo_Add(bi, tbuf, sizeof(VtxTc), 1, 0x2);
+        for (int k = 0; k < 6; k++) C3D_TexEnvInit(C3D_GetTexEnv(k));
+        C3D_CullFace(GPU_CULL_NONE);
+        C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_ALL);
+        C3D_AlphaTest(false, GPU_ALWAYS, 0);
+        C3D_StencilTest(false, GPU_ALWAYS, 0, 0, 0);
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+        setTexEnv(false, 0, false);
+        if (step >= 3) {   // stencil and the depth map of the backend
+            C3D_DepthMap(true, -1.0f, 0.0f);
+            C3D_DepthTest(true, GPU_LESS, GPU_WRITE_ALL);
+            C3D_StencilTest(true, GPU_ALWAYS, 1, 0xFF, 0xFF);
+            C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+            C3D_AlphaTest(true, GPU_GREATER, 0);
+        }
+        if (step >= 4) { C3D_TexBind(0, &dummy.tex); setTexEnv(true, 0, false); }
+        if (step >= 6) { C3D_TexBind(1, &toonTex); setTexEnv(true, 2, true); }
+        C3D_DrawArrays(GPU_TRIANGLES, 0, 3);
+        if (step >= 2) C3D_SyncDisplayTransfer((u32 *)rt->frameBuf.colorBuf, GX_BUFFER_DIM(RTW, RTH), (u32 *)lin, GX_BUFFER_DIM(RTW, RTH),
+            GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+            GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+        C3D_FrameEnd(GX_CMDLIST_FLUSH);
+        char buf[96];
+        bool ok = waitGpu(300);
+        snprintf(buf, sizeof buf, "step %d (%s) %s", step, step == 1 ? "plain target" : step == 2 ? "texture target + transfer" : step == 3 ? "stencil, depth map, alpha test" :
+                 step == 4 ? "texture 0, texcoord0-only shader" : step == 5 ? "texture 0, backend shader" : step == 6 ? "toon unit 1, highlight env" : step == 7 ? "texture copy" : "repeat", ok ? "ok" : "GPU did not finish in 300 ms");
+        note(buf);
+        if (!ok) return done;
+        if (step >= 2) {
+            GSPGPU_InvalidateDataCache(lin, 512 * 512 * 4);
+            int covered = 0; for (int i = 0; i < RTW * RTH; i++) if ((lin[i] >> 8) != 0) covered++;
+            snprintf(buf, sizeof buf, "  pixels with colour: %d", covered); note(buf);
+        }
+        done = step;
+    }
+    C3D_TexDelete(&dummy.tex);
+    if (plain) C3D_RenderTargetDelete(plain);
+    return done;
+}
+
 Render3DBackend *Pica3D::backend() { return &be; }
-C3D_Tex *Pica3D::image(uint32_t id) { return (id == 1 || id == 2) ? &images[id - 1] : nullptr; }
+C3D_Tex *Pica3D::image(uint32_t id) { return (id == 1 || id == 2) ? &copies[id - 1] : nullptr; }
 void Pica3D::setClipFix(const float m[16]) { memcpy(clipFix, m, sizeof(clipFix)); }

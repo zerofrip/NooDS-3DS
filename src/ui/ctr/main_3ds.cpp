@@ -65,6 +65,7 @@ static uint32_t quickHash(const uint32_t *p) {
 static int g_trace = 0;
 static int g_input = 1;
 static int g_jitTest = 0;
+static int g_p3dProbe = 0;
 static int g_renderer3d = 0;  // options.txt renderer3d=1: the DS 3D layer on the PICA200 (docs/PICA3D_M3_DESIGN.md)
 static char g_rom[256] = "";   // options.txt rom=<path>: load this ROM without the chooser (automated tests)
 static int g_exitAfter = 0;    // options.txt exitafter=<s>: leave the app after this many seconds (automated tests)  // options.txt jittest=N: run the JIT opcode test with N cases after loading, then exit (mut=K selects a mutation)   // options.txt input=0: no keys or touches reach the core (reproducible traces)
@@ -82,6 +83,7 @@ static void readOptions() {
         else if (sscanf(line, "jittest=%d", &v) == 1) g_jitTest = v;
         else if (sscanf(line, "renderer3d=%d", &v) == 1) g_renderer3d = v;
         else if (sscanf(line, "p3ddebug=%d", &v) == 1) Pica3D::debug = v;
+        else if (sscanf(line, "p3dprobe=%d", &v) == 1) g_p3dProbe = v;
         else if (sscanf(line, "dump3d=%d", &v) == 1) { Settings::dump3DFrame = v; Settings::dump3DPath = "sdmc:/noods/dump3d.bin"; }
         else if (sscanf(line, "rom=%255s", g_rom) == 1) {}
         else if (sscanf(line, "exitafter=%d", &v) == 1) g_exitAfter = v;
@@ -179,6 +181,24 @@ static void uploadScreen(C3D_Tex *tex, const uint32_t *src) {
     GSPGPU_FlushDataCache(tex->data, 256 * 256 * 4);
 }
 
+// Watchdog (debug of console hangs): if the main loop does not advance for 5 s, log the last step and leave the process
+static volatile uint32_t g_beat = 0;
+static volatile bool g_wdRun = true;
+static void watchdog(void *) {
+    uint32_t last = g_beat, still = 0;
+    while (g_wdRun) {
+        svcSleepThread(500000000LL);
+        if (g_beat != last) { last = g_beat; still = 0; continue; }
+        if (++still == 10) {
+            logf("watchdog: no progress for 5 s, last step %d (main loop beat %lu)\n", Pica3D::stage, (unsigned long)g_beat);
+            if (g_log) fflush(g_log);
+            if (g_log) fclose(g_log);
+            g_log = nullptr;
+            svcExitProcess();
+        }
+    }
+}
+
 int main() {
     gfxInitDefault();
     osSetSpeedupEnable(true);
@@ -236,6 +256,13 @@ int main() {
     }
 
     if (Settings::renderer3D) core->gpu3DRenderer.setBackend(Pica3D::backend());
+    if (g_p3dProbe && Settings::renderer3D) {
+        int steps = Pica3D::probe(g_log);
+        logf("probe result: %d of 8 steps completed\n", steps);
+        if (g_log) fclose(g_log);
+        C2D_Fini(); C3D_Fini(); gfxExit();
+        return 0;
+    }
     static uint8_t mask3D[256 * 192 * 2];
     uint32_t id3D = 0;
     bool top3D = true;
@@ -295,7 +322,11 @@ int main() {
         for (int i = 0; i < 10000; i++) Prof::now();
         logf("timer read cost: %.1f ticks\n", (svcGetSystemTick() - a) / 10000.0);
     }
+    threadCreate(watchdog, nullptr, 8192, 0x18, -2, true);
     while (aptMainLoop()) {
+        g_beat++;
+        Pica3D::stage = 1;
+        if (g_log) fflush(g_log);
         hidScanInput();
         uint32_t held = hidKeysHeld();
         if (g_exitAfter && svcGetSystemTick() - t0 > (uint64_t)g_exitAfter * SYSCLOCK_ARM11) break;
@@ -402,21 +433,25 @@ int main() {
         }
 
         uint64_t td0 = svcGetSystemTick();
+        Pica3D::stage = 2;
         if (Settings::renderer3D) C2D_Prepare();   // the 3D backend changed the GPU state inside runCore
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         C2D_TargetClear(topTarget, 0xFF000000);
         C2D_TargetClear(botTarget, 0xFF000000);
         C2D_SceneBegin(topTarget);
         C2D_DrawImageAt(img[0], 40.0f, 0.0f, 0.0f, nullptr, 1.25f, 1.25f);
-        if (Settings::renderer3D && id3D && top3D) { C2D_Flush(); Pica3D::drawHiRes(id3D, mask3D, 40.0f, 0.0f, 1.25f, 400); C2D_Prepare(); }
+        C2D_Image hi3D;
+        bool haveHi3D = Settings::renderer3D && id3D && !(Pica3D::debug & 8) && Pica3D::overlay(id3D, top3D ? mask3D : mask3D + 256 * 192, &hi3D);
+        if (haveHi3D && top3D) C2D_DrawImageAt(hi3D, 40.0f, 0.0f, 0.0f, nullptr, 0.625f, 0.625f);
         C2D_TextBufClear(textBuf);
         C2D_Text txt;
         C2D_TextParse(&txt, textBuf, fpsText);
         C2D_TextOptimize(&txt);
         C2D_DrawText(&txt, C2D_WithColor, 4.0f, 2.0f, 0.5f, 0.5f, 0.5f, 0xFF00FF00);
+        Pica3D::stage = 3;
         C2D_SceneBegin(botTarget);
         C2D_DrawImageAt(img[1], 0.0f, 0.0f, 0.0f, nullptr, 1.25f, 1.25f);
-        if (Settings::renderer3D && id3D && !top3D) { C2D_Flush(); Pica3D::drawHiRes(id3D, mask3D + 256 * 192, 0.0f, 0.0f, 1.25f, 320); C2D_Prepare(); }
+        if (haveHi3D && !top3D) C2D_DrawImageAt(hi3D, 0.0f, 0.0f, 0.0f, nullptr, 0.625f, 0.625f);
         C3D_FrameEnd(0);
         drawTicks += svcGetSystemTick() - td0;
     }

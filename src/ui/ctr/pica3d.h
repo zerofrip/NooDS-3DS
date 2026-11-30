@@ -20,6 +20,7 @@
 // PICA200 backend of the DS 3D renderer (docs/PICA3D_M3_DESIGN.md, milestone M3a)
 #pragma once
 
+#include <citro2d.h>
 #include <citro3d.h>
 #include "../../core/gpu/gpu_3d_renderer.h"
 
@@ -40,5 +41,13 @@ namespace Pica3D {
     // Draws the high-resolution 3D image `id` over a native frame already drawn at (x, y) with the given scale on the current
     // target (screen width w for the projection): sub-pixels whose 3D alpha is non-zero, inside pixels marked in `mask` (256 x 192)
     void drawHiRes(uint32_t id, const uint8_t *mask, float x, float y, float scale, int screenWidth);
-    extern int debug;                                 // bit 0: depth test always; bit 1: viewport 512 x 512; bit 2: z = -w / 2
+    // CHOICE after the console hang of the shader merge (2026-11-30): the copy of the 3D image gets alpha 255 where a
+    // high-resolution sub-pixel replaces the native pixel (F4: mask set and 3D alpha non-zero) and 0 elsewhere; the caller
+    // draws the returned image with citro2d over the native frame (512 x 384 at scale / 2)
+    bool overlay(uint32_t id, const uint8_t *mask, C2D_Image *out);
+    // Console probe: draws a synthetic triangle through progressively more of the backend's GPU state, waits for each step with
+    // a timeout and logs it, so a GPU hang shows the first failing step in the log (returns the number of steps that completed)
+    int probe(FILE *log);
+    extern int debug;
+    extern volatile int stage;                        // last step reached (watchdog log)                                 // bit 0: depth test always; bit 1: viewport 512 x 512; bit 2: z = -w / 2
 }

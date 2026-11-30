@@ -1,0 +1,17 @@
+; Probe shader: pica3d.v.pica without the texcoord1 output (the shape of TWL-HD's console-proven textured shader)
+.fvec clipfix[4]
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+.alias inpos v0
+.alias inclr v1
+.alias intc v2
+.proc main
+    dp4 outpos.x, clipfix[0], inpos
+    dp4 outpos.y, clipfix[1], inpos
+    dp4 outpos.z, clipfix[2], inpos
+    dp4 outpos.w, clipfix[3], inpos
+    mov outclr, inclr
+    mov outtc0, intc
+    end
+.end
