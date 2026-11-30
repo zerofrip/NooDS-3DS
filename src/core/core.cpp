@@ -349,9 +349,9 @@ void Core::updateRun() {
     else if (!interpreter[0].halted && !interpreter[1].halted)
         runFunc = Settings::jit ? &Interpreter::runCoreNdsSliced : &Interpreter::runCoreNds;
     else if (interpreter[0].halted)
-        runFunc = &Interpreter::runCoreSingle<true, 1>;
+        runFunc = Settings::jit ? &Interpreter::runCoreSingleSliced<true, 1> : &Interpreter::runCoreSingle<true, 1>;
     else
-        runFunc = &Interpreter::runCoreSingle<false, 0>;
+        runFunc = Settings::jit ? &Interpreter::runCoreSingleSliced<false, 0> : &Interpreter::runCoreSingle<false, 0>;
     running.store(false);
 }
 

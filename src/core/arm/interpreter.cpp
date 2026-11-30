@@ -140,6 +140,30 @@ template <bool _arm7, int shift> void Interpreter::runCoreSingle(Core &core) {
     }
 }
 
+template void Interpreter::runCoreSingleSliced<false, 0>(Core &core);
+template void Interpreter::runCoreSingleSliced<true, 1>(Core &core);
+template <bool _arm7, int shift> void Interpreter::runCoreSingleSliced(Core &core) {
+    // runCoreSingle with the slice loop (Settings::jit >= 1): the CPU runs slices of at most Q units, each ending early at
+    // the next task, exactly like the instruction loop of runCoreSingle when Q = 1 (T-A); the JIT runs inside runSlice
+    Interpreter &arm = core.interpreter[_arm7];
+    const uint32_t quantum = std::max(1, Settings::jitQuantum);
+    while (core.running.exchange(true)) {
+        core.globalCycles = std::max(core.globalCycles, arm.cycles);
+        while (core.events[0].cycles > arm.cycles) {
+            const uint32_t base = core.globalCycles;
+            arm.runSlice(base, std::max<uint32_t>(base + 1, std::min<uint32_t>(core.events[0].cycles, base + quantum)), shift);
+            core.globalCycles = arm.cycles;
+        }
+
+        // Jump to the next task and run all that are scheduled now
+        core.globalCycles = core.events[0].cycles;
+        while (core.events[0].cycles <= core.globalCycles) {
+            core.tasks[core.events[0].task]();
+            core.events.erase(core.events.begin());
+        }
+    }
+}
+
 void Interpreter::runCoreNds(Core &core) {
     // Run the core with both CPUs active in NDS mode
     Interpreter &arm9 = core.interpreter[0];

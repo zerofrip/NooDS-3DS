@@ -43,6 +43,7 @@ public:
 
     static void runCoreNone(Core &core);
     template <bool, int> static void runCoreSingle(Core &core);
+    template <bool, int> static void runCoreSingleSliced(Core &core);
     static void runCoreNds(Core &core);
     static void runCoreNdsSliced(Core &core);
     void runSlice(uint32_t base, uint32_t target, int shift);
