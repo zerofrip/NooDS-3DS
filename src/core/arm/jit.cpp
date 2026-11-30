@@ -333,6 +333,14 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
 #endif
     ent->count = n;
     ent->maxCost = maxCost;
+    // Guest registers to copy in and out: every register field of every instruction (conservative), R14 for BL
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t op = words[i];
+        if ((op & 0x0E000000) == 0x0A000000) { if (op & BIT(24)) mask |= BIT(14); continue; }
+        mask |= BIT(op & 0xF) | BIT((op >> 8) & 0xF) | BIT((op >> 12) & 0xF) | BIT((op >> 16) & 0xF);
+    }
+    ent->regMask = mask & 0x7FFF;
     stats.compiled++;
 }
 
@@ -392,22 +400,37 @@ Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr) {
 void Jit::execute(Interpreter *cpu, Entry *e, uint32_t budget) {
     // Copy the guest state in, run the block, copy it out and refill the pipeline at the next instruction
     JitCtx &c = ctx[cpu->arm7];
-    for (int i = 0; i < 15; i++) c.r[i] = *cpu->registers[i];
+    // Only the registers the block names are copied (the others keep their values on both sides)
+    for (uint32_t m = e->regMask; m; m &= m - 1) { int i = __builtin_ctz(m); c.r[i] = *cpu->registers[i]; }
     c.flags = cpu->cpsr & 0xF0000000;
     c.budget = budget;
     typedef void (*BlockFn)(JitCtx *);
     ((BlockFn)(void *)e->code)(&c);
-    for (int i = 0; i < 15; i++) *cpu->registers[i] = c.r[i];
+    for (uint32_t m = e->regMask; m; m &= m - 1) { int i = __builtin_ctz(m); *cpu->registers[i] = c.r[i]; }
     cpu->cpsr = (cpu->cpsr & 0x0FFFFFFF) | (c.flags & 0xF0000000);
     cpu->cycles += c.cost << cpu->sliceShift;
     stats.units += c.cost << cpu->sliceShift;
-    *cpu->registers[15] = c.next;
-    cpu->flushPipeline();
+
+    // Pipeline refill at c.next, as flushPipeline() does (R15 = next + 4, pipeline[0] = word at next, pipeline[1] and the
+    // fetch pointer for next + 4, both through the instruction read map); the general path handles unmapped pages and the
+    // last word of a page
+    uint32_t next = c.next & ~3u;
+    uint8_t *page = cpu->core->memory.readMap9A[next >> 12];
+    if (!cpu->arm7 && page && (next & 0xFFC) != 0xFFC) {
+        *cpu->registers[15] = next + 4;
+        cpu->pipeline[0] = U8TO32(page, next & 0xFFC);
+        cpu->pcData = page + ((next + 4) & 0xFFC);
+        cpu->pipeline[1] = U8TO32(cpu->pcData, 0);
+    }
+    else {
+        *cpu->registers[15] = c.next;
+        cpu->flushPipeline();
+    }
 }
 
-bool Jit::run(Interpreter *cpu, uint32_t addr) {
-    if (!init()) return false;
-    if (native() && cpu->arm7) return false;   // ARM7 translation is M1e
+int Jit::run(Interpreter *cpu, uint32_t addr) {
+    if (!init()) return RUN_STEP;
+    if (native() && cpu->arm7) return RUN_REST;   // ARM7 translation is M1e
     Entry *e = lookup(cpu, addr);
 
     if (!native()) {
@@ -415,17 +438,17 @@ bool Jit::run(Interpreter *cpu, uint32_t addr) {
         int stopped = 0;
         for (uint32_t n = 0; n < e->count && !stopped; n++) stopped = Interpreter::jitStep(cpu, e->code[n]);
         if (stopped) stats.exits++;
-        return true;
+        return RUN_DONE;
     }
 
-    if (!e->count) { stats.interp++; return false; }
+    if (!e->count) { stats.interp++; return RUN_STEP; }
     // B(Q) stops after the instruction at which cycles reaches min(target, next task); with a budget of at least the
     // block's maximum cost it cannot stop before the block's last instruction
     uint32_t limit = std::min<uint32_t>(cpu->sliceTarget, cpu->core->events[0].cycles);
-    if (limit <= cpu->cycles || ((limit - cpu->cycles) >> cpu->sliceShift) < e->maxCost) { stats.noBudget++; return false; }
+    if (limit <= cpu->cycles || ((limit - cpu->cycles) >> cpu->sliceShift) < e->maxCost) { stats.noBudget++; return RUN_REST; }
     stats.runs++;
     execute(cpu, e, (limit - cpu->cycles) >> cpu->sliceShift);
-    return true;
+    return RUN_DONE;
 }
 
 int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {

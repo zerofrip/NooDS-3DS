@@ -194,16 +194,29 @@ void Interpreter::runSlice(uint32_t base, uint32_t target, int shift) {
     if (cycles < base) cycles = base;
 
     if (Settings::jit >= 2) {
-        ProfScope profSlice(arm7 ? P_SLICE7 : P_SLICE9);   // time in runSlice: the denominator of the M1b speed gate
+        uint64_t t0 = Prof::sliceTimer ? Prof::now() : 0;   // time in runSlice: the denominator of the M1b speed gate
         // J(Q): the same loop, with ARM-state runs handed to blocks (each block executes the loop body per instruction)
         sliceTarget = target;
         sliceShift = shift;
         do {
-            if (!(cpsr & BIT(5)) && jit.run(this, *registers[15] - 4)) continue;   // R15 is the next instruction + 4 between instructions
+            if (!(cpsr & BIT(5))) {
+                int r = jit.run(this, *registers[15] - 4);   // R15 is the next instruction + 4 between instructions
+                if (r == Jit::RUN_DONE) continue;
+                if (r == Jit::RUN_REST) {
+                    // The rest of the slice in the interpreter: B(Q)'s own loop
+                    do {
+                        uint32_t start = cycles;
+                        core->globalCycles = start;
+                        cycles = start + (runOpcode() << shift);
+                    } while (cycles < target && cycles < core->events[0].cycles);
+                    break;
+                }
+            }
             uint32_t start = cycles;
             core->globalCycles = start;
             cycles = start + (runOpcode() << shift);
         } while (cycles < target && cycles < core->events[0].cycles);
+        if (Prof::sliceTimer) { Prof::ticks[arm7 ? P_SLICE7 : P_SLICE9] += Prof::now() - t0; Prof::counts[arm7 ? P_SLICE7 : P_SLICE9]++; }
         return;
     }
 

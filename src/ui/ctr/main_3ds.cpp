@@ -77,6 +77,7 @@ static void readOptions() {
         else if (sscanf(line, "input=%d", &v) == 1) g_input = v;
         else if (sscanf(line, "jittest=%d", &v) == 1) g_jitTest = v;
         else if (sscanf(line, "mut=%d", &v) == 1) Jit::mutation = v;
+        else if (sscanf(line, "sliceprof=%d", &v) == 1) Prof::sliceTimer = v;
     }
     fclose(f);
 }
@@ -342,8 +343,9 @@ int main() {
             if (Settings::jit >= 2) {
                 JitStats &js = Jit::stats;
                 double sliceMs9 = Prof::ticks[P_SLICE9] / Prof::ticksPerMs(), sliceMs7 = Prof::ticks[P_SLICE7] / Prof::ticksPerMs();
-                logf("slice ms per second: arm9 %.1f arm7 %.1f | jit units per second of arm9 slice time: %.1f M\n", sliceMs9, sliceMs7,
-                     sliceMs9 > 0 ? js.units / (sliceMs9 * 1000.0) : 0.0);
+                if (Prof::sliceTimer)
+                    logf("slice ms per second: arm9 %.1f arm7 %.1f (%llu and %llu slices) | jit units per second of arm9 slice time: %.1f M\n", sliceMs9, sliceMs7,
+                         (unsigned long long)Prof::counts[P_SLICE9], (unsigned long long)Prof::counts[P_SLICE7], sliceMs9 > 0 ? js.units / (sliceMs9 * 1000.0) : 0.0);
                 logf("jit per second: compiled %lu replaced %lu runs %lu units %lu noBudget %lu interp %lu | total flushes %lu failed %lu\n",
                      (unsigned long)js.compiled, (unsigned long)js.replaced, (unsigned long)js.runs, (unsigned long)js.units, (unsigned long)js.noBudget,
                      (unsigned long)js.interp, (unsigned long)js.flushes, (unsigned long)js.failed);

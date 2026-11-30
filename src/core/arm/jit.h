@@ -64,9 +64,11 @@ public:
     static void flushAll();                   // drops every block of both CPUs
     static bool native();                     // true when blocks are generated host code
 
-    // Runs the block at `addr` (the next ARM-state instruction of `cpu`), compiling it first if needed.
-    // Returns false (nothing executed) when the instruction must be interpreted.
-    bool run(Interpreter *cpu, uint32_t addr);
+    // Runs the block at `addr` (the next ARM-state instruction of `cpu`), compiling it first if needed. Returns RUN_DONE
+    // when a block ran, RUN_STEP when the next instruction must be interpreted, RUN_REST when the rest of the slice must be
+    // interpreted (the budget is below the block's maximum cost; it only shrinks, and interpreting is B(Q) itself)
+    enum { RUN_STEP = 0, RUN_DONE = 1, RUN_REST = 2 };
+    int run(Interpreter *cpu, uint32_t addr);
 
     // Opcode test of design 3.1: random translatable instructions and states, translated single-instruction block
     // against the interpreter. Returns the number of mismatches; writes a summary and the first mismatches to `log`.
@@ -81,7 +83,7 @@ public:
     static int classify(uint32_t op, int &cost);
 
 private:
-    struct Entry { uint32_t addr = 0xFFFFFFFF; uint32_t gen = 0; uint32_t *code = nullptr; uint32_t count = 0; uint32_t maxCost = 0; };
+    struct Entry { uint32_t addr = 0xFFFFFFFF; uint32_t gen = 0; uint32_t *code = nullptr; uint32_t count = 0; uint32_t maxCost = 0; uint32_t regMask = 0; };
     static const int TABLE_BITS = 15;
     uint8_t lru[1 << (TABLE_BITS - 1)] = {};   // per set: 1 = way 0 was used last
     Entry table[1 << TABLE_BITS];
