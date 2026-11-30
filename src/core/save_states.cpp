@@ -35,15 +35,20 @@ void SaveStates::setFd(int fd, bool gba) {
 
 FILE *SaveStates::openFile(const char *mode) {
     // Open the NDS or GBA state file based on what's running
+    FILE *file = nullptr;
     if (gbaFd != -1 && (core->gbaMode || ndsFd == -1))
-        return fdopen(dup(gbaFd), mode);
+        file = fdopen(dup(gbaFd), mode);
     else if (ndsFd != -1)
-        return fdopen(dup(ndsFd), mode);
+        file = fdopen(dup(ndsFd), mode);
     else if (gbaPath != "" && (core->gbaMode || ndsPath == ""))
-        return fopen(gbaPath.c_str(), mode);
+        file = fopen(gbaPath.c_str(), mode);
     else if (ndsPath != "")
-        return fopen(ndsPath.c_str(), mode);
-    return nullptr;
+        file = fopen(ndsPath.c_str(), mode);
+
+    // A large buffer: the components are written and read in many small pieces (on the 3DS SD card the default buffer
+    // took more than 5 s for a 5 MB state)
+    if (file) setvbuf(file, nullptr, _IOFBF, 1 << 20);
+    return file;
 }
 
 StateResult SaveStates::checkState() {
@@ -74,46 +79,54 @@ StateResult SaveStates::checkState() {
 }
 
 bool SaveStates::saveState() {
-    // Open the state file and write the header
+    // Open the state file and write the state
     FILE *file = openFile("wb");
     if (!file) return false;
+    writeState(file);
+    fclose(file);
+    return true;
+}
+
+void SaveStates::writeState(FILE *file) {
+    // Write the header
     fwrite(stateTag, sizeof(uint8_t), 4, file);
     fwrite(&stateVersion, sizeof(uint32_t), 1, file);
 
-    // Save the state of every component
-    core->saveState(file);
-    core->aes.saveState(file);
-    core->cartridgeGba.saveState(file);
-    core->cartridgeNds.saveState(file);
-    core->cp15.saveState(file);
-    core->divSqrt.saveState(file);
-    core->dma[0].saveState(file);
-    core->dma[1].saveState(file);
-    core->gpu.saveState(file);
-    core->gpu2D[0].saveState(file);
-    core->gpu2D[1].saveState(file);
-    core->gpu3D.saveState(file);
-    core->gpu3DRenderer.saveState(file);
-    core->hleArm7.saveState(file);
-    core->hleBios[0].saveState(file);
-    core->hleBios[1].saveState(file);
-    core->hleBios[2].saveState(file);
-    core->i2c.saveState(file);
-    core->interpreter[0].saveState(file);
-    core->interpreter[1].saveState(file);
-    core->ipc.saveState(file);
-    core->memory.saveState(file);
-    core->ndma[0].saveState(file);
-    core->ndma[1].saveState(file);
-    core->rtc.saveState(file);
-    core->sdMmc.saveState(file);
-    core->spi.saveState(file);
-    core->spu.saveState(file);
-    core->timers[0].saveState(file);
-    core->timers[1].saveState(file);
-    core->wifi.saveState(file);
-    fclose(file);
-    return true;
+    // Save the state of every component (trace: steps 1000 + n)
+    int step = 1000;
+    auto t = [&]() { if (trace) trace(step++, ftell(file)); };
+    t();
+    core->saveState(file); t();
+    core->aes.saveState(file); t();
+    core->cartridgeGba.saveState(file); t();
+    core->cartridgeNds.saveState(file); t();
+    core->cp15.saveState(file); t();
+    core->divSqrt.saveState(file); t();
+    core->dma[0].saveState(file); t();
+    core->dma[1].saveState(file); t();
+    core->gpu.saveState(file); t();
+    core->gpu2D[0].saveState(file); t();
+    core->gpu2D[1].saveState(file); t();
+    core->gpu3D.saveState(file); t();
+    core->gpu3DRenderer.saveState(file); t();
+    core->hleArm7.saveState(file); t();
+    core->hleBios[0].saveState(file); t();
+    core->hleBios[1].saveState(file); t();
+    core->hleBios[2].saveState(file); t();
+    core->i2c.saveState(file); t();
+    core->interpreter[0].saveState(file); t();
+    core->interpreter[1].saveState(file); t();
+    core->ipc.saveState(file); t();
+    core->memory.saveState(file); t();
+    core->ndma[0].saveState(file); t();
+    core->ndma[1].saveState(file); t();
+    core->rtc.saveState(file); t();
+    core->sdMmc.saveState(file); t();
+    core->spi.saveState(file); t();
+    core->spu.saveState(file); t();
+    core->timers[0].saveState(file); t();
+    core->timers[1].saveState(file); t();
+    core->wifi.saveState(file); t();
 }
 
 bool SaveStates::loadState() {

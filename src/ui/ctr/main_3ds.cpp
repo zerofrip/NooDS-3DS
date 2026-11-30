@@ -76,6 +76,7 @@ static int g_gpuUpload = 1;   // options.txt gpuupload=0: the CPU swizzle for th
 static int g_view = 0;
 // ZL writes a save state to sdmc:/noods/state.bin (a console scene for the PC comparison); options.txt state=1 loads it at start
 static int g_loadState = 0;
+static int g_stateAt = 0;   // options.txt stateat=N: save the state as ZL does at displayed frame N (automated tests)
 static char g_note[32] = "";
 static uint64_t g_noteUntil = 0;
 static const char *const kViewName[5] = { "", "  [1 vsync]", "  [2 cpu merge]", "  [3 native 3D]", "  [4 nearest]" };
@@ -99,6 +100,7 @@ static void readOptions() {
         else if (sscanf(line, "vsync=%d", &v) == 1) g_vsync = v;
         else if (sscanf(line, "merge=%d", &v) == 1) g_gpuMerge = v;
         else if (sscanf(line, "state=%d", &v) == 1) g_loadState = v;
+        else if (sscanf(line, "stateat=%d", &v) == 1) g_stateAt = v;
         else if (sscanf(line, "view=%d", &v) == 1) g_view = (v >= 0 && v < 5) ? v : 0;
         else if (sscanf(line, "gpuupload=%d", &v) == 1) g_gpuUpload = v;
         else if (sscanf(line, "p3ddebug=%d", &v) == 1) Pica3D::debug = v;
@@ -206,12 +208,30 @@ static void uploadScreen(C3D_Tex *tex, const uint32_t *src) {
 
 // Watchdog (debug of console hangs): if the main loop does not advance for 5 s, log the last step and leave the process
 static volatile uint32_t g_beat = 0;
+static volatile bool g_wdPause = false;   // set around long blocking steps (save states)
 static volatile bool g_wdRun = true;
+// Writes a file on the SD card through FS:USER in 1 MB pieces without a flush per piece (stdio wrote a 5 MB save state at
+// about 55 KB/s on the console: 98 s)
+static bool writeFileFast(const char *path, const char *data, size_t len) {
+    Handle h;
+    if (R_FAILED(FSUSER_OpenFileDirectly(&h, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""), fsMakePath(PATH_ASCII, path),
+                                         FS_OPEN_WRITE | FS_OPEN_CREATE, 0))) return false;
+    bool ok = R_SUCCEEDED(FSFILE_SetSize(h, len));
+    for (size_t off = 0; ok && off < len; ) {
+        u32 n = (u32)std::min<size_t>(len - off, 1 << 20), done = 0;
+        ok = R_SUCCEEDED(FSFILE_Write(h, &done, off, data + off, n, 0)) && done == n;
+        off += n;
+    }
+    ok = R_SUCCEEDED(FSFILE_Flush(h)) && ok;
+    FSFILE_Close(h);
+    return ok;
+}
+
 static void watchdog(void *) {
     uint32_t last = g_beat, still = 0;
     while (g_wdRun) {
         svcSleepThread(500000000LL);
-        if (g_beat != last) { last = g_beat; still = 0; continue; }
+        if (g_beat != last || g_wdPause) { last = g_beat; still = 0; continue; }
         if (++still == 10) {
             logf("watchdog: no progress for 5 s, last step %d (main loop beat %lu)\n", Pica3D::stage, (unsigned long)g_beat);
             if (g_log) fflush(g_log);
@@ -372,9 +392,24 @@ int main() {
         hidScanInput();
         uint32_t held = hidKeysHeld();
         if (hidKeysDown() & KEY_ZR) { g_view = (g_view + 1) % 5; logf("view %d\n", g_view); }
-        if (hidKeysDown() & KEY_ZL) {
-            core->saveStates.setPath("sdmc:/noods/state.bin", false);
-            bool ok = core->saveStates.saveState();
+        if ((hidKeysDown() & KEY_ZL) || (g_stateAt && totalFrames == g_stateAt && !(g_stateAt = 0))) {
+            g_wdPause = true;
+            SaveStates::trace = [](int step, long pos) {
+                static uint64_t last = 0; uint64_t now = svcGetSystemTick();
+                logf("state step %d at %ld: %.0f ms\n", step, pos, last ? (now - last) / (double)(SYSCLOCK_ARM11 / 1000) : 0.0); last = now;
+            };
+            uint64_t ts = svcGetSystemTick();
+            // The state is written to memory first, then to the card in large pieces
+            char *buf = nullptr; size_t len = 0;
+            bool ok = false;
+            if (FILE *mf = open_memstream(&buf, &len)) {
+                core->saveStates.writeState(mf);
+                fclose(mf);
+                ok = buf && writeFileFast("/noods/state.bin", buf, len);
+            }
+            free(buf);
+            g_wdPause = false;
+            logf("state save took %.0f ms\n", (svcGetSystemTick() - ts) / (double)(SYSCLOCK_ARM11 / 1000));
             logf("state save: %s\n", ok ? "ok" : "failed");
             snprintf(g_note, sizeof g_note, ok ? "  state saved" : "  state save failed");
             g_noteUntil = svcGetSystemTick() + 3ULL * SYSCLOCK_ARM11;

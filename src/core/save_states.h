@@ -40,6 +40,7 @@ public:
 
     StateResult checkState();
     bool saveState();
+    void writeState(FILE *file);   // the state to an open stream (a frontend can buffer it and write the file itself)
     bool loadState();
     static void (*trace)(int step, long pos);   // debug: called after each component is loaded
 
