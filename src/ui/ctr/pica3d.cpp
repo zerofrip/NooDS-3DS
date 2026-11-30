@@ -27,6 +27,7 @@
 #include <cstring>
 #include <unordered_map>
 #include "pica3d.h"
+#include "../../core/settings.h"
 #include "pica3d_shbin.h"
 #include "display3d_shbin.h"
 #include "pica3dtc0_shbin.h"
@@ -55,6 +56,7 @@ namespace {
     VtxTc *tbuf = nullptr;
     uint32_t *lin = nullptr;              // linear copy of the 512 x 512 target
     uint32_t nextId = 1;
+    uint32_t lastId = 1;                  // id of the last submitted frame (diagnostic copy dump)
     float clipFix[16] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1 };
     bool ready = false;
     Render3DBackend be;
@@ -322,6 +324,7 @@ namespace {
 
         uint32_t id = nextId;
         nextId = (nextId == 1) ? 2 : 1;
+        lastId = id;
         C3D_RenderTarget *tg = rt;
 
         Pica3D::stage = 120;
@@ -400,10 +403,11 @@ namespace {
         C3D_FrameSplit(GX_CMDLIST_FLUSH); C3D_SyncDisplayTransfer((u32 *)rt->frameBuf.colorBuf, GX_BUFFER_DIM(RTW, RTH), (u32 *)lin, GX_BUFFER_DIM(RTW, RTH),
             GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
             GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
-        // Tiled copy into the texture used by the display merge (rows 0..383 of the 512 x 512 texture)
-        C3D_FrameSplit(GX_CMDLIST_FLUSH); C3D_SyncDisplayTransfer((u32 *)rt->frameBuf.colorBuf, GX_BUFFER_DIM(RTW, RTH), (u32 *)copies[id - 1].data, GX_BUFFER_DIM(RTW, RTH),
-            GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
-            GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+        // Copy into the texture used by the display merge (rows 0..383 of the 512 x 512 texture). The render buffer and an RGBA8
+        // texture share the 8 x 8 tile layout, so this is a raw TextureCopy. The tiled -> tiled DisplayTransfer used before
+        // misplaced in-tile rows 3 and 4 on the console (horizontal noise on 3D edges, owner report 2026-11-30; tools/copycmp.py)
+        C3D_FrameSplit(GX_CMDLIST_FLUSH); C3D_SyncTextureCopy((u32 *)rt->frameBuf.colorBuf, 0, (u32 *)copies[id - 1].data, 0, RTW * RTH * 4,
+            GX_TRANSFER_RAW_COPY(1));
         Pica3D::stage = 150;
         restoreState();
         C3D_FrameEnd(GX_CMDLIST_FLUSH);
@@ -423,14 +427,27 @@ namespace {
         st.waitTicks += t2 - t1;
 
         // Native samples (2x, 2y) of the 512 x 384 image (row order: TEST T4)
-        for (int y = 0; y < 192; y++) {
-            for (int x = 0; x < 256; x++) {
-                uint32_t p = lin[(2 * y) * RTW + 2 * x];
+        int step = Settings::dump3DFull ? 1 : 2;   // diagnostic full dump: every sample of the 512 x 384 image
+        for (int y = 0; y < 384; y += step) {
+            for (int x = 0; x < 512; x += step) {
+                uint32_t p = lin[y * RTW + x];
                 uint32_t r = p >> 24, g = (p >> 16) & 0xFF, b = (p >> 8) & 0xFF, a = p & 0xFF;
-                out[(2 * y) * 512 + 2 * x] = BIT(26) | (r >> 2) | ((g >> 2) << 6) | ((b >> 2) << 12) | ((a >> 2) << 18);
+                out[y * 512 + x] = BIT(26) | (r >> 2) | ((g >> 2) << 6) | ((b >> 2) << 12) | ((a >> 2) << 18);
             }
         }
         st.convTicks += svcGetSystemTick() - t2;
+        if (Settings::dump3DFull == 2) {
+            // Diagnostic: the n-th finished frame (n = dump3d) as the linear transfer and the raw tiled copy used by the merge
+            static int finished = 0;
+            if (++finished == Settings::dump3DFrame) {
+                GSPGPU_InvalidateDataCache(copies[lastId - 1].data, 512 * 512 * 4);
+                if (FILE *f = fopen("sdmc:/noods/copydump.bin", "wb")) {
+                    fwrite(lin, 4, 512 * 384, f);
+                    fwrite(copies[lastId - 1].data, 4, 512 * 512, f);
+                    fclose(f);
+                }
+            }
+        }
         evictTextures();
         st.texBytes = texBytesTotal;
     }

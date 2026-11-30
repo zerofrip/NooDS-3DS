@@ -83,6 +83,11 @@ void Gpu3DRenderer::dumpNative() {
     std::string path = Settings::dump3DStep ? Settings::dump3DPath + "_" + std::to_string(frameNo) : Settings::dump3DPath;
     FILE *f = fopen(path.c_str(), "wb");
     if (!f) return;
+    if (Settings::dump3DFull && resShift) {
+        fwrite(framebuffer[0], 4, 512 * 384, f);   // all high-resolution samples, 512 x 384 little-endian words
+        fclose(f);
+        return;
+    }
     for (int y = 0; y < 192; y++)
         for (int x = 0; x < 256; x++) {
             uint32_t v = framebuffer[0][(y << resShift) * 512 + (x << resShift)];
