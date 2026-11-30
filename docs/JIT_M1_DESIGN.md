@@ -170,6 +170,22 @@ self-loop and budget) 10,000 cases, 0 mismatches. T-J on the console: SM64DS J(2
 Speed gate: busyrom at Q = 4096, 107.4 M units per second of ARM9 `runSlice` time (timer included; one timer read costs 70 ticks): PASS. Raw speed of the busyrom block alone 326 M units/s.
 At Q = 256 the same figure was 37.8 M before the exit and dispatch reductions (not re-measured); Q is chosen in M1e. SM64DS at its title: 5.3 frames per second with the JIT (interpreter 5.7, slice loop 5.5):
 its ARM blocks average 3.5 units, so loads and stores (M1c) and chaining are needed before games gain. M1b is complete.
+
+M1c (FACT, Azahar, 2026-11-30). Translated in addition: LDR, STR, LDRB, STRB (immediate, register with immediate shift; pre and post indexing, writeback), LDRH, STRH, LDRSB, LDRSH (immediate,
+register); not: Rd, Rn or Rm = R15, Rd = Rn with writeback, LDRT/STRT, LDRD/STRD, SWP. The access follows 2.4 with these choices: the page pointer comes from `readMap9A`/`writeMap9A` (the maps the
+interpreter uses for ARM9 data accesses), the null test is bracketed by `mrs`/`msr` with the flags in s3, the offset is aligned like `Memory::read/write<T>` (0xFFC, 0xFFE, 0xFFF) and a word load is
+rotated by 8 x (address & 3) like the interpreter. A null pointer leaves the block before the instruction (flags restored, prepaid costs refunded, `slow` set) and the dispatcher interprets from there
+to the next change of the control flow; there is no slow-path call (this replaces the stub protocol of 2.4 for M1c: every device access is the interpreter's own, so 2.6 holds trivially).
+Protection (2.7, implemented in `Memory`): protectable backing pages are main RAM (4 MB, NDS mode), shared WRAM, ITCM and ARM7 WRAM; the ARM9 BIOS is never written; other memories are not translated.
+Protecting a page nulls every entry of `writeMap9A`, `writeMap9B` and `writeMap7` in 0x00000000-0x03FFFFFF that points to it; `updateMap9/updateMap7` null new entries of protected pages; a write that
+finds no write pointer while its read pointer is a protected page (any CPU, DMA, any mirror) restores the entries (ITCM only where writable), bumps the page version and writes. A block records its page
+pointer and version and is stale when `readMap9A` or the version differs (so map changes need no flush); after 8 stale blocks a page is interpreted. Save-state load bumps every version and drops all protection.
+Audit of writers that bypass the maps (2.7): `ram`, `wram`, `instrTcm`, `wram7` are private to `Memory`; inside `memory.cpp` only `loadState` writes them directly (handled above); the BIOS loaders write
+`bios9`/`bios7` before any block exists; no other core file writes these arrays (`memcpy`/`memset` users are the ROM, save, firmware, AES and SPU buffers). DSi mode is not translated.
+3.1 with loads and stores: 30,000 cases in Azahar (7,737 transfers: data window, unmapped addresses for the slow exit, stores into a protected page), 0 mismatches; mutations detected.
+3.4: one ROM (`tools/jittests`) instead of four, with the four cases each in its own page as a loop: a store rewriting an instruction four words ahead in the running loop block, DMA into a loop body,
+a write through the main RAM mirror (+4 MB), and a loop updating a counter in its own page. J(256) equals B(256) (B(1) equals A on the PC) for 254 frames in Azahar; 27 stale blocks, 3 pages interpreted.
+T-J in Azahar for 600 frames: `helloworld`, the libnds `Textured_Cube` example and (352 frames) SM64DS.
 | M1b | M1b classes of 2.2, cost table, entry/exit, flag rules | 3.1 passes with the mutation check; on `busyrom.nds` (ARM9 loop; the libnds ARM7 idles in `swiWaitForVBlank`) JIT code executes at least 100 M units per second of `runSlice` time (`jitUnits` / ticks, 3x the 33.5 M needed) |
 | M1c | M1c classes, inline map check, stub and exit protocol, protection, aliases, invalidation, audit | 3.4 passes; T-J for `helloworld` and the libnds 3D example for frames 1..600 in Azahar; audit list committed |
 | M1d | M1d classes | T-J for SM64DS and NSMB frames 1..600 in Azahar; console frame CRCs equal B(256); fps of SM64DS reported (ARM7 still interpreted) |

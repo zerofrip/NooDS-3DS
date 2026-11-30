@@ -42,6 +42,9 @@ struct JitStats {
     uint32_t units = 0;      // cycle units executed in translated code
     uint32_t noBudget = 0;   // translated blocks skipped because the slice budget was below their maximum cost
     uint32_t interp = 0;     // dispatches to an address whose first instruction is not translatable
+    uint32_t slowExits = 0;  // blocks left before a load or store that needs the interpreter (I/O, protected or unmapped page)
+    uint32_t interpOnlyPages = 0; // pages switched to interpretation (code and data mixed: 8 invalidations)
+    uint32_t invalidated = 0;// blocks found stale (their page was written or remapped)
     uint32_t exits = 0;      // call-block runs ended by the stop condition or a PC that left the straight line
     uint32_t flushes = 0;    // whole-cache flushes (code buffer full)
     uint32_t failed = 0;     // 1 if the RWX buffer could not be set up (the JIT then stays off)
@@ -54,6 +57,9 @@ struct JitCtx {
     uint32_t next;    // address of the next guest instruction at exit
     uint32_t cost;    // cycle units of the executed instructions
     uint32_t budget;  // units the block may execute (a self-loop repeats while cost + maximum block cost <= budget)
+    uint32_t tmp;     // scratch word (post-indexed writeback value)
+    uint32_t slow;    // set when the block left before a memory access it could not do (the interpreter runs it next)
+    uint8_t **readMap, **writeMap;   // the ARM9 maps (TCM view)
 };
 
 class Jit {
@@ -83,17 +89,19 @@ public:
 
     // Classification shared by the translator and the tests: 0 = not translatable, else the kind; `cost` is the ARM9 cost
     // when executed (a failed condition costs 1)
-    enum Kind { K_NONE = 0, K_DP, K_MUL, K_MULL, K_B };
+    enum Kind { K_NONE = 0, K_DP, K_MUL, K_MULL, K_B, K_LS, K_LSH };
     static int classify(uint32_t op, int &cost);
 
 private:
-    struct Entry { uint32_t addr = 0xFFFFFFFF; uint32_t gen = 0; uint32_t *code = nullptr; uint32_t count = 0; uint32_t maxCost = 0; uint32_t regMask = 0; };
+    struct Entry { uint32_t addr = 0xFFFFFFFF; uint32_t gen = 0; uint32_t *code = nullptr; uint32_t count = 0; uint32_t maxCost = 0; uint32_t regMask = 0;
+                   uint8_t *page = nullptr; int pageIndex = -1; uint32_t version = 0; };
     static const int TABLE_BITS = 15;
     uint8_t lru[1 << (TABLE_BITS - 1)] = {};   // per set: 1 = way 0 was used last
     Entry table[1 << TABLE_BITS];
     Entry *lookup(Interpreter *cpu, uint32_t addr);
     static void compileCalls(Interpreter *cpu, uint32_t addr, Entry *e);
     static void translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *e);
-    static void execute(Interpreter *cpu, Entry *e, uint32_t budget);
+    static bool execute(Interpreter *cpu, Entry *e, uint32_t budget);   // true when the block left before a slow access
+    uint8_t invalCount[4128] = {}, interpOnly[4128] = {};   // per protectable page (Memory::jitPageIndex)
     static bool endsBlock(uint32_t op);
 };

@@ -111,6 +111,11 @@ void Memory::saveState(FILE *file) {
 }
 
 void Memory::loadState(FILE *file) {
+    // JIT: the loaded memory replaces any translated code: drop the protection and invalidate every page (the maps are
+    // rebuilt below without protection)
+    for (int i = 0; i < JIT_PAGES; i++) { jitVersion[i]++; jitProt[i] = 0; }
+    jitProtCount = 0;
+
     // Read DS state data from the file
     fread(ram, 1, core->dsiMode ? 0x1000000 : 0x400000, file);
     fread(wram, 1, sizeof(wram), file);
@@ -284,6 +289,9 @@ void Memory::updateMap9(uint32_t start, uint32_t end, bool tcm) {
             break;
         }
 
+        // Keep pages protected for the JIT protected in the new mapping
+        if (jitProtCount && write) jitMaskWrite(write);
+
         // Map TCM on top of the standard memory layout
         if (!tcm) continue;
         if (address < core->cp15.itcmSize) { // Instruction TCM
@@ -298,6 +306,7 @@ void Memory::updateMap9(uint32_t start, uint32_t end, bool tcm) {
             if (core->cp15.dtcmCanWrite)
                 write = &dataTcm[(address - core->cp15.dtcmAddr) & 0x3FFF];
         }
+        if (jitProtCount && write) jitMaskWrite(write);
     }
 
     // For non-TCM updates, update the TCM map as well
@@ -417,6 +426,7 @@ void Memory::updateMap7(uint32_t start, uint32_t end) {
                 break;
             }
         }
+        if (jitProtCount && write) jitMaskWrite(write);   // pages protected for the JIT stay protected
     }
 
     // Update the ARM7 opcode pointer in case it was remapped
@@ -2339,3 +2349,56 @@ template uint32_t Memory::readFallback<uint32_t>(bool, uint32_t);
 template void Memory::writeFallback<uint8_t>(bool, uint32_t, uint8_t);
 template void Memory::writeFallback<uint16_t>(bool, uint32_t, uint16_t);
 template void Memory::writeFallback<uint32_t>(bool, uint32_t, uint32_t);
+
+int Memory::jitPageIndex(const uint8_t *page) {
+    // Backing pages that may hold translated ARM9 code: main RAM, shared WRAM, ITCM, ARM7 WRAM (writable through maps,
+    // protectable) and the ARM9 BIOS (never written)
+    if (page >= ram && page < ram + 0x400000) return (page - ram) >> 12;
+    if (page >= wram && page < wram + sizeof(wram)) return 4096 + ((page - wram) >> 12);
+    if (page >= instrTcm && page < instrTcm + sizeof(instrTcm)) return 4104 + ((page - instrTcm) >> 12);
+    if (page >= wram7 && page < wram7 + sizeof(wram7)) return 4112 + ((page - wram7) >> 12);
+    if (page >= bios9 && page < bios9 + sizeof(bios9)) return -2;
+    return -1;
+}
+
+void Memory::jitProtect(int index, uint8_t *page) {
+    // Null every write-map entry that reaches the page: both ARM9 maps and the ARM7 map, over the regions where main RAM,
+    // WRAM and TCM can appear (0x00000000-0x03FFFFFF; the DSi main RAM mirror is not handled: NDS mode only)
+    if (index < 0 || jitProt[index]) return;
+    jitProt[index] = 1;
+    jitProtCount++;
+    uint8_t **maps[3] = { writeMap9A, writeMap9B, writeMap7 };
+    for (int m = 0; m < 3; m++)
+        for (uint32_t i = 0; i < 0x4000; i++)
+            if (maps[m][i] == page) maps[m][i] = nullptr;
+}
+
+void Memory::jitUnprotect(int index, uint8_t *page) {
+    // Restore the entries whose read pointer is the page (read and write pointers are the same for these memories; ITCM
+    // only where it is writable), and invalidate the page's blocks
+    if (index < 0 || !jitProt[index]) return;
+    jitProt[index] = 0;
+    jitProtCount--;
+    jitVersion[index]++;
+    jitUnprotects++;
+    bool itcm = (index >= 4104 && index < 4112);
+    uint8_t **rmaps[3] = { readMap9A, readMap9B, readMap7 };
+    uint8_t **wmaps[3] = { writeMap9A, writeMap9B, writeMap7 };
+    for (int m = 0; m < 3; m++) {
+        for (uint32_t i = 0; i < 0x4000; i++) {
+            if (rmaps[m][i] != page || wmaps[m][i]) continue;
+            if (itcm && !(m == 0 && core->cp15.itcmCanWrite && (i << 12) < core->cp15.itcmSize)) continue;
+            wmaps[m][i] = page;
+        }
+    }
+}
+
+bool Memory::jitWriteHit(uint8_t **readMap, uint32_t address) {
+    // A write found no write pointer: if the read pointer is a protected page, unprotect it
+    uint8_t *page = readMap[address >> 12];
+    if (!page) return false;
+    int index = jitPageIndex(page);
+    if (index < 0 || !jitProt[index]) return false;
+    jitUnprotect(index, page);
+    return true;
+}

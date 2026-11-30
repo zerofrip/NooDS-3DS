@@ -50,6 +50,20 @@ public:
     uint8_t *tex3D[4] = {};
     uint8_t *pal3D[6] = {};
 
+    // JIT code-page protection (docs/JIT_M1_DESIGN.md 2.7). A 4 KB backing page that holds translated code has every
+    // write-map entry that reaches it nulled, so all writes to it (any CPU, DMA, any mirror) reach jitWriteHit(), which
+    // restores the entries and bumps the page's version (blocks record the version they were translated from).
+    static const int JIT_PAGES = 4096 + 8 + 8 + 16;   // main RAM, shared WRAM, ITCM, ARM7 WRAM
+    uint32_t jitVersion[JIT_PAGES] = {};
+    uint8_t jitProt[JIT_PAGES] = {};
+    uint32_t jitProtCount = 0;
+    uint32_t jitUnprotects = 0;                      // statistics: invalidating writes
+    int jitPageIndex(const uint8_t *page);           // -1: not protectable (no translation), -2: read-only memory
+    void jitProtect(int index, uint8_t *page);
+    void jitUnprotect(int index, uint8_t *page);
+    void jitMaskWrite(uint8_t *&write) { int k = jitPageIndex(write); if (k >= 0 && jitProt[k]) write = nullptr; }
+    bool jitWriteHit(uint8_t **readMap, uint32_t address);
+
     Memory(Core *core): core(core) {};
     void saveState(FILE *file);
     void loadState(FILE *file);
@@ -181,6 +195,16 @@ template <typename T> FORCE_INLINE void Memory::write(bool arm7, uint32_t addres
         for (uint32_t i = 0; i < sizeof(T); i++)
             data[i] = value >> (i * 8);
         return;
+    }
+
+    // A write to a page protected for the JIT: restore the page's entries (invalidating its blocks) and write normally
+    if (jitProtCount && jitWriteHit(arm7 ? readMap7 : (tcm ? readMap9A : readMap9B), address)) {
+        if (uint8_t *data = writeMap[address >> 12]) {
+            data += address & (0x1000 - sizeof(T));
+            for (uint32_t i = 0; i < sizeof(T); i++)
+                data[i] = value >> (i * 8);
+            return;
+        }
     }
 
     // Handle special write cases that can't be mapped

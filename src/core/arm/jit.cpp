@@ -54,15 +54,17 @@ namespace {
 
     // Host registers: r0-r8 guest r0-r8, r9/r12/lr scratch, r10 JitCtx*, r11 executed cost
     const int S1 = 9, S2 = 12, S3 = 14;
-    const uint32_t OFF_FLAGS = 64, OFF_NEXT = 68, OFF_COST = 72, OFF_BUDGET = 76;
+    const uint32_t OFF_FLAGS = 64, OFF_NEXT = 68, OFF_COST = 72, OFF_BUDGET = 76, OFF_TMP = 80, OFF_SLOW = 84, OFF_RMAP = 88, OFF_WMAP = 92;
+    uint32_t dp(uint32_t opc, int rd, int rn, uint32_t op2, bool imm) { return 0xE0000000 | (imm << 25) | (opc << 21) | (rn << 16) | (rd << 12) | op2; }
+    const uint32_t OPC_AND = 0, OPC_SUB = 2, OPC_ADD = 4, OPC_MOV = 13, OPC_BIC = 14;
     const uint32_t AL = 0xE;
 
     // Small ARM assembler with a literal pool and forward branches
     struct Emitter {
         uint32_t *base, *p;
-        uint32_t litPos[160], litVal[160]; int nLit = 0;
-        uint32_t brPos[160]; int brLabel[160]; int nBr = 0;
-        uint32_t label[8] = {};
+        uint32_t litPos[200], litVal[200]; int nLit = 0;
+        uint32_t brPos[400]; int brLabel[400]; int nBr = 0;
+        uint32_t label[180] = {};
 
         explicit Emitter(uint32_t *b) : base(b), p(b) {}
         uint32_t pos() const { return (uint32_t)(p - base); }
@@ -183,6 +185,29 @@ int Jit::classify(uint32_t op, int &cost) {
         regs[n++] = (op >> 16) & 0xF; regs[n++] = (op >> 12) & 0xF; regs[n++] = op & 0xF; regs[n++] = (op >> 8) & 0xF;
         if (regs[0] == regs[1]) return K_NONE;        // RdHi == RdLo is unpredictable on the host
     }
+    else if ((op & 0x0E000090) == 0x00000090 && (op & 0x60)) {   // LDRH, STRH, LDRSB, LDRSH (not LDRD, STRD, SWP)
+        bool load = op & BIT(20), pre = op & BIT(24), wb = op & BIT(21);
+        uint32_t sh = (op >> 5) & 3;
+        if (!load && sh != 1) return K_NONE;
+        if (!pre && wb) return K_NONE;
+        int rn = (op >> 16) & 0xF, rd = (op >> 12) & 0xF;
+        if ((!pre || wb) && rd == rn) return K_NONE;     // the interpreter's order (writeback, then the load) is kept out
+        kind = K_LSH;
+        cost = 1;
+        regs[n++] = rn; regs[n++] = rd;
+        if (!(op & BIT(22))) { if (op & 0xF00) return K_NONE; regs[n++] = op & 0xF; }
+    }
+    else if ((op & 0x0C000000) == 0x04000000) {       // LDR, STR, LDRB, STRB
+        bool reg = op & BIT(25), pre = op & BIT(24), wb = op & BIT(21);
+        if (reg && (op & 0x10)) return K_NONE;           // media and undefined space
+        if (!pre && wb) return K_NONE;                   // LDRT, STRT
+        int rn = (op >> 16) & 0xF, rd = (op >> 12) & 0xF;
+        if ((!pre || wb) && rd == rn) return K_NONE;
+        kind = K_LS;
+        cost = 1;
+        regs[n++] = rn; regs[n++] = rd;
+        if (reg) regs[n++] = op & 0xF;
+    }
     else if ((op & 0x0C000000) == 0) {                // data processing
         bool imm = op & BIT(25);
         if (!imm && (op & 0x90) == 0x90) return K_NONE;   // multiply space and extra loads/stores
@@ -221,11 +246,14 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
     enum { L_END = 0, L_TAKEN = 1, L_COMMON = 2, L_HEAD = 3, L_TEXIT = 4 };
     uint32_t maxCost = 0, takenTarget = 0, alCost = 0;
     bool branchAtEnd = false;
+    uint32_t alFrom[65] = {};   // alFrom[i]: prepaid cost of the unconditional instructions i..n-1 (refund of an exit before i)
     for (uint32_t i = 0; i < n; i++) {
         int c = 0; classify(words[i], c);
         maxCost += c;
         if ((words[i] >> 28) == AL) alCost += c;
     }
+    for (int i = (int)n - 1; i >= 0; i--) { int c = 0; classify(words[i], c); alFrom[i] = alFrom[i + 1] + (((words[i] >> 28) == AL) ? c : 0); }
+    struct Slow { int label; uint32_t refund, addr; } slow[64]; int nSlow = 0;
 
     e.w(PUSH_R4_R11_LR);
     e.w(MOV_R10_R0);
@@ -255,6 +283,94 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
             e.b(cond, L_TAKEN);
             branchAtEnd = true;
             break;
+        }
+
+        if (kind == K_LS || kind == K_LSH) {
+            // Single load or store through the ARM9 map (2.4). A null page pointer (I/O, unmapped, protected for the JIT)
+            // leaves the block before the instruction with the flags restored; the interpreter executes it next.
+            bool load = op & BIT(20), pre = op & BIT(24), up = op & BIT(23), wb = !pre || (op & BIT(21));
+            int rn = (op >> 16) & 0xF, rd = (op >> 12) & 0xF, rm = op & 0xF;
+            int size;   // 0 word, 1 byte, 2 halfword, 3 signed byte, 4 signed halfword
+            if (kind == K_LS) size = (op & BIT(22)) ? 1 : 0;
+            else size = (((op >> 5) & 3) == 1) ? 2 : (((op >> 5) & 3) == 2 ? 3 : 4);
+            int skip = 100 + i;
+            if (cond != AL) e.b(cond ^ 1, skip);
+
+            // s1 = base (+ offset for pre-indexing); post-indexing keeps the new base in JitCtx::tmp
+            int base = rn;
+            if (rn >= 9) { e.w(ldrCtx(S1, rn * 4)); base = S1; }
+            int addOpc = up ? OPC_ADD : OPC_SUB;
+            auto emitOffset = [&](int dstReg, int baseReg) {
+                if (kind == K_LS && (op & BIT(25))) {            // register, shifted by an immediate
+                    int m = rm; if (rm >= 9) { e.w(ldrCtx(S2, rm * 4)); m = S2; }
+                    e.w(dp(addOpc, dstReg, baseReg, (op & 0xFF0) | m, false));
+                }
+                else if (kind == K_LS) {                          // 12-bit immediate in up to two parts
+                    uint32_t imm = op & 0xFFF, lo = imm & 0xFF, hi = imm >> 8;
+                    if (!imm) { if (dstReg != baseReg) e.w(dp(OPC_MOV, dstReg, 0, baseReg, false)); }
+                    else {
+                        int from = baseReg;
+                        if (lo) { e.w(dp(addOpc, dstReg, from, lo, true)); from = dstReg; }
+                        if (hi) { e.w(dp(addOpc, dstReg, from, (12 << 8) | hi, true)); }
+                    }
+                }
+                else if (op & BIT(22)) {                          // halfword forms, 8-bit immediate
+                    uint32_t imm = ((op >> 4) & 0xF0) | (op & 0xF);
+                    if (imm) e.w(dp(addOpc, dstReg, baseReg, imm, true));
+                    else if (dstReg != baseReg) e.w(dp(OPC_MOV, dstReg, 0, baseReg, false));
+                }
+                else {                                            // halfword forms, register
+                    int m = rm; if (rm >= 9) { e.w(ldrCtx(S2, rm * 4)); m = S2; }
+                    e.w(dp(addOpc, dstReg, baseReg, m, false));
+                }
+            };
+            if (pre) emitOffset(S1, base);
+            else {
+                emitOffset(S1, base);
+                e.w(strCtx(S1, OFF_TMP));
+                if (rn >= 9) e.w(ldrCtx(S1, rn * 4)); else e.w(dp(OPC_MOV, S1, 0, rn, false));
+            }
+
+            // Page pointer; the null test is bracketed (the guest flags are kept in s3 meanwhile)
+            e.w(dp(OPC_MOV, S3, 0, (12 << 7) | (1 << 5) | S1, false));             // mov s3, s1, lsr #12
+            e.w(ldrCtx(S2, load ? OFF_RMAP : OFF_WMAP));
+            e.w(0xE7900000 | (S2 << 16) | (S2 << 12) | (2 << 7) | S3);             // ldr s2, [s2, s3, lsl #2]
+            e.w(0xE10F0000 | (S3 << 12));                                            // mrs s3, cpsr
+            e.w(0xE3500000 | (S2 << 16));                                            // cmp s2, #0
+            slow[nSlow] = { 8 + nSlow, alFrom[i] + (cond != AL ? (uint32_t)cost : 0), a };
+            e.b(0x0, slow[nSlow].label);                                             // beq slow_i
+            nSlow++;
+            e.w(0xE128F000 | S3);                                                    // msr cpsr_f, s3
+            // Offset in the page, aligned as the interpreter's Memory::read/write<T> do (0xFFC, 0xFFE, 0xFFF)
+            e.w(dp(OPC_MOV, S3, 0, (20 << 7) | S1, false));                         // mov s3, s1, lsl #20
+            e.w(dp(OPC_MOV, S3, 0, (20 << 7) | (1 << 5) | S3, false));              // mov s3, s3, lsr #20
+            if (size == 0) e.w(dp(OPC_BIC, S3, S3, 3, true));
+            else if (size == 2 || size == 4) e.w(dp(OPC_BIC, S3, S3, 1, true));
+            e.w(dp(OPC_ADD, S2, S2, S3, false));                                     // add s2, s2, s3
+
+            if (load) {
+                int dst = (rd >= 9) ? S3 : rd;
+                static const uint32_t ldOps[5] = { 0xE5900000, 0xE5D00000, 0xE1D000B0, 0xE1D000D0, 0xE1D000F0 };
+                e.w(ldOps[size] | (S2 << 16) | (dst << 12));
+                if (size == 0) {   // the interpreter rotates a misaligned word by 8 x (address & 3)
+                    e.w(dp(OPC_AND, S2, S1, 3, true));
+                    e.w(dp(OPC_MOV, S2, 0, (3 << 7) | S2, false));                   // mov s2, s2, lsl #3
+                    e.w(dp(OPC_MOV, dst, 0, (S2 << 8) | (3 << 5) | 0x10 | dst, false)); // mov dst, dst, ror s2
+                }
+                if (rd >= 9) e.w(strCtx(S3, rd * 4));
+            }
+            else {
+                int val = rd;
+                if (rd >= 9) { e.w(ldrCtx(S3, rd * 4)); val = S3; }
+                static const uint32_t stOps[3] = { 0xE5800000, 0xE5C00000, 0xE1C000B0 };
+                e.w(stOps[size] | (S2 << 16) | (val << 12));
+            }
+            if (wb) {   // writeback after the access (Rd != Rn here)
+                if (!pre) e.w(ldrCtx(S1, OFF_TMP));
+                if (rn >= 9) e.w(strCtx(S1, rn * 4)); else e.w(dp(OPC_MOV, rn, 0, S1, false));
+            }
+            if (cond != AL) e.bind(skip);
+            continue;
         }
 
         // Map guest registers r9-r14 to scratch registers; load them all first (a conditional instruction leaves its
@@ -314,6 +430,17 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
         e.w(MSR_CPSR_F_R9);
     }
     e.ldrLit(AL, S1, branchAtEnd ? takenTarget : addr + 4 * n);
+    e.b(AL, L_COMMON);
+    // Exits before a load or store that needs the interpreter: flags back, refund of the prepaid costs, slow flag
+    for (int k = 0; k < nSlow; k++) {
+        e.bind(slow[k].label);
+        e.w(0xE128F000 | S3);                                                        // msr cpsr_f, s3
+        for (uint32_t left = slow[k].refund; left; ) { uint32_t c = std::min<uint32_t>(left, 255); e.w(0xE24BB000 | c); left -= c; }
+        e.w(0xE3A00001 | (S1 << 12));                                                // mov s1, #1
+        e.w(strCtx(S1, OFF_SLOW));
+        e.ldrLit(AL, S1, slow[k].addr);
+        e.b(AL, L_COMMON);
+    }
     e.bind(L_COMMON);
     e.w(strCtx(S1, OFF_NEXT));
     e.w(STM_R10_R0_R8);
@@ -372,24 +499,36 @@ Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr) {
         else if (e->gen == generation && table[set + 1].gen == generation && (lru[set >> 1] & 1)) e = &table[set + 1];
     }
     lru[set >> 1] = (e == &table[set]) ? 1 : 0;
-    if (e->addr == addr && e->gen == generation) return e;
+    Memory &mem = cpu->core->memory;
+    if (e->addr == addr && e->gen == generation) {
+        // Valid while the address still maps the same backing page and the page was not written since translation
+        if (!native() || (mem.readMap9A[addr >> 12] == e->page && (e->pageIndex < 0 || mem.jitVersion[e->pageIndex] == e->version))) return e;
+        stats.invalidated++;
+        if (e->pageIndex >= 0 && ++invalCount[e->pageIndex] >= 8 && !interpOnly[e->pageIndex]) { interpOnly[e->pageIndex] = 1; stats.interpOnlyPages++; }   // code and data share the page
+        e->gen = 0;
+    }
     if (native()) {
         // On a miss, an address whose first instruction is not translatable gets no table entry (such entries filled the
         // table in SM64DS and evicted real blocks: about 1300 recompiles per second)
-        uint8_t *page = cpu->core->memory.readMap9A[addr >> 12];
+        uint8_t *page = mem.readMap9A[addr >> 12];
         int c;
+        if (cpu->core->dsiMode) return nullptr;   // protection covers NDS mode only (no DSi main RAM mirror, 16 MB RAM)
         if (!page || !classify(U8TO32(page, addr & 0xFFC), c)) return nullptr;
+        int index = mem.jitPageIndex(page);
+        if (index == -1 || (index >= 0 && interpOnly[index])) return nullptr;   // VRAM and other memories; mixed pages
     }
     if (e->gen == generation) stats.replaced++;
 
     uint32_t gen = generation;
     if (native()) {
         // The longest run of translatable instructions (ending after a branch) within 64 and the page
-        uint32_t limit = std::min<uint32_t>(64, (0x1000 - (addr & 0xFFF)) >> 2), n = 0, words[64];
-        uint8_t *page = cpu->core->memory.readMap9A[addr >> 12];
+        uint32_t limit = std::min<uint32_t>(64, (0x1000 - (addr & 0xFFF)) >> 2), n = 0, words[64], size = 0;
+        uint8_t *page = mem.readMap9A[addr >> 12];
         while (page && n < limit) {
             int cost, kind = classify(words[n] = U8TO32(page, (addr + 4 * n) & 0xFFC), cost);
             if (kind == K_NONE) break;
+            size += (kind == K_LS || kind == K_LSH) ? 40 : 10;   // upper bound of the host words (the literal pool must stay in reach)
+            if (size > 640) break;
             n++;
             if (kind == K_B) break;
         }
@@ -399,8 +538,16 @@ Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr) {
         // Blocks ending in a branch back to or before their start are loop bodies or loop tails (a slice that ended inside
         // a loop resumes in its middle): translated whatever their length
         bool loopTail = n && (words[n - 1] & 0x0E000000) == 0x0A000000 && addr + 4 * (n - 1) + 8 + ((int32_t)(words[n - 1] << 8) >> 6) <= addr;
-        if (n && (loopTail || cost >= (uint32_t)minCost)) translate(words, n, addr, e);
-        else { e->code = nullptr; e->count = 0; e->maxCost = 0; }
+        if (n && (loopTail || cost >= (uint32_t)minCost)) {
+            translate(words, n, addr, e);
+            // Protect the backing page before the block can run (2.7); the block records the page and its version
+            int index = mem.jitPageIndex(page);
+            mem.jitProtect(index, page);
+            e->page = page;
+            e->pageIndex = index;
+            e->version = index >= 0 ? mem.jitVersion[index] : 0;
+        }
+        else { e->code = nullptr; e->count = 0; e->maxCost = 0; e->page = page; e->pageIndex = -1; }
     }
     else compileCalls(cpu, addr, e);
     (void)gen;
@@ -409,13 +556,16 @@ Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr) {
     return e;
 }
 
-void Jit::execute(Interpreter *cpu, Entry *e, uint32_t budget) {
+bool Jit::execute(Interpreter *cpu, Entry *e, uint32_t budget) {
     // Copy the guest state in, run the block, copy it out and refill the pipeline at the next instruction
     JitCtx &c = ctx[cpu->arm7];
     // Only the registers the block names are copied (the others keep their values on both sides)
     for (uint32_t m = e->regMask; m; m &= m - 1) { int i = __builtin_ctz(m); c.r[i] = *cpu->registers[i]; }
     c.flags = cpu->cpsr & 0xF0000000;
     c.budget = budget;
+    c.slow = 0;
+    c.readMap = cpu->core->memory.readMap9A;
+    c.writeMap = cpu->core->memory.writeMap9A;
     typedef void (*BlockFn)(JitCtx *);
     ((BlockFn)(void *)e->code)(&c);
     for (uint32_t m = e->regMask; m; m &= m - 1) { int i = __builtin_ctz(m); *cpu->registers[i] = c.r[i]; }
@@ -438,6 +588,8 @@ void Jit::execute(Interpreter *cpu, Entry *e, uint32_t budget) {
         *cpu->registers[15] = c.next;
         cpu->flushPipeline();
     }
+    if (c.slow) stats.slowExits++;
+    return c.slow;
 }
 
 int Jit::run(Interpreter *cpu, uint32_t addr) {
@@ -460,8 +612,8 @@ int Jit::run(Interpreter *cpu, uint32_t addr) {
     uint32_t limit = std::min<uint32_t>(cpu->sliceTarget, cpu->core->events[0].cycles);
     if (limit <= cpu->cycles || ((limit - cpu->cycles) >> cpu->sliceShift) < e->maxCost) { stats.noBudget++; return RUN_REST; }
     stats.runs++;
-    execute(cpu, e, (limit - cpu->cycles) >> cpu->sliceShift);
-    return RUN_DONE;
+    // A block that left before a load or store hands that instruction to the interpreter
+    return execute(cpu, e, (limit - cpu->cycles) >> cpu->sliceShift) ? RUN_STEP : RUN_DONE;
 }
 
 int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
@@ -479,7 +631,10 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         }
     };
     const uint32_t A = 0x02100000;   // main RAM: the address of the tested instruction
-    int fails = 0, done = 0, skipped = 0, kinds[5] = {};
+    int fails = 0, done = 0, skipped = 0, kinds[7] = {};
+    Memory &mem = cpu->core->memory;
+    const uint32_t W = 0x02180400, WN = 0x800;   // data window for loads and stores (own page range)
+    static uint8_t before[0x800], afterI[0x800];
     uint32_t saveRegs[16], saveCpsr = cpu->cpsr, saveCycles = cpu->cycles;
     for (int i = 0; i < 16; i++) saveRegs[i] = *cpu->registers[i];
     uint32_t oldTarget = cpu->sliceTarget, oldGlobal = cpu->core->globalCycles; int oldShift = cpu->sliceShift;
@@ -490,7 +645,7 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         // Instruction
         uint32_t cond = (rnd() & 1) ? AL : rnd() % 15, op;
         int r[5]; for (int i = 0; i < 5; i++) r[i] = rnd() % 15;
-        switch (rnd() % 8) {
+        switch (rnd() % 12) {
             case 0: case 1: case 2: case 3: { // data processing
                 uint32_t opc = rnd() & 0xF, s = (opc >= 8 && opc <= 11) ? 1 : (rnd() & 1), form = rnd() % 3, op2;
                 if (form == 0) op2 = rnd() & 0xFFF;                                             // immediate (I set below)
@@ -505,9 +660,22 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
             case 5: case 6: // long multiplies
                 op = (cond << 28) | 0x00800090 | ((rnd() & 7) << 20) | (r[0] << 16) | (r[1] << 12) | (r[2] << 8) | r[3];
                 break;
-            default: // B, BL with a small offset
+            case 7: // B, BL with a small offset
                 op = (cond << 28) | 0x0A000000 | ((rnd() & 1) << 24) | ((rnd() % 0x4000 - 0x2000) & 0xFFFFFF);
                 break;
+            case 8: case 9: case 10: { // LDR, STR, LDRB, STRB: immediate up to 0x3FF or register with LSL #0-2
+                bool reg = rnd() & 1;
+                uint32_t off = reg ? (((rnd() % 3) << 7) | r[2]) : (rnd() & 0x3FF);
+                op = (cond << 28) | 0x04000000 | (reg << 25) | ((rnd() & 0x1F) << 20) | (r[1] << 16) | (r[0] << 12) | off;
+                break;
+            }
+            default: { // LDRH, STRH, LDRSB, LDRSH
+                bool load = rnd() & 1, imm = rnd() & 1;
+                uint32_t sh = load ? 1 + rnd() % 3 : 1, imm8 = rnd() & 0xFF;
+                op = (cond << 28) | 0x90 | (sh << 5) | ((rnd() & 1) << 24) | ((rnd() & 1) << 23) | (imm << 22) | ((rnd() & 1) << 21) |
+                     (load << 20) | (r[1] << 16) | (r[0] << 12) | (imm ? (((imm8 >> 4) << 8) | (imm8 & 0xF)) : r[2]);
+                break;
+            }
         }
         int cost, kind = classify(op, cost);
         if (!kind) { skipped++; continue; }
@@ -516,6 +684,19 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         uint32_t regs[15];
         for (int i = 0; i < 15; i++) regs[i] = val();
         uint32_t flags = rnd() & 0xF0000000;
+        bool ls = kind == K_LS || kind == K_LSH, protect = false;
+        if (ls) {
+            int rn = (op >> 16) & 0xF, rm = op & 0xF;
+            bool regOff = (kind == K_LS) ? (op & BIT(25)) : !(op & BIT(22));
+            if (regOff && rm == rn) { skipped++; continue; }
+            // Mostly the data window; one in eight an unmapped address (the slow exit); stores sometimes into a protected page
+            regs[rn] = (rnd() % 8) ? W + 0x400 + (rnd() % 0x200) - 0x100 : 0x08000000 + (rnd() & 0xFF);
+            if (regOff) regs[rm] = (rnd() % 129) - 64;
+            protect = !(op & BIT(20)) && !(rnd() % 4);
+            for (uint32_t k = 0; k < WN; k += 4) mem.write<uint32_t>(false, W + k, rnd());
+            for (uint32_t k = 0; k < WN; k++) before[k] = mem.read<uint8_t>(false, W + k);
+        }
+        uint8_t *wpage = mem.readMap9A[(W + 0x400) >> 12];
 
         // Interpreter
         for (int i = 0; i < 15; i++) *cpu->registers[i] = regs[i];
@@ -524,7 +705,9 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         cpu->flushPipeline();                 // R15 = A + 4, pipeline and fetch pointer valid
         cpu->pipeline[0] = op;
         cpu->cycles = 0;
+        if (protect) mem.jitProtect(mem.jitPageIndex(wpage), wpage);
         Interpreter::jitStep(cpu, 0);
+        if (ls) for (uint32_t k = 0; k < WN; k++) { afterI[k] = mem.read<uint8_t>(false, W + k); mem.write<uint8_t>(false, W + k, before[k]); }
         uint32_t iRegs[16], iCpsr = cpu->cpsr, iCost = cpu->cycles, iPipe[2] = { cpu->pipeline[0], cpu->pipeline[1] };
         for (int i = 0; i < 16; i++) iRegs[i] = *cpu->registers[i];
 
@@ -536,17 +719,21 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         cpu->cycles = 0;
         Entry ent;
         translate(&op, 1, A, &ent);
-        execute(cpu, &ent, 0);
+        if (protect) mem.jitProtect(mem.jitPageIndex(wpage), wpage);
+        if (execute(cpu, &ent, 0)) { cpu->pipeline[0] = op; Interpreter::jitStep(cpu, 0); }   // the slow-exit path (the tested word is not in memory)
         uint32_t jRegs[16], jCpsr = cpu->cpsr, jCost = cpu->cycles, jPipe[2] = { cpu->pipeline[0], cpu->pipeline[1] };
         for (int i = 0; i < 16; i++) jRegs[i] = *cpu->registers[i];
 
         bool ok = iCpsr == jCpsr && iCost == jCost && iPipe[0] == jPipe[0] && iPipe[1] == jPipe[1];
         for (int i = 0; i < 16; i++) ok &= iRegs[i] == jRegs[i];
+        int memDiff = -1;
+        if (ls) for (uint32_t k = 0; k < WN; k++) if (afterI[k] != mem.read<uint8_t>(false, W + k)) { memDiff = k; ok = false; break; }
         if (!ok) {
             if (fails < 12 && log) {
                 fprintf(log, "jit selftest mismatch: op %08x flags %08x | interp cpsr %08x cost %u | jit cpsr %08x cost %u\n", op, flags, iCpsr, iCost, jCpsr, jCost);
                 for (int i = 0; i < 16; i++)
                     if (iRegs[i] != jRegs[i]) fprintf(log, "  r%d: in %08x interp %08x jit %08x\n", i, i < 15 ? regs[i] : A, iRegs[i], jRegs[i]);
+                if (memDiff >= 0) fprintf(log, "  memory differs at %08x\n", (unsigned)(W + memDiff));
             }
             fails++;
         }
@@ -561,8 +748,8 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
     cpu->core->globalCycles = oldGlobal;
     *cpu->registers[15] = saveRegs[15] - 4;
     cpu->flushPipeline();
-    if (log) fprintf(log, "jit selftest: %d cases (dp %d mul %d mull %d branch %d), %d skipped, %d mismatches, mutation %d\n",
-                     done, kinds[K_DP], kinds[K_MUL], kinds[K_MULL], kinds[K_B], skipped, fails, mutation);
+    if (log) fprintf(log, "jit selftest: %d cases (dp %d mul %d mull %d branch %d ls %d lsh %d), %d skipped, %d mismatches, mutation %d\n",
+                     done, kinds[K_DP], kinds[K_MUL], kinds[K_MULL], kinds[K_B], kinds[K_LS], kinds[K_LSH], skipped, fails, mutation);
     return fails;
 }
 

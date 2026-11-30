@@ -359,10 +359,11 @@ int main() {
                 if (Prof::sliceTimer)
                     logf("slice ms per second: arm9 %.1f arm7 %.1f (%llu and %llu slices) | jit units per second of arm9 slice time: %.1f M\n", sliceMs9, sliceMs7,
                          (unsigned long long)Prof::counts[P_SLICE9], (unsigned long long)Prof::counts[P_SLICE7], sliceMs9 > 0 ? js.units / (sliceMs9 * 1000.0) : 0.0);
-                logf("jit per second: compiled %lu replaced %lu runs %lu units %lu noBudget %lu interp %lu | total flushes %lu failed %lu\n",
+                logf("jit per second: compiled %lu replaced %lu runs %lu units %lu noBudget %lu interp %lu slow %lu stale %lu | total flushes %lu failed %lu interpOnlyPages %lu unprotects %lu protected %lu\n",
                      (unsigned long)js.compiled, (unsigned long)js.replaced, (unsigned long)js.runs, (unsigned long)js.units, (unsigned long)js.noBudget,
-                     (unsigned long)js.interp, (unsigned long)js.flushes, (unsigned long)js.failed);
-                js.compiled = js.replaced = js.runs = js.steps = js.exits = js.units = js.noBudget = js.interp = 0;
+                     (unsigned long)js.interp, (unsigned long)js.slowExits, (unsigned long)js.invalidated, (unsigned long)js.flushes, (unsigned long)js.failed,
+                     (unsigned long)js.interpOnlyPages, (unsigned long)core->memory.jitUnprotects, (unsigned long)core->memory.jitProtCount);
+                js.compiled = js.replaced = js.runs = js.steps = js.exits = js.units = js.noBudget = js.interp = js.slowExits = js.invalidated = 0;
             }
             for (int pi = 0; pi < P_MAX; pi++) { Prof::ticks[pi] = 0; Prof::counts[pi] = 0; }
             frames = 0; newFrames = 0; updTop = 0; updBot = 0;
