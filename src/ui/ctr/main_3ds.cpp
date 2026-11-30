@@ -229,7 +229,10 @@ int main() {
     if (g_p3dProbe == 2) picaStandaloneProbe(g_log, "before core");
     Settings::directBoot = 1;
     Settings::fpsLimiter = 0;
-    Settings::threaded2D = g_thread2D;   // options.txt thread2d=1: the 2D scanlines on core 2 (New 3DS)
+    // options.txt thread2d=1: the 2D scanlines on core 2 (New 3DS). thread2d=2 adds an engine B worker on core 1 (80 % of the system
+    // core): measured slower on the console (SM64DS 11.5 against 13.5 fps; 3D 18 against 10.7 ms), kept for experiments only
+    Settings::threaded2D = g_thread2D;
+    if (g_thread2D == 2) logf("core 1 for the app: %s\n", R_SUCCEEDED(APT_SetAppCpuTimeLimit(80)) ? "80 %" : "refused");
     Settings::threaded3D = 0;
     Settings::emulateAudio = 0;
     Settings::highRes3D = 0;

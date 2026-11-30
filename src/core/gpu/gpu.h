@@ -75,6 +75,8 @@ private:
     std::atomic<bool> running;
     std::atomic<int> drawing;
     void *thread = nullptr;               // 2D worker: std::thread on the PC, a libctru thread on core 2 of a New 3DS
+    void *threadB = nullptr;              // optional second worker for engine B (Settings::threaded2D == 2; core 1 on the 3DS)
+    std::atomic<int> drawingB;            // engine B: 0 idle, 1 requested, 2 the worker draws, 3 the emulation thread took it over
 
     int frames = 0;
     bool gbaBlock = true;
@@ -92,4 +94,5 @@ private:
 
     void drawGbaThreaded();
     void drawThreaded();
+    void drawThreadedB();
 };

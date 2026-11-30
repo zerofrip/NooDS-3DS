@@ -33,13 +33,15 @@ namespace {
 #endif
 }
 
-static void *startWorker(Gpu *gpu, void (Gpu::*fn)()) {
+static void *startWorker(Gpu *gpu, void (Gpu::*fn)(), bool second = false) {
 #ifdef __3DS__
-    static WorkerArg arg;
+    static WorkerArg args[2];
+    WorkerArg &arg = args[second];
     arg = { gpu, fn };
-    if (Settings::thread2DCore < 0) return nullptr;
-    Thread t = threadCreate(workerEntry, &arg, 32 * 1024, 0x2F, Settings::thread2DCore, false);
-    if (!t) Settings::thread2DCore = -1;   // core unavailable: draw on the main thread from now on
+    int &core = second ? Settings::thread2DCoreB : Settings::thread2DCore;
+    if (core < 0) return nullptr;
+    Thread t = threadCreate(workerEntry, &arg, 32 * 1024, 0x2F, core, false);
+    if (!t) core = -1;   // core unavailable: draw on the main thread from now on
     return t;
 #else
     return new std::thread(fn, gpu);
@@ -61,6 +63,7 @@ Gpu::Gpu(Core *core): core(core) {
     ready.store(false);
     running.store(false);
     drawing.store(0);
+    drawingB.store(0);
 }
 
 Gpu::~Gpu() {
@@ -69,6 +72,7 @@ Gpu::~Gpu() {
         running.store(false);
         joinWorker(thread);
     }
+    if (threadB) joinWorker(threadB);
 
     // Clean up any queued framebuffers
     while (!framebuffers.empty()) {
@@ -375,7 +379,21 @@ void Gpu::gbaScanline308() {
 
 void Gpu::scanline256() {
     if (vCount < 192) {
-        if (thread) {
+        if (thread && threadB) {
+            PROF_SCOPE(P_2D_WAIT);   // the emulation waiting for (or helping) the 2D threads
+            // Engine B: take it over if its worker has not started the line, else wait for it
+            int expected = 1;
+            if (drawingB.compare_exchange_strong(expected, 3)) {
+                core->gpu2D[1].drawScanline(vCount);
+                drawingB.store(0);
+            }
+            while (drawingB.load() != 0)
+                std::this_thread::yield();
+            // Engine A: wait for its worker (it draws only engine A when the second worker exists)
+            while (drawing.load() != 0)
+                std::this_thread::yield();
+        }
+        else if (thread) {
             PROF_SCOPE(P_2D_WAIT);   // the emulation waiting for (or helping) the 2D thread
             // Make sure the thread has started before changing the state
             while (drawing.load() == 1)
@@ -518,11 +536,15 @@ void Gpu::scanline355() {
     // Move to the next scanline
     switch (++vCount) {
     case 192: // End of visible scanlines
-        // Stop the thread now that the frame has been drawn
+        // Stop the threads now that the frame has been drawn
         if (thread) {
             running.store(false);
             joinWorker(thread);
             thread = nullptr;
+        }
+        if (threadB) {
+            joinWorker(threadB);
+            threadB = nullptr;
         }
 
         for (int i = 0; i < 2; i++) {
@@ -615,6 +637,7 @@ void Gpu::scanline355() {
         if (Settings::threaded2D && frames == 0 && !thread) {
             running.store(true);
             thread = startWorker(this, &Gpu::drawThreaded);
+            if (thread && Settings::threaded2D == 2) threadB = startWorker(this, &Gpu::drawThreadedB, true);
         }
         break;
     }
@@ -626,6 +649,8 @@ void Gpu::scanline355() {
     // Signal that the next scanline should start drawing
     if (vCount < 192 && thread)
         drawing.store(1);
+    if (vCount < 192 && threadB)
+        drawingB.store(1);
 
     for (int i = 0; i < 2; i++) {
         // Check if the current scanline matches the V-counter
@@ -677,6 +702,7 @@ void Gpu::drawThreaded() {
         // Draw engine A's scanline
         drawing.store(2);
         core->gpu2D[0].drawScanline(vCount);
+        if (threadB) { drawing.store(0); continue; }   // engine B has its own worker
 
         // Draw engine B's scanline if it hasn't started yet
         if (drawing.exchange(3) == 2)
@@ -684,6 +710,18 @@ void Gpu::drawThreaded() {
 
         // Signal that the scanlines are finished
         drawing.store(0);
+    }
+}
+
+void Gpu::drawThreadedB() {
+    // Second worker: engine B's scanline, unless the emulation thread took it over (compare-exchange 1 -> 2)
+    while (running.load()) {
+        int expected = 1;
+        if (drawingB.compare_exchange_strong(expected, 2)) {
+            core->gpu2D[1].drawScanline(vCount);
+            drawingB.store(0);
+        }
+        else std::this_thread::yield();
     }
 }
 
