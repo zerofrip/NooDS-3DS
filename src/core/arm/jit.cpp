@@ -69,6 +69,7 @@ bool Jit::init() {
         R_SUCCEEDED(svcControlProcessMemory(dup, (u32)buffer, 0, BUFFER_BYTES, MEMOP_PROT, MEMPERM_READ | MEMPERM_WRITE | MEMPERM_EXECUTE)))
         ready = true;
     if (dup) svcCloseHandle(dup);
+    if (ready) invalidateIcache();   // the buffer's addresses may still have lines of earlier code in the instruction cache
 #else
     buffer = (uint32_t *)malloc(BUFFER_BYTES);
     ready = buffer != nullptr;
@@ -151,6 +152,11 @@ Jit::Entry *Jit::compile(Interpreter *cpu, uint32_t addr, Entry *slot) {
         *p++ = POP_R4_R6_PC;
 #ifdef __3DS__
         svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)code, words * 4);
+        // Console crash (2026-11-30, undefined instruction at the second word of the second block): blocks share 32-byte
+        // cache lines and the CPU fetches ahead past the end of a block, so a line can be cached before the next block is
+        // written into it. G1 kept its slots 1 KB apart and did not see this. The whole instruction cache is therefore
+        // invalidated after every new block (about 12 us; compiles are rare after start-up).
+        invalidateIcache();
 #endif
     }
     else {

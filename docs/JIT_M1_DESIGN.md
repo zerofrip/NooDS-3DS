@@ -140,6 +140,9 @@ against it; the first difference prints the block address and the guest instruct
   flush + repeated `PROT`: FAIL (74,103 and 99,606 of 10^5 wrong); svc 0x93 on a user address: kernel data abort with an instruction-cache maintenance fault (FSR 0x804, FAR = block address), never used;
   svc 0x94 after every rewrite at one address: PASS (3 x 10^5, 0 wrong); fresh address per block in a 64-slot ring with svc 0x94 once per wrap: PASS (3 x 10^6, 0 wrong); the same ring without svc 0x94:
   FAIL (11,615 wrong), so the wrap invalidation is required. svc 0x94 costs 3,298 ticks (about 12 us) per call. Consequence: section 2.8 policy (fresh addresses, svc 0x94 per wrap); G1 passes.
+  Correction from the first JIT run on the console (M1a, 2026-11-30): with blocks packed back to back, the console stopped with an undefined-instruction exception at the second word of the second block.
+  Blocks share 32-byte cache lines and the CPU fetches past the end of a block, so a line can be cached before the next block is written into it (the G1 slots were 1 KB apart). Policy since then:
+  svc 0x94 after every newly written block and once after the buffer is set up (about 12 us per block; compiles are rare after start-up). With it, J(256) on the console equals B(256) on the PC for 600 frames of SM64DS.
 - G2 (map updates): count `updateMap9`, `updateMap7`, VRAMCNT and WRAMCNT writes per frame on SM64DS and NSMB for frames 1..600. Pass: at most 50 per frame on average; otherwise the generation-counter design of 2.7 replaces the whole flush.
 
 | step | content | exit criterion |
@@ -151,6 +154,10 @@ core (`input=0` in `sdmc:/noods/options.txt`); with input passed, a touch on the
 The RTC can be fixed with `rtc=<unix time>` (`RTC=` in the PC bench); two fixed times one hour apart gave equal traces. Azahar with the same 3DSX equals the PC trace for 366 frames.
 G0 (SM64DS start and title, console): 2D 4.8 to 21.8 ms, SPU 0.4 ms, 3D and GX below 0.1 ms per frame, against 105 to 130 ms per frame in the core: the CPUs dominate, G0 passes; 2D (up to 22 ms) must be
 reduced later for 20 fps. G2: at most 62 `updateMap9` and 30 `updateMap7` calls per second at 6 to 8 frames per second (about 10 per frame), below the 50 per frame threshold: G2 passes.
+M1a scaffolding (FACT, 2026-11-30): `src/core/arm/jit.cpp` (8 MB code buffer, two-way block cache of 2 x 16384 entries per CPU with Fibonacci hashing, dispatcher in `runSlice` for `Settings::jit = 2`, counters). Every
+instruction of an M1a block calls `Interpreter::jitStep` (the slice-loop body); a block ends after 64 instructions, at the page end or after the first instruction that may change the control flow. T-J: J(Q) equals
+B(Q) for 600 frames of SM64DS and NSMB at Q = 1 and Q = 256 on the PC (portable form), for 337 (Q = 1) and 356 (Q = 256) frames in Azahar (generated code) and for 600 frames at Q = 256 on the console.
+Console speed of this form: 5.7 frames per second at the SM64DS title (core 160 ms per frame), slower than the interpreter (105 to 130 ms) as expected for call-only blocks. M1a is complete.
 | M1b | M1b classes of 2.2, cost table, entry/exit, flag rules | 3.1 passes with the mutation check; on `busyrom.nds` (ARM9 loop; the libnds ARM7 idles in `swiWaitForVBlank`) JIT code executes at least 100 M units per second of `runSlice` time (`jitUnits` / ticks, 3x the 33.5 M needed) |
 | M1c | M1c classes, inline map check, stub and exit protocol, protection, aliases, invalidation, audit | 3.4 passes; T-J for `helloworld` and the libnds 3D example for frames 1..600 in Azahar; audit list committed |
 | M1d | M1d classes | T-J for SM64DS and NSMB frames 1..600 in Azahar; console frame CRCs equal B(256); fps of SM64DS reported (ARM7 still interpreted) |
