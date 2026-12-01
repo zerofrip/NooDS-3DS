@@ -181,5 +181,7 @@ bool SaveStates::readState(FILE *file) {
     core->timers[0].loadState(file); t();
     core->timers[1].loadState(file); t();
     core->wifi.loadState(file); t();
+    core->memory.resetShadowB();   // engine B skip: draw every line again
+    core->gpu2D[1].markChanged(true);   // ahead: the internal points are not saved, the framebuffer is from before
     return true;
 }

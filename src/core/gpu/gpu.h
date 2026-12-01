@@ -42,7 +42,9 @@ public:
     // Native composited frame (256 x 384, RGB8), per pixel 1 where the composited pixel came from the 3D layer, the backend id of the 3D
     // image and the screen it belongs to (true: top). Returns false when no frame is queued.
     // texOrder (optional): the same pixels byte-swapped (0xRRGGBBAA words, the PICA RGBA8 texel order) for a GPU upload
-    bool getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *top3D, uint32_t *texOrder = nullptr);
+    // changed (optional): bit 0 top, bit 1 bottom screen differs from the previous call's; an unchanged half is not converted again,
+    // so the caller must keep rgb8, mask3D and texOrder between calls
+    bool getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *top3D, uint32_t *texOrder = nullptr, int *changed = nullptr);
     void invalidate3D() { dirty3D |= BIT(0); }
 
     void gbaScanline240();
@@ -86,6 +88,11 @@ private:
 
     uint16_t dispStat[2] = {};
     uint16_t vCount = 0;
+
+public:
+    uint32_t lineCount = 0;   // scanlines since start (NDS), for the engine B skip (Settings::skipStatic2D); not saved
+
+private:
     uint32_t dispCapCnt = 0;
     uint16_t powCnt1 = 0;
 

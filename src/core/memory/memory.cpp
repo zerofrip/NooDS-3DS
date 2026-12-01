@@ -267,15 +267,19 @@ void Memory::updateMap9(uint32_t start, uint32_t end, bool tcm) {
 
         case 0x6000000: { // VRAM
             VramMapping *mapping;
+            bool engB = false;
             switch (address & 0xFFE00000) {
                 case 0x6000000: mapping = &engABg[(address & 0x7FFFF) >> 14]; break;
-                case 0x6200000: mapping = &engBBg[(address & 0x1FFFF) >> 14]; break;
+                case 0x6200000: mapping = &engBBg[(address & 0x1FFFF) >> 14]; engB = true; break;
                 case 0x6400000: mapping = &engAObj[(address & 0x3FFFF) >> 14]; break;
-                case 0x6600000: mapping = &engBObj[(address & 0x1FFFF) >> 14]; break;
+                case 0x6600000: mapping = &engBObj[(address & 0x1FFFF) >> 14]; engB = true; break;
                 default: mapping = &lcdc[(address & 0xFFFFF) >> 14]; break;
             }
-            if (mapping->count == 1)
-                read = write = &mapping->mappings[0][address & 0x3FFF];
+            if (mapping->count == 1) {
+                read = &mapping->mappings[0][address & 0x3FFF];
+                // Engine B skip: its VRAM is written through writeFallback, which sees every change
+                write = (engB && Settings::skipStatic2D) ? nullptr : read;
+            }
             break;
         }
 
@@ -832,24 +836,30 @@ template <typename T> void Memory::writeFallback(bool arm7, uint32_t address, T 
 
         case 0x5000000: // Palettes
             data = &palette[address & 0x7FF];
+            if (Settings::skipStatic2D && (address & 0x400) && memcmp(data, &value, sizeof(T))) core->gpu2D[1].markChanged();
             break;
 
         case 0x6000000: { // VRAM
             VramMapping *mapping;
+            bool engB = false;
             switch (address & 0xFFE00000) {
                 case 0x6000000: mapping = &engABg[(address & 0x7FFFF) >> 14]; break;
-                case 0x6200000: mapping = &engBBg[(address & 0x1FFFF) >> 14]; break;
+                case 0x6200000: mapping = &engBBg[(address & 0x1FFFF) >> 14]; engB = true; break;
                 case 0x6400000: mapping = &engAObj[(address & 0x3FFFF) >> 14]; break;
-                case 0x6600000: mapping = &engBObj[(address & 0x1FFFF) >> 14]; break;
+                case 0x6600000: mapping = &engBObj[(address & 0x1FFFF) >> 14]; engB = true; break;
                 default: mapping = &lcdc[(address & 0xFFFFF) >> 14]; break;
             }
             if (mapping->count == 0) break;
+            // Engine B skip: a write that changes its VRAM (with overlapping banks: any write) marks engine B changed
+            if (engB && Settings::skipStatic2D && (mapping->count != 1 || memcmp(&mapping->mappings[0][address & 0x3FFF], &value, sizeof(T))))
+                core->gpu2D[1].markChanged();
             mapping->write<T>(address & 0x3FFF, value);
             return;
         }
 
         case 0x7000000: // OAM
             data = &oam[address & 0x7FF];
+            if (Settings::skipStatic2D && (address & 0x400) && memcmp(data, &value, sizeof(T))) core->gpu2D[1].markChanged();
             break;
 
         case 0xA000000: // GBA SRAM
@@ -1455,7 +1465,28 @@ template <typename T> T Memory::ioReadGba(uint32_t address) {
     return value;
 }
 
+void Memory::noteIoB(uint32_t address, uint32_t size, uint32_t value) {
+    // Engine B skip: a write that changes an engine B register, VRAMCNT or POWCNT1 byte marks engine B changed, ahead (window flags and
+    // the OBJ window bit kept in the framebuffer carry over into the next frame, also from V-blank writes); the affine reference points
+    // (BG2X/Y, BG3X/Y) and WIN0H/WIN1H (swapped when X1 > X2) are left to Gpu2D::writeBgX/Y and writeWinH, which compare the state
+    for (uint32_t i = 0; i < size; i++) {
+        uint32_t a = address + i, idx;
+        if ((a & ~0x7F) == 0x4001000) idx = a & 0x7F;
+        else if (a >= 0x4000240 && a <= 0x4000249) idx = 0x80 + (a - 0x4000240);
+        else if (a == 0x4000304 || a == 0x4000305) idx = 0x8A + (a - 0x4000304);
+        else continue;
+        uint8_t v = value >> (i * 8);
+        if (idx < 0x80 && ((idx >= 0x28 && idx < 0x30) || (idx >= 0x38 && idx < 0x44))) continue;
+        if (!shadowBValid[idx] || shadowB[idx] != v) {
+            shadowB[idx] = v;
+            shadowBValid[idx] = true;
+            core->gpu2D[1].markChanged(true);
+        }
+    }
+}
+
 template <typename T> void Memory::ioWrite9(uint32_t address, T value) {
+    if (Settings::skipStatic2D && !core->gbaMode) noteIoB(address, sizeof(T), value);
     // Write a value to one or more ARM9 I/O registers
     for (uint32_t i = 0; i < sizeof(T);) {
         uint32_t base = address + i, size;

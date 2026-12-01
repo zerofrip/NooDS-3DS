@@ -240,6 +240,65 @@ linear buffer and the copy for the merge about 0.9 ms each), but only about 1 ms
 and `finishFrame` at scanline 0, so the emulation waits about 5.5 ms per 3D frame. Not yet changed (it needs a design): an earlier
 submission with the inputs checked at scanline 215, or one frame of 3D latency.
 
+## 12b. Speed: unchanged engine B scanlines and unchanged screens (2026-12-02, revision 2)
+Measured first (SM64DS gameplay state, `taskprof=1`): the 2D thread needed 17.3 ms per frame, about two thirds of it for engine B (the
+bottom-screen map, unchanged for seconds), and the emulation waited 8.8 ms per loop for it at the H-blank synchronisation; the frontend's
+`getFrameNative` took 7.6 ms per loop (both screens converted RGB6 -> RGB8, the 3D mask and the byte-swapped upload copy, every frame);
+the CPUs execute only about 90,000 (ARM9) and 26,000 (ARM7) instructions per frame there (PC histogram), so instruction interpretation is
+not where the time goes.
+
+A. Engine B scanline skip (`Settings::skipStatic2D`; on in the 3DS frontend, option `skip2d=0` turns it off; off in the desktop builds).
+- Inputs of an engine B scanline: its registers 0x4001000-0x400107F, VRAMCNT (bank assignment, extended palettes), POWCNT1, the contents
+  of the VRAM banks mapped to engine B BG and OBJ (0x6200000, 0x6600000), palette 0x5000400-0x50007FF, OAM 0x7000400-0x70007FF, the line
+  number, and state carried from line to line within a frame: the affine internal reference points (reloaded from BGxX/Y at the end of
+  scanline 262, advanced once per drawn affine/extended/large BG line, reloaded by a BGxX/Y write), the window line flags (they carry over
+  the frame boundary for a wrapped WINxV), and the OBJ window bit (bit 24) read from the engine's own framebuffer line, which display mode
+  0 fills with 0xFFFFFFFF. Nothing else is read (no 3D, no capture into engine B). Precondition: every frame is drawn (`frameskip` 0; with
+  frame skipping nothing is skipped).
+- Change stamp: `Gpu::lineCount` counts scanlines; `Gpu2D::lastChange` (engine B) is the stamp of the last change, never moved back. An
+  ordinary change sets it to the current line; a change that also makes the next frame's lines differ from this frame's is stamped 263
+  lines ahead. Changes:
+  - ARM9 writes (CPU, DMA, JIT stores) that change bytes of palette B or OAM B (compared before writing in `writeFallback`), or of a VRAM
+    page mapped to engine B (these pages get no write pointer in the ARM9 maps while the skip is on, so every write reaches
+    `writeFallback`; a page with overlapping banks counts on every write): ordinary.
+  - I/O writes that change a byte of the engine B registers, VRAMCNT or POWCNT1 (a shadow of the last written byte, invalidated on state
+    load): ahead, also in V-blank (window flags and the OBJ window bit carry over into the next frame; in the visible lines the affine
+    trajectory of the rest of the frame differs from the next frame's). Two cases compare the stored state instead of the byte:
+    BGxX/Y (`Gpu2D::writeBgX/Y`: a write that changes the register, or in the visible lines the internal point, marks ahead when visible;
+    in V-blank an unchanged register leaves the next frame unchanged because the internal point is reloaded before line 0) and
+    WIN0H/WIN1H (`Gpu2D::writeWinH` swaps X1/X2 when X1 > X2, so a same-value byte write can change the window: a change of X1, X2 or
+    the flip flag marks ahead).
+  - State load: ahead (the internal points are not in the state, and the framebuffer lines are from before the load), and the shadows are
+    invalidated.
+- Skip rule: engine B's line L is drawn at line counter G; it is skipped iff `(int32)(G - lastChange) > 263`, i.e. no change since the
+  previous drawing of line L at G - 263 (a stamp ahead is in the future until the next frame has been drawn). A skipped line keeps the
+  engine framebuffer's line (the previous drawing) and advances the affine internal points exactly as the BG functions would (BG3 in
+  modes 1-5, BG2 in modes 2, 4, 5, 6, when enabled in DISPCNT_B).
+- Threads: on the 3DS the 2D thread decides when it draws the line; a write in the same line races with the drawing as before (NooDS's
+  threaded 2D already draws the line concurrently with the CPU's dots 0..255).
+B. Unchanged screens (`Gpu::getFrameNative`, frontend): the raw frame of each screen is kept; a screen whose raw frame equals the previous
+one keeps its converted pixels, 3D mask and upload copy (the frontend keeps those arrays), and the frontend skips its hash, cache flush and
+texture transfer. The conversion uses a table of `c * 255 / 63` (64 values) instead of three divisions per pixel.
+
+Verification: PC frame traces (screen CRCs and CPU state per frame, fixed RTC) with the skip off and on equal to the previous commit for six
+ROMs and three game states (600 frames each); `tools/skiptests` (engine B: text BG, affine bitmap BG, a sprite; per 120 frames a palette
+change at line 96, a tile word at line 50, a raster scroll written every 8 lines for five frames, a same-value BG3X write at line 100, a
+sprite move, a bank switched to LCDC and written, a rotation change and back, a sprite tile at line 150, plus same-value writes every
+frame): traces with the skip off and on equal for 600 frames, 73 % of engine B lines skipped (revision 2 test ROM); every event changes
+the bottom-screen CRC.
+The first version (no ahead stamp) failed this test after a BG3X write during the visible lines (the next frame's affine trajectory
+differed without a further write). Added after review 1: a wrapped WIN0V changed in V-blank and back, engine B display mode 0 and back with
+the OBJ window on (an OBJ-window sprite, WINOUT's OBJ byte differing from the outside byte), same-value 8-bit writes to a wrapped WIN0H's
+X2 and X1 bytes, and a state saved during the visible lines (frame 64, line 100, `SAVEMID` in the bench) loaded with the skip off and on:
+all equal (600 frames each). Mutations detected: V-blank register changes stamped ordinary (traces differ from frame 14, the WIN0V event)
+and `writeWinH` without its comparison (from frame 118). Console (revision 2 build): the SM64DS state's frame trace equals the PC's for the bottom screen in all 565 frames; the revision 1 build's
+console trace equalled the previous commit's for both screens in all 525 common frames.
+| Step (SM64DS gameplay state, no profiling) | Loops per second |
+|---|---|
+| Before (section 12a) | 13.9 |
+| A: engine B skip (192 of 192 lines skipped per frame; 2D thread 17.3 -> 6.1 ms per frame, wait 8.8 -> 4.2 ms) | 14.2 |
+| B: unchanged screens not converted, hashed or uploaded; conversion table | 15.4 |
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
@@ -258,6 +317,9 @@ Section 17 (M3c edge marking), Fable reviews: revision 1 FAIL (7: dropping the e
 ID 0 hides the clear fill / border / strip, no perspective scene, E0's stencil op unspecified, missing deviations (wireframe, DE8, depth-equal
 depth), section 12's VRAM-target finding), revision 2 FAIL (3: the code changed during the review, the T13 rule could not fail, no status),
 revision 3 PASS (non-blocking notes applied afterwards: no pass without owner batches, `edgeInit` cleanup, text; T11-T14 re-run unchanged).
+Section 12b (engine B skip, unchanged screens), Fable reviews: revision 1 FAIL (5: V-blank register changes carry window flags and the
+OBJ window bit into the next frame, state load stamped ordinary, WINxH same-value byte writes undo a swap, frameskip, tests lacking these
+cases), revision 2 FAIL (3: stale figures in 12b, two comments), revision 3 PASS.
 
 ## 14. M3c addendum A: shadow polygons (2026-12-01)
 Reference semantics (the software renderer, `gpu_3d_renderer.cpp`, mask group tracking and the shadow pixel tests in `drawPolygon`):

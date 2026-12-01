@@ -163,6 +163,13 @@ private:
     template <typename T> T ioRead7(uint32_t address);
     template <typename T> T ioReadGba(uint32_t address);
     template <typename T> void ioWrite9(uint32_t address, T value);
+    // Engine B skip (Settings::skipStatic2D): last written bytes of its registers (0x4001000-0x400107F), VRAMCNT and POWCNT1
+    uint8_t shadowB[0x90] = {};
+    bool shadowBValid[0x90] = {};
+    void noteIoB(uint32_t address, uint32_t size, uint32_t value);
+public:
+    void resetShadowB() { memset(shadowBValid, 0, sizeof(shadowBValid)); }
+private:
     template <typename T> void ioWrite7(uint32_t address, T value);
     template <typename T> void ioWriteGba(uint32_t address, T value);
 };

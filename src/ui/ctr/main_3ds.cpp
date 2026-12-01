@@ -81,6 +81,7 @@ static int g_view = 0;
 static int g_loadState = 0;
 static char g_statePath[320] = "/noods/states/unknown.state";   // FS:USER path of the running game's state
 static int g_stateAt = 0;   // options.txt stateat=N: save the state as ZL does at displayed frame N (automated tests)
+static int g_skip2D = 1;    // options.txt skip2d=0: draw every engine B scanline (Settings::skipStatic2D)
 static int g_loadAt = 0;    // options.txt loadat=N: load the state as ZR does at displayed frame N (automated tests)
 static char g_note[32] = "";
 static uint64_t g_noteUntil = 0;
@@ -123,6 +124,7 @@ static void readOptions() {
         else if (sscanf(line, "sliceprof=%d", &v) == 1) { Prof::sliceTimer = v; if (v) Prof::enabled = true; }
         else if (sscanf(line, "taskprof=%d", &v) == 1) { Prof::taskTimer = v; if (v) Prof::enabled = true; }
         else if (sscanf(line, "prof=%d", &v) == 1) Prof::enabled = v;   // the 2D/3D/SPU/GX times of the per-second log
+        else if (sscanf(line, "skip2d=%d", &v) == 1) g_skip2D = v;   // engine B scanlines with unchanged inputs not redrawn (default on)
     }
     fclose(f);
 }
@@ -318,6 +320,7 @@ int main() {
     if (g_thread2D == 2) logf("core 1 for the app: %s\n", R_SUCCEEDED(APT_SetAppCpuTimeLimit(80)) ? "80 %" : "refused");
     Settings::threaded3D = 0;
     Settings::emulateAudio = 0;
+    Settings::skipStatic2D = g_skip2D;
     Settings::highRes3D = 0;
     Settings::renderer3D = 0;
     if (g_renderer3d) {
@@ -424,6 +427,8 @@ int main() {
     int frames = 0, shown = 0, totalFrames = 0, newFrames = 0, updTop = 0, updBot = 0;
     uint32_t lastTop = 0, lastBot = 0;
     uint64_t coreTicks = 0, uploadTicks = 0, drawTicks = 0, overlayTicks = 0, endTicks = 0;
+    uint64_t getFrameTicks = 0, runCoreCalls = 0;
+    int halvesChanged = 3;   // getFrameNative: bit 0 top, bit 1 bottom changed (the software 3D path converts both)
     char fpsText[64] = "";
 
     if (Prof::sliceTimer) {
@@ -499,23 +504,28 @@ int main() {
         bool gotFrame = false;
         for (int guard = 0; guard < 200000 && !gotFrame; guard++) {
             core->runCore();
-            gotFrame = Settings::renderer3D ? core->gpu.getFrameNative(frame, mask3D, &id3D, &top3D, g_gpuUpload ? frameLin : nullptr)
+            uint64_t tg = Prof::taskTimer ? svcGetSystemTick() : 0;   // taskprof=1: the frame fetch and the runCore calls
+            gotFrame = Settings::renderer3D ? core->gpu.getFrameNative(frame, mask3D, &id3D, &top3D, g_gpuUpload ? frameLin : nullptr, &halvesChanged)
                                             : core->gpu.getFrame(frame, false);
+            if (Prof::taskTimer) { getFrameTicks += svcGetSystemTick() - tg; runCoreCalls++; }
         }
         uint64_t tc1 = svcGetSystemTick();
         coreTicks += tc1 - tc0;
         if (gotFrame) {
             newFrames++;
-            uint32_t ht = quickHash(&frame[0]), hb = quickHash(&frame[256 * 192]);
-            if (ht != lastTop) { updTop++; lastTop = ht; }
-            if (hb != lastBot) { updBot++; lastBot = hb; }
+            if (!Settings::renderer3D) halvesChanged = 3;
+            // A screen whose raw frame equals the previous one (getFrameNative) keeps its hash, its converted pixels and its texture
+            if (halvesChanged & 1) { uint32_t ht = quickHash(&frame[0]); if (ht != lastTop) { updTop++; lastTop = ht; } }
+            if (halvesChanged & 2) { uint32_t hb = quickHash(&frame[256 * 192]); if (hb != lastBot) { updBot++; lastBot = hb; } }
             if (Settings::renderer3D && g_gpuUpload) {
                 // The transfer engine tiles the linear byte-swapped copy into the textures (rows 0..191 of 256 x 256)
-                GSPGPU_FlushDataCache(frameLin, 256 * 192 * 2 * 4);
-                for (int sc = 0; sc < 2; sc++)
+                for (int sc = 0; sc < 2; sc++) {
+                    if (!(halvesChanged & (1 << sc))) continue;
+                    GSPGPU_FlushDataCache(&frameLin[sc * 256 * 192], 256 * 192 * 4);
                     C3D_SyncDisplayTransfer(&frameLin[sc * 256 * 192], GX_BUFFER_DIM(256, 192), (u32 *)tex[sc].data, GX_BUFFER_DIM(256, 192),
                         GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
                         GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+                }
             }
             else {
                 uploadScreen(&tex[0], &frame[0]);
@@ -572,6 +582,8 @@ int main() {
                          (unsigned long)ps.edgeFrames, (unsigned long)ps.edgeDE1, (unsigned long)ps.edgeDE2, (unsigned long)ps.edgeDE3,
                          (unsigned long)ps.edgeDE4, (unsigned long)ps.edgeDE9, (unsigned long)ps.edgeDE10, (unsigned long)ps.edgeDE11);
                 logf("pica3d gpu ms per frame: %.2f\n", ps.gpuDrawMs / nf3);
+                logf("engine B lines skipped per loop: %.1f\n", Gpu2D::skippedLines / (double)frames);
+                Gpu2D::skippedLines = 0;
                 logf("pica3d textures per second: decoded %lu cached %lu | ms per frame: hash %.2f decode %.2f | cache %lu KB\n", (unsigned long)ps.texDecoded,
                      (unsigned long)ps.texCached, ps.hashTicks / tpm / nf3, ps.decodeTicks / tpm / nf3, (unsigned long)(ps.texBytes >> 10));
                 ps = Pica3DStats();
@@ -584,7 +596,9 @@ int main() {
                     "wifiMs", "wifiReply", "wifiAck", "aes", "ndma9", "ndma7", "sdRead", "sdWrite" };
                 double tpm = Prof::ticksPerMs(), sum = 0;
                 for (int i = 0; i < 64; i++) sum += Prof::taskTicks[i] / tpm;
-                char buf[512]; int n = snprintf(buf, sizeof buf, "tasks ms per loop: total %.2f |", sum / frames);
+                char buf[512]; int n = snprintf(buf, sizeof buf, "tasks ms per loop: total %.2f, getFrame %.2f, runCore calls %.0f |", sum / frames,
+                                                getFrameTicks / tpm / frames, runCoreCalls / (double)frames);
+                getFrameTicks = runCoreCalls = 0;
                 for (int k = 0; k < 6; k++) {
                     int best = -1;
                     for (int i = 0; i < 37; i++) if (Prof::taskTicks[i] && (best < 0 || Prof::taskTicks[i] > Prof::taskTicks[best])) best = i;

@@ -224,7 +224,27 @@ void Gpu2D::drawGbaScanline(int line) {
     memcpy(&framebuffer[line * 256], layers[0], 240 * sizeof(uint32_t));
 }
 
+uint32_t Gpu2D::skippedLines = 0;
+
+void Gpu2D::markChanged(bool ahead) {
+    // The stamp never moves back: a later ordinary change must not cancel an earlier one made ahead
+    uint32_t stamp = core->gpu.lineCount + (ahead ? 263 : 0);
+    if ((int32_t)(stamp - lastChange) > 0) lastChange = stamp;
+}
+
 void Gpu2D::drawScanline(int line) {
+    // Engine B with no input change since this line was last drawn (263 scanlines ago, or earlier): its framebuffer line is still
+    // that drawing; only the affine reference points advance, as the BG functions below would advance them. Signed: a stamp made
+    // ahead lies in the future until the next frame has been drawn
+    if (engine && Settings::skipStatic2D && !Settings::frameskip && (int32_t)(core->gpu.lineCount - lastChange) > 263) {
+        uint8_t mode = dispCnt & 0x7;
+        bool bg3 = (dispCnt & BIT(11)) && mode >= 1 && mode <= 5;
+        bool bg2 = (dispCnt & BIT(10)) && (mode == 2 || mode == 4 || mode == 5 || mode == 6);
+        if (bg3) { internalX[1] += bgPB[1]; internalY[1] += bgPD[1]; }
+        if (bg2) { internalX[0] += bgPB[0]; internalY[0] += bgPD[0]; }
+        skippedLines++;
+        return;
+    }
     PROF_SCOPE(P_2D);
     // Clear layers with the backdrop (first palette index)
     uint32_t backdrop = U8TO16(palette, 0) & ~BIT(15);
@@ -1196,6 +1216,7 @@ void Gpu2D::writeBgPD(int bg, uint16_t mask, uint16_t value) {
 void Gpu2D::writeBgX(int bg, uint32_t mask, uint32_t value) {
     // Write to one of the BGX registers
     mask &= 0x0FFFFFFF;
+    int32_t oldReg = bgX[bg - 2], oldInternal = internalX[bg - 2];
     bgX[bg - 2] = (bgX[bg - 2] & ~mask) | (value & mask);
 
     // Extend the sign to 32 bits
@@ -1203,11 +1224,18 @@ void Gpu2D::writeBgX(int bg, uint32_t mask, uint32_t value) {
 
     // Reload the internal register
     internalX[bg - 2] = bgX[bg - 2];
+
+    // Engine B skip: a write changes the scanlines if it changes the register, or the internal point during the visible lines (in
+    // V-blank the internal point is reloaded from the register before line 0, at the end of scanline 262)
+    bool visible = core->gpu.readVCount() < 192;
+    if (engine && Settings::skipStatic2D && (bgX[bg - 2] != oldReg || (internalX[bg - 2] != oldInternal && visible)))
+        markChanged(visible);
 }
 
 void Gpu2D::writeBgY(int bg, uint32_t mask, uint32_t value) {
     // Write to one of the BGY registers
     mask &= 0x0FFFFFFF;
+    int32_t oldReg = bgY[bg - 2], oldInternal = internalY[bg - 2];
     bgY[bg - 2] = (bgY[bg - 2] & ~mask) | (value & mask);
 
     // Extend the sign to 32 bits
@@ -1215,17 +1243,29 @@ void Gpu2D::writeBgY(int bg, uint32_t mask, uint32_t value) {
 
     // Reload the internal register
     internalY[bg - 2] = bgY[bg - 2];
+
+    // Engine B skip: a write changes the scanlines if it changes the register, or the internal point during the visible lines (in
+    // V-blank the internal point is reloaded from the register before line 0, at the end of scanline 262)
+    bool visible = core->gpu.readVCount() < 192;
+    if (engine && Settings::skipStatic2D && (bgY[bg - 2] != oldReg || (internalY[bg - 2] != oldInternal && visible)))
+        markChanged(visible);
 }
 
 
 void Gpu2D::writeWinH(int win, uint16_t mask, uint16_t value) {
     // Write to one of the WINH registers
+    uint16_t oldX1 = winX1[win], oldX2 = winX2[win];
+    bool oldFlip = winHFlip[win];
     if (mask & 0x00FF) winX2[win] = (value & 0x00FF) >> 0;
     if (mask & 0xFF00) winX1[win] = (value & 0xFF00) >> 8;
 
     // Invert the window if X1 exceeds X2
     if (winHFlip[win] = (winX1[win] > winX2[win]))
         SWAP(winX1[win], winX2[win]);
+
+    // Engine B skip: the stored window, not the written byte, decides (a same-value byte write can undo a swap)
+    if (engine && Settings::skipStatic2D && (winX1[win] != oldX1 || winX2[win] != oldX2 || winHFlip[win] != oldFlip))
+        markChanged(true);
 }
 
 void Gpu2D::writeWinV(int win, uint16_t mask, uint16_t value) {

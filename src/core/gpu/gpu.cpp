@@ -533,6 +533,7 @@ void Gpu::scanline256() {
 }
 
 void Gpu::scanline355() {
+    lineCount++;
     // Move to the next scanline
     switch (++vCount) {
     case 192: // End of visible scanlines
@@ -747,7 +748,7 @@ void Gpu::writePowCnt1(uint16_t mask, uint16_t value) {
     powCnt1 = (powCnt1 & ~mask) | (value & mask);
 }
 
-bool Gpu::getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *top3D, uint32_t *texOrder) {
+bool Gpu::getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *top3D, uint32_t *texOrder, int *changed) {
     if (!ready.load())
         return false;
     mutex.lock();
@@ -755,11 +756,25 @@ bool Gpu::getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *
     framebuffers.pop();
     ready.store(!framebuffers.empty());
     mutex.unlock();
-    for (int i = 0; i < 256 * 192 * 2; i++) {
-        uint32_t v = buffers.framebuffer[i];
-        rgb8[i] = rgb6ToRgb8(v);
-        mask3D[i] = (v >> 26) & 1;
-        if (texOrder) texOrder[i] = __builtin_bswap32(rgb8[i]);
+    // Per screen: the raw frame of the previous call is kept; an equal half keeps the outputs of that call (with changed given).
+    // rgb6ToRgb8 through a table of its 64 values
+    static uint32_t *prevRaw = nullptr;
+    static bool prevValid[2] = {};
+    static uint8_t lut[64];
+    if (!prevRaw) { prevRaw = new uint32_t[256 * 192 * 2]; for (int c = 0; c < 64; c++) lut[c] = c * 255 / 63; }
+    if (changed) *changed = 0;
+    else prevValid[0] = prevValid[1] = false;   // a call without changed does not keep the raw frames: the next comparison must not use them
+    for (int half = 0; half < 2; half++) {
+        const uint32_t *src = &buffers.framebuffer[half * 256 * 192];
+        if (changed && prevValid[half] && !memcmp(src, &prevRaw[half * 256 * 192], 256 * 192 * 4)) continue;
+        if (changed) { *changed |= 1 << half; memcpy(&prevRaw[half * 256 * 192], src, 256 * 192 * 4); prevValid[half] = true; }
+        for (int i = half * 256 * 192, end = i + 256 * 192; i < end; i++) {
+            uint32_t v = buffers.framebuffer[i];
+            uint32_t c = 0xFF000000 | (lut[(v >> 12) & 0x3F] << 16) | (lut[(v >> 6) & 0x3F] << 8) | lut[v & 0x3F];
+            rgb8[i] = c;
+            mask3D[i] = (v >> 26) & 1;
+            if (texOrder) texOrder[i] = __builtin_bswap32(c);
+        }
     }
     *id3D = buffers.id3D;
     *top3D = buffers.top3D;

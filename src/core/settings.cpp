@@ -49,6 +49,7 @@ int Settings::debugSkipPoly = -1;
 int Settings::dumpTexAddr = -1;
 int Settings::dump3DCount = 1;
 int Settings::jitQuantum = 256;
+int Settings::skipStatic2D = 0;
 int Settings::rtcFixed = 0;
 
 std::string Settings::gbaBiosPath = "gba_bios.bin";

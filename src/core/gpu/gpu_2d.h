@@ -31,6 +31,12 @@ public:
     void loadState(FILE *file);
 
     void reloadRegisters();
+    // An input of the engine's scanlines changed (engine B skip, Settings::skipStatic2D); ahead: stamped 263 lines in the future, so the
+    // rest of this frame and all of the next are drawn (every register, VRAMCNT or POWCNT1 change, also in V-blank; a state load;
+    // BGxX/Y and WINxH by their stored state, BGxX/Y ahead only in the visible lines)
+    void markChanged(bool ahead = false);
+    uint32_t lastChange = 0;
+    static uint32_t skippedLines;   // engine B scanlines not drawn (counter for the log)
     void updateWindows(int line);
     void drawGbaScanline(int line);
     void drawScanline(int line);
