@@ -299,6 +299,97 @@ console trace equalled the previous commit's for both screens in all 525 common 
 | A: engine B skip (192 of 192 lines skipped per frame; 2D thread 17.3 -> 6.1 ms per frame, wait 8.8 -> 4.2 ms) | 14.2 |
 | B: unchanged screens not converted, hashed or uploaded; conversion table | 15.4 |
 
+## 12c. Speed: speculative 3D submission at SWAP_BUFFERS (2026-12-02, design revision 6)
+Problem (12a): the PICA needs about 6.6 ms per 3D frame in the SM64DS state, but only about 1 ms of emulation passes between the
+submission at scanline 215 and `finishFrame` at the end of scanline 262, so the emulation waits about 5.5 ms per 3D frame. Measured
+(PC, SWAP_BUFFERS command executed, by scanline): SM64DS (both states) lines 16-47 in every case; NSMB at boot mostly 16-79, some in
+192-240; Pokemon B2's state draws its 3D only rarely. After SWAP_BUFFERS the geometry engine stops taking new batches until the swap at
+the start of scanline 192; commands that follow SWAP_BUFFERS inside the same `runCommands` batch (up to 16 commands) still execute, so the
+In lists are final only at the end of that batch.
+
+Reference behaviour that must not change: at scanline 192 `Gpu3D::swapBuffers` processes the remaining vertices (viewport), computes each
+polygon's `wShift`, swaps the In/Out lists and invalidates the 3D; at scanline 215 (`Gpu3DRenderer::drawScanline(0)`, only when `frames == 0`,
+the 3D is dirty and DISPCNT_A bit 3 is set) the frame is rendered from the Out lists, the 3D registers at that moment (DISP3DCNT, clear
+colour and depth, toon table, edge colours, fog colour, offset and table) and the texture and texture-palette VRAM slots at that moment;
+`resShift` (= `Settings::highRes3D`, read by `getLine` and `dumpNative`), `backendId` (read at scanline 192 into the frame's `id3D`) and
+`backendPending` (finished at the end of scanline 262 or by `getLine`) are set there. There is no rear-plane bitmap and no polygon sorting in this code.
+
+Design:
+- P0 Preconditions: `Settings::frameskip == 0` (otherwise no speculation), a backend with the speculation interface (P2) and
+  `finishFrame`, `dump3DFull` not 3 or 4 (the dumps taken at render time), option `spec3d` on.
+- P1 Speculation point: at the end of `Gpu3D::runCommands` (after its batch loop), once per halt, when the state is `GX_HALTED` and VCOUNT
+  is below 160 (the PICA has time before 215; later swaps get no speculation). At most one speculative frame exists: a new speculation and
+  a state load cancel an existing one first. Copy the In polygon and vertex lists, apply to the copies exactly what `swapBuffers` will apply
+  (one helper used by both: the remaining vertices through the current viewport from `processCount`, then `wShift`; the real state is not
+  touched), copy the 3D registers by value (DISP3DCNT, clear colour and depth, fog colour and offset, and the toon table, edge colours and fog
+  table, which `Render3DFrame` otherwise passes as pointers into the live renderer arrays: the speculative frame points at the copies),
+  record the VRAM generation (P4) and the high-resolution setting, and hand the frame to the backend. Precondition: no frame pending
+  (`backendPending == 0`; otherwise no speculation).
+- P2 Backend interface: `speculate(user, frame)` builds and submits the PICA work now and returns a handle; it does not write the
+  output buffer, does not set `backendId`/`backendPending`, and takes the copy slot the next render would take. Slot invariant: the speculative slot is never the slot of
+  `backendId` (`lastId`), which is the only image a not-yet-drawn frame can reference. With 3D frames on consecutive DS frames it holds
+  the image of the last drawn frame (with 3D frames two or more DS frames apart, an older one). This is safe because core and frontend run
+  on one thread, every pushed frame is fetched and drawn right after scanline 192, and every later `C3D_FrameBegin` (`speculate`,
+  `finishFrame`) waits for that draw. The one path that could draw that image again without a new frame, the frontend's draw after its
+  guard loop ends without a fetched frame (`gotFrame` false), draws no 3D image (it skips the high-resolution merge and overlay for that
+  loop). `commit(handle)` returns the frame id; `cancel(handle)` gives the
+  slot back (`nextId`, `lastId` as before the speculation). The core keeps the handle apart from `backendId`.
+- P3 Validation at scanline 215, at the point where the frame is rendered today (after the `frames`, dirty and DISPCNT_A gate): a
+  speculative frame is committed only if (a) the Out lists equal its copies byte for byte (counts, polygons, vertices), (b) the 3D registers
+  equal its copies, (c) the VRAM generation is unchanged, (d) the high-resolution setting is the same. On commit the core runs `frameNo++` and its dumps at the same
+  place as today, sets `resShift` to the recorded high-resolution setting, then `backendId = commit(handle)` and `backendPending`; the inputs are the
+  ones a 215 build reads, so the PICA work and the result are the same. Otherwise it cancels and renders at 215 as today. A speculative
+  frame not committed at the next scanline 215 (no render there: not dirty, BG0 3D off) is cancelled there.
+- P4 VRAM generation: a counter in `Memory`, incremented by `updateVram` (called by every VRAMCNT write that changes a value) and by state
+  load. Texture and palette slots are not CPU-addressable while mapped to them (MST 3 / texture palette, no CPU map entry), display
+  capture writes LCDC-mapped banks through `memory.write`, DMA uses the CPU maps.
+- P5 Backend bookkeeping: `speculate` counts its statistics (frames, polygons, triangles, draw calls, texture counters, D/DF/DE deviation
+  counters) into a `Pica3DStats` delta kept with the handle; `commit` adds the delta to `Pica3D::stats`, `cancel` drops it (the frontend
+  resets `Pica3D::stats` once per second, at scanline 192, which can lie between speculation and validation). The texture cache's
+  `frameCounter` advances in `speculate` and is never rewound, so a re-render after a cancel re-hashes every texture it uses. `cancel`
+  drains the C3D queue (an empty `C3D_FrameBegin`/`C3D_FrameEnd`, as `finishFrame` does) before returning, so the re-build at 215 does not
+  rewrite `vbuf`/`tbuf`, the toon texture or decoded textures while the cancelled work still reads them. `C3D_GetDrawingTime` measures only
+  the last C3D frame, which for a committed speculation is the frontend's display frame; the GPU time is therefore logged only for frames
+  rendered at 215, and committed frames log the emulation's wait instead.
+- P6 Costs and back-off: a speculative frame costs the emulation thread what a 215 render costs (build about 2.6 ms, submit about 1.5 ms
+  per 3D frame in the SM64DS state) plus the list copy (about 0.1 ms) and the compare at 215; a cancel also makes the 215 render wait in
+  `C3D_FrameBegin` for the cancelled queue. After two consecutive cancels speculation pauses for the next 16 swaps (option `spec3dbackoff=0` disables the pause, for
+  the verification runs). Counters (log):
+  committed, cancelled by cause (lists, registers, VRAM, resolution, not rendered, state load, replaced), paused swaps.
+- P7 Off switch: option `spec3d=0`; the desktop builds have no backend.
+
+Verification:
+- V1 PC, stub backend in the bench: `speculate` hashes the inputs it is given (lists, registers, the texture and palette slot contents
+  read through `texData`/`palData` for every textured polygon); a 215 render hashes what it reads; `finishFrame` writes an image derived
+  from the hash of the committed or rendered frame into the output. Pass: frame traces (screen CRCs and CPU state) equal with speculation
+  off and on for six ROMs and three states (600 frames each), and for every committed frame its speculation hash equals the hash a 215
+  render computes for that frame.
+- V2 Negative tests (a test ROM, PC with V1's stub, off/on traces equal and the expected cancel causes counted): SWAP_BUFFERS, BEGIN_VTXS
+  and complete vertices sent in one GXFIFO DMA block (DMA start mode 7), so they are in the FIFO in the same `runCommands` batch, with a
+  counter of list-changing commands executed after SWAP_BUFFERS in the same batch that must be above 0 (lists cancel unless P1 waits for the
+  batch end); one write between SWAP_BUFFERS and 215 per register group, each in its own frame (DISP3DCNT, clear colour, clear depth, a toon
+  table entry, an edge colour, fog colour, fog offset, a fog table entry); a texture bank remapped and written between them; BG0 3D off in one frame (not rendered); a state
+  loaded between them (bench hook `LOADMID=frame,line`: loads a state file in the given frame at the given line, after its SWAP_BUFFERS
+  batch and before 215, while the speculative frame is outstanding; the file is a state of the same ROM saved by an earlier run with
+  `SAVEMID`; on the console the existing `loadat=N` option loads the per-game state at a displayed frame); SWAP_BUFFERS issued at VCOUNT 170 (no speculation); a run with frameskip 1 (no
+  speculation, traces equal to frameskip 1 without the feature).
+- V2b Bench hooks for the checks no ROM can reach: `HIRESAT=line[,line]` switches `Settings::highRes3D` at the given scanline(s) of one
+  frame (the stub hashes the setting). Case R1: switched after the speculation and back between 192 and 215, so `processVertices` at 192
+  scales the remaining vertices differently: expected cause "lists". Case R2: switched only between 192 and 215: expected cause
+  "resolution". Case R3: switched before a frame's SWAP_BUFFERS and left switched: expected committed, off/on traces equal. The cases are spaced so that at least one committed speculative frame lies between any two cancel cases, and the runs use
+  `spec3dbackoff=0` as well; expected "paused swaps": 0 (PC and console). Expected counters per V2 case: packed commands: committed, 0 "lists" cancels, list-changing commands after SWAP_BUFFERS
+  above 0; register groups: 8 "registers"; texture remap: 1 "VRAM"; BG0 3D off: 1 "not rendered"; state load: 1 "state load"; swap at
+  VCOUNT 170: no speculation; frameskip 1: no speculation.
+- V3 Mutation checks (PC): removing each of P3 (a)-(d) (with R1 and R2 for (a) and (d)), the not-rendered cancel, or the batch-end
+  placement of P1 (the packed-command case then counts a "lists" cancel instead of a commit), the `resShift` update on commit (R3), or
+  copying the tables (toon, edge and fog tables referenced instead: the three table cases commit wrongly and the traces differ) must make
+  a V2/V2b check fail.
+- V4 Console: gx3dtests T1-T14 and the SM64DS/B2 state dumps unchanged with speculation on; console frame traces, extended by the frame's
+  `id3D` and a CRC of the high-resolution copy, equal with speculation off and on for the SM64DS state, for the V2 test ROM (each expected
+  cancel cause counted above 0 on the console, including a texture whose content changed between SWAP_BUFFERS and 215, so the real
+  backend's cancel, slot give-back, queue drain and re-hash run) and for a run with 3D frames on consecutive DS frames (the V2 ROM draws
+  every frame); counters reported; SM64DS speed before/after.
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
@@ -320,6 +411,13 @@ revision 3 PASS (non-blocking notes applied afterwards: no pass without owner ba
 Section 12b (engine B skip, unchanged screens), Fable reviews: revision 1 FAIL (5: V-blank register changes carry window flags and the
 OBJ window bit into the next frame, state load stamped ordinary, WINxH same-value byte writes undo a swap, frameskip, tests lacking these
 cases), revision 2 FAIL (3: stale figures in 12b, two comments), revision 3 PASS.
+Section 12c (speculative 3D submission, design), Fable reviews: revision 1 FAIL (6: commands after SWAP_BUFFERS in the same batch,
+frameskip, backend interface, statistics and dumps, costs and back-off, verification), revision 2 FAIL (5: statistics reset between
+speculation and validation, texture cache and queue drain, console cancel path and slot invariant, packed-command test, dump rules),
+revision 3 FAIL (2: unreachable mutations for (a)/(d), slot invariant with consecutive 3D frames), revision 4 (no verdict: usage limit),
+revision 4 FAIL (2: `resShift` on commit, register tables by value), revision 5 FAIL (2: state load hook, back-off against the expected
+counters), revision 6 PASS (notes for the implementation: HIRESAT with a frame number, `usesBackend()` in P0, cancel on Core
+destruction and GBA mode, one run with the back-off active).
 
 ## 14. M3c addendum A: shadow polygons (2026-12-01)
 Reference semantics (the software renderer, `gpu_3d_renderer.cpp`, mask group tracking and the shadow pixel tests in `drawPolygon`):
