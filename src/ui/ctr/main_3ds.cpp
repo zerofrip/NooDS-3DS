@@ -7,6 +7,7 @@
     ROMs:   sdmc:/roms/nds/*.nds (or sdmc:/noods/*.nds), chosen on the bottom screen with the D-pad and A.
     Files:  sdmc:/noods/bios7.bin, bios9.bin (optional: without them ARM7 HLE and HLE BIOS are used),
             sdmc:/noods/firmware.bin (optional).
+    States: ZL saves, ZR loads sdmc:/noods/states/<ROM file name without .nds>.state (one per game).
     Exit:   hold L + R + SELECT + START.
     Log:    sdmc:/noods/log.txt (frame rate samples).
 */
@@ -75,9 +76,10 @@ static int g_gpuUpload = 1;   // options.txt gpuupload=0: the CPU swizzle for th
 // until 2026-12-01): 0 normal, 1 V-blank wait, 2 CPU merge, 3 native 3D only (no high-resolution image), 4 high-resolution
 // image without filtering
 static int g_view = 0;
-// ZL writes a save state to sdmc:/noods/state.bin (a console scene for the PC comparison), ZR loads it again;
-// options.txt state=1 loads it at start
+// ZL writes the game's save state to sdmc:/noods/states/<ROM name>.state (also a console scene for the PC comparison), ZR loads
+// it again; options.txt state=1 loads sdmc:/noods/state.bin at start (the automated comparisons)
 static int g_loadState = 0;
+static char g_statePath[320] = "/noods/states/unknown.state";   // FS:USER path of the running game's state
 static int g_stateAt = 0;   // options.txt stateat=N: save the state as ZL does at displayed frame N (automated tests)
 static int g_loadAt = 0;    // options.txt loadat=N: load the state as ZR does at displayed frame N (automated tests)
 static char g_note[32] = "";
@@ -250,10 +252,10 @@ static char *readFileFast(const char *path, size_t *len) {
     return data;
 }
 
-// Loads sdmc:/noods/state.bin into the core (ZR, options.txt state=1): "ok", "no state" or "failed" (wrong header or size)
-static const char *loadStateFast(Core *core) {
+// Loads a state file (FS:USER path) into the core (ZR, options.txt state=1): "ok", "no state" or "failed" (wrong header or size)
+static const char *loadStateFast(Core *core, const char *path) {
     size_t len = 0;
-    char *buf = readFileFast("/noods/state.bin", &len);
+    char *buf = readFileFast(path, &len);
     if (!buf) return "no state";
     bool ok = false;
     if (FILE *mf = fmemopen(buf, len, "rb")) {
@@ -296,6 +298,14 @@ int main() {
     std::string rom = g_rom[0] ? std::string(g_rom) : chooseRom();
     if (rom.empty()) { C2D_Fini(); C3D_Fini(); gfxExit(); return 0; }
     logf("rom %s\n", rom.c_str());
+    {
+        std::string base = rom.substr(rom.find_last_of('/') + 1);
+        size_t dot = base.find_last_of('.');
+        if (dot != std::string::npos && dot > 0) base = base.substr(0, dot);
+        snprintf(g_statePath, sizeof(g_statePath), "/noods/states/%s.state", base.c_str());
+        mkdir("sdmc:/noods/states", 0777);
+        logf("state file %s\n", g_statePath);
+    }
 
     if (g_p3dProbe == 2) picaStandaloneProbe(g_log, "before core");
     Settings::directBoot = 1;
@@ -343,7 +353,7 @@ int main() {
     if (g_loadState) {
         SaveStates::trace = [](int step, long pos) { logf("state step %d at %ld\n", step, pos); if (g_log) fflush(g_log); };
         logf("state load: start\n"); if (g_log) fflush(g_log);
-        logf("state load: %s\n", loadStateFast(core));
+        logf("state load: %s\n", loadStateFast(core, "/noods/state.bin"));
     }
     if (g_p3dProbe == 2) {
         // the standalone probe after the core exists (it ran before the core as well, see below)
@@ -440,7 +450,7 @@ int main() {
             if (FILE *mf = open_memstream(&buf, &len)) {
                 core->saveStates.writeState(mf);
                 fclose(mf);
-                ok = buf && writeFileFast("/noods/state.bin", buf, len);
+                ok = buf && writeFileFast(g_statePath, buf, len);
             }
             free(buf);
             g_wdPause = false;
@@ -453,7 +463,7 @@ int main() {
             g_wdPause = true;
             SaveStates::trace = nullptr;
             uint64_t ts = svcGetSystemTick();
-            const char *res = loadStateFast(core);
+            const char *res = loadStateFast(core, g_statePath);
             g_wdPause = false;
             logf("state load took %.0f ms: %s\n", (svcGetSystemTick() - ts) / (double)(SYSCLOCK_ARM11 / 1000), res);
             snprintf(g_note, sizeof g_note, "  state load: %s", res);
