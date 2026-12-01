@@ -113,7 +113,14 @@ void Interpreter::runCoreNone(Core &core) {
         // Jump to the next task and run all that are scheduled now
         core.globalCycles = core.events[0].cycles;
         while (core.events[0].cycles <= core.globalCycles) {
-            core.tasks[core.events[0].task]();
+            if (Prof::taskTimer) {
+                int task = core.events[0].task;
+                uint64_t t = Prof::now();
+                core.tasks[task]();
+                Prof::taskTicks[task & 63] += Prof::now() - t;
+                Prof::taskCounts[task & 63]++;
+            }
+            else core.tasks[core.events[0].task]();
             core.events.erase(core.events.begin());
         }
     }
@@ -134,7 +141,14 @@ template <bool _arm7, int shift> void Interpreter::runCoreSingle(Core &core) {
         // Jump to the next task and run all that are scheduled now
         core.globalCycles = core.events[0].cycles;
         while (core.events[0].cycles <= core.globalCycles) {
-            core.tasks[core.events[0].task]();
+            if (Prof::taskTimer) {
+                int task = core.events[0].task;
+                uint64_t t = Prof::now();
+                core.tasks[task]();
+                Prof::taskTicks[task & 63] += Prof::now() - t;
+                Prof::taskCounts[task & 63]++;
+            }
+            else core.tasks[core.events[0].task]();
             core.events.erase(core.events.begin());
         }
     }
@@ -158,7 +172,14 @@ template <bool _arm7, int shift> void Interpreter::runCoreSingleSliced(Core &cor
         // Jump to the next task and run all that are scheduled now
         core.globalCycles = core.events[0].cycles;
         while (core.events[0].cycles <= core.globalCycles) {
-            core.tasks[core.events[0].task]();
+            if (Prof::taskTimer) {
+                int task = core.events[0].task;
+                uint64_t t = Prof::now();
+                core.tasks[task]();
+                Prof::taskTicks[task & 63] += Prof::now() - t;
+                Prof::taskCounts[task & 63]++;
+            }
+            else core.tasks[core.events[0].task]();
             core.events.erase(core.events.begin());
         }
     }
@@ -181,7 +202,14 @@ void Interpreter::runCoreNds(Core &core) {
         // Jump to the next task and run all that are scheduled now
         core.globalCycles = core.events[0].cycles;
         while (core.events[0].cycles <= core.globalCycles) {
-            core.tasks[core.events[0].task]();
+            if (Prof::taskTimer) {
+                int task = core.events[0].task;
+                uint64_t t = Prof::now();
+                core.tasks[task]();
+                Prof::taskTicks[task & 63] += Prof::now() - t;
+                Prof::taskCounts[task & 63]++;
+            }
+            else core.tasks[core.events[0].task]();
             core.events.erase(core.events.begin());
         }
     }
@@ -259,7 +287,14 @@ void Interpreter::runCoreNdsSliced(Core &core) {
         // Jump to the next task and run all that are scheduled now
         core.globalCycles = core.events[0].cycles;
         while (core.events[0].cycles <= core.globalCycles) {
-            core.tasks[core.events[0].task]();
+            if (Prof::taskTimer) {
+                int task = core.events[0].task;
+                uint64_t t = Prof::now();
+                core.tasks[task]();
+                Prof::taskTicks[task & 63] += Prof::now() - t;
+                Prof::taskCounts[task & 63]++;
+            }
+            else core.tasks[core.events[0].task]();
             core.events.erase(core.events.begin());
         }
     }
@@ -300,7 +335,14 @@ void Interpreter::runCoreDsi(Core &core) {
         // Jump to the next task and run all that are scheduled now
         core.globalCycles = core.events[0].cycles;
         while (core.events[0].cycles <= core.globalCycles) {
-            core.tasks[core.events[0].task]();
+            if (Prof::taskTimer) {
+                int task = core.events[0].task;
+                uint64_t t = Prof::now();
+                core.tasks[task]();
+                Prof::taskTicks[task & 63] += Prof::now() - t;
+                Prof::taskCounts[task & 63]++;
+            }
+            else core.tasks[core.events[0].task]();
             core.events.erase(core.events.begin());
         }
     }

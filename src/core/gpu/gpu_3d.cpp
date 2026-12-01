@@ -218,6 +218,16 @@ Vertex Gpu3D::intersection(Vertex *vtx1, Vertex *vtx2, int32_t val1, int32_t val
 }
 
 bool Gpu3D::clipPolygon(Vertex *unclipped, Vertex *clipped, uint8_t *size) {
+    // Every vertex inside all six planes (the common case): the passes below would return the vertices unchanged, in order, and
+    // no clip; the comparisons are the passes' own (value >= -w for x, -x, y, -y, z, -z)
+    bool inside = true;
+    for (int j = 0; j < *size && inside; j++) {
+        Vertex *v = &unclipped[j];
+        int32_t nw = -v->w;
+        inside = v->x >= nw && -v->x >= nw && v->y >= nw && -v->y >= nw && v->z >= nw && -v->z >= nw;
+    }
+    if (inside) return false;
+
     // Start with the original unclipped vertices
     bool clip = false;
     Vertex vertices[10];
@@ -230,7 +240,7 @@ bool Gpu3D::clipPolygon(Vertex *unclipped, Vertex *clipped, uint8_t *size) {
         for (int j = 0; j < oldSize; j++) {
             // Get the unclipped vertices 
             Vertex *current = &vertices[j];
-            Vertex *previous = &vertices[(j - 1 + oldSize) % oldSize];
+            Vertex *previous = &vertices[j ? j - 1 : oldSize - 1];
 
             // Choose which coordinates to check based on the current side being clipped against
             int32_t currentVal, previousVal;
@@ -271,13 +281,12 @@ void Gpu3D::runCommands() {
         // Fetch the next geometry command
         Entry entry = fifo.front();
         int count = paramCounts[entry.command];
-        std::vector<uint32_t> params;
+        uint32_t params[32];   // the largest command (SHININESS) has 32 parameters
 
         // If the command has multiple parameters, fetch them all
         if (count > 1) {
-            params.reserve(count);
             for (int i = 0; i < count; i++) {
-                params.push_back(fifo.front().param);
+                params[i] = fifo.front().param;
                 fifo.pop_front();
             }
         }
@@ -834,7 +843,7 @@ void Gpu3D::mtxIdentityCmd() {
     }
 }
 
-void Gpu3D::mtxLoad44Cmd(std::vector<uint32_t> &params) {
+void Gpu3D::mtxLoad44Cmd(uint32_t *params) {
     // Convert the parameters to a 4x4 matrix
     Matrix matrix = *(Matrix*)&params[0];
 
@@ -862,7 +871,7 @@ void Gpu3D::mtxLoad44Cmd(std::vector<uint32_t> &params) {
     }
 }
 
-void Gpu3D::mtxLoad43Cmd(std::vector<uint32_t> &params) {
+void Gpu3D::mtxLoad43Cmd(uint32_t *params) {
     // Convert the parameters to a 4x3 matrix
     Matrix matrix;
     for (int i = 0; i < 4; i++)
@@ -892,7 +901,7 @@ void Gpu3D::mtxLoad43Cmd(std::vector<uint32_t> &params) {
     }
 }
 
-void Gpu3D::mtxMult44Cmd(std::vector<uint32_t> &params) {
+void Gpu3D::mtxMult44Cmd(uint32_t *params) {
     // Convert the parameters to a 4x4 matrix
     Matrix matrix = *(Matrix*)&params[0];
 
@@ -920,7 +929,7 @@ void Gpu3D::mtxMult44Cmd(std::vector<uint32_t> &params) {
     }
 }
 
-void Gpu3D::mtxMult43Cmd(std::vector<uint32_t> &params) {
+void Gpu3D::mtxMult43Cmd(uint32_t *params) {
     // Convert the parameters to a 4x3 matrix
     Matrix matrix;
     for (int i = 0; i < 4; i++)
@@ -950,7 +959,7 @@ void Gpu3D::mtxMult43Cmd(std::vector<uint32_t> &params) {
     }
 }
 
-void Gpu3D::mtxMult33Cmd(std::vector<uint32_t> &params) {
+void Gpu3D::mtxMult33Cmd(uint32_t *params) {
     // Convert the parameters to a 3x3 matrix
     Matrix matrix;
     for (int i = 0; i < 3; i++)
@@ -980,7 +989,7 @@ void Gpu3D::mtxMult33Cmd(std::vector<uint32_t> &params) {
     }
 }
 
-void Gpu3D::mtxScaleCmd(std::vector<uint32_t> &params) {
+void Gpu3D::mtxScaleCmd(uint32_t *params) {
     // Convert the parameters to a scale matrix
     Matrix matrix;
     for (int i = 0; i < 3; i++)
@@ -1004,7 +1013,7 @@ void Gpu3D::mtxScaleCmd(std::vector<uint32_t> &params) {
     }
 }
 
-void Gpu3D::mtxTransCmd(std::vector<uint32_t> &params) {
+void Gpu3D::mtxTransCmd(uint32_t *params) {
     // Convert the parameters to a translation matrix
     Matrix matrix;
     memcpy(&matrix.data[12], &params[0], 3 * sizeof(int32_t));
@@ -1137,7 +1146,7 @@ void Gpu3D::texCoordCmd(uint32_t param) {
     }
 }
 
-void Gpu3D::vtx16Cmd(std::vector<uint32_t> &params) {
+void Gpu3D::vtx16Cmd(uint32_t *params) {
     // Set the X, Y, and Z coordinates
     savedVertex.x = (int16_t)(params[0] >> 0);
     savedVertex.y = (int16_t)(params[0] >> 16);
@@ -1246,7 +1255,7 @@ void Gpu3D::lightColorCmd(uint32_t param) {
     lightColor[param >> 30] = rgb5ToRgb6(param);
 }
 
-void Gpu3D::shininessCmd(std::vector<uint32_t> &params) {
+void Gpu3D::shininessCmd(uint32_t *params) {
     // Set the values of the specular reflection shininess table
     for (int i = 0; i < 32; i++) {
         shininess[i * 4 + 0] = params[i] >> 0;
@@ -1298,7 +1307,7 @@ void Gpu3D::viewportCmd(uint32_t param) {
     viewportNext[3] = ((191 - ((param >> 8) & 0xFF)) - viewportNext[1] + 1) & 0xFF;
 }
 
-void Gpu3D::boxTestCmd(std::vector<uint32_t> &params) {
+void Gpu3D::boxTestCmd(uint32_t *params) {
     // Store the parameters (X-pos, Y-pos, Z-pos, width, height, depth)
     int16_t boxTestCoords[6] = {
         (int16_t)params[0], (int16_t)(params[0] >> 16),
@@ -1370,7 +1379,7 @@ void Gpu3D::boxTestCmd(std::vector<uint32_t> &params) {
     gxStat &= ~BIT(1);
 }
 
-void Gpu3D::posTestCmd(std::vector<uint32_t> &params) {
+void Gpu3D::posTestCmd(uint32_t *params) {
     // Set the X, Y, and Z coordinates, overwriting the saved vertex
     savedVertex.x = (int16_t)(params[0] >> 0);
     savedVertex.y = (int16_t)(params[0] >> 16);

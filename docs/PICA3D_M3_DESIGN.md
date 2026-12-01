@@ -222,6 +222,24 @@ Every step: CPU traces equal (600 frames) and, for 2D changes, frame CRCs equal 
 (`thread2d=2`, 11.5 frames per second: the system core is shared). Defaults since then: `renderer3d=1`, `thread2d=1`, `jit=0`. A GPU 2D compositor (B2) is not
 started: per-scanline register effects would have to be reproduced on the GPU.
 
+Speed work in SM64DS gameplay (2026-12-02; the owner's state of 2026-12-02 loaded with `state=1`, no input, `jit=0`, loops per second
+averaged over seconds 20-38). Breakdown of a loop before the work (67 ms; `taskprof=1` times every scheduled task by type): CPUs about 36 ms
+(the rest of the core time), scanline 256 11.6 ms (8.9 of it waiting for the 2D thread), geometry commands 9.2 ms (729 batches),
+scanline 355 5.8 ms (3D submission and the wait for the PICA), GXFIFO DMA 3.9 ms, SPU samples 0.9 ms. The JIT (`jit=2`) is slower here
+as well (10.8 against 13.0 loops per second: ARM9 runs average 3.5 units, most instructions are interpreted).
+| Step | Loops per second |
+|---|---|
+| Before (no profiling options) | 13.0 |
+| Geometry FIFO as a ring buffer (`std::deque` allocated chunks), command parameters in a fixed array (`std::vector` per command) | 13.6 with task timing off, geometry 9.4 -> 6.7 ms |
+| Polygons with every vertex inside all six clip planes skip the clipping passes (the passes return them unchanged); GXFIFO DMA writes call `writeGxFifo` directly | geometry 6.7 -> 5.7 ms |
+| Profiling clock reads only with `prof=1`, `taskprof=1` or `sliceprof=1` (on the 3DS each read is a system call; the always-on scopes read it several thousand times per loop) | 13.9 |
+Each step: PC frame traces (screen CRCs and CPU state per frame, fixed RTC) equal to the committed build for 600 frames of six ROMs and
+three game states (SM64DS, Pokemon B2, NSMB); console 3D dumps of the SM64DS and Pokemon B2 states unchanged.
+Found: the GPU takes 6.6 ms per 3D frame in this state (`C3D_GetDrawingTime`, logged as "pica3d gpu ms per frame"; the transfer to the
+linear buffer and the copy for the merge about 0.9 ms each), but only about 1 ms of emulation passes between the submission at scanline 215
+and `finishFrame` at scanline 0, so the emulation waits about 5.5 ms per 3D frame. Not yet changed (it needs a design): an earlier
+submission with the inputs checked at scanline 215, or one frame of 3D latency.
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,

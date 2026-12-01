@@ -65,10 +65,15 @@ void Dma::transfer(int channel) {
     else if (dmaCnt[channel] & BIT(26)) { // Whole word transfer
         LOG_INFO("ARM%d DMA channel %d transferring %d words from 0x%X to 0x%X in mode %d\n",
             cpu ? 7 : 9, channel, wordCounts[channel], srcAddrs[channel], dstAddrs[channel], mode);
+        // ARM9 GXFIFO DMA into the GXFIFO window (0x4000400-0x400043F, all writeGxFifo): the I/O write path's own call, made directly
+        bool toGxFifo = !cpu && !core->gbaMode && mode == 7;
         for (unsigned int i = 0; i < wordCounts[channel]; i++) {
             // Transfer a word
             uint32_t value = core->memory.read<uint32_t>(cpu, srcAddrs[channel], false);
-            core->memory.write<uint32_t>(cpu, dstAddrs[channel], value, false);
+            if (toGxFifo && (dstAddrs[channel] & 0xFFFFFFC0) == 0x4000400)
+                core->gpu3D.writeGxFifo(0xFFFFFFFF, value);
+            else
+                core->memory.write<uint32_t>(cpu, dstAddrs[channel], value, false);
 
             // Adjust the source address
             if (srcAddrCnt == 0) // Increment

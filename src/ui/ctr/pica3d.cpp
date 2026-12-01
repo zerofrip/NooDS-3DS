@@ -1033,6 +1033,7 @@ namespace {
         Pica3DStats &st = Pica3D::stats;
         uint64_t t1 = svcGetSystemTick();
         C3D_FrameBegin(0);                                    // waits until the queue (render, transfer, copy) is done
+        st.gpuDrawMs += C3D_GetDrawingTime();                 // that queue's GPU time (before the empty frame below restarts it)
         C3D_FrameEnd(GX_CMDLIST_FLUSH);
         Pica3D::stage = 160;
         GSPGPU_InvalidateDataCache(lin, 512 * 512 * 4);

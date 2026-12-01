@@ -120,7 +120,9 @@ static void readOptions() {
         else if (sscanf(line, "exitafter=%d", &v) == 1) g_exitAfter = v;
         else if (sscanf(line, "mut=%d", &v) == 1) Jit::mutation = v;
         else if (sscanf(line, "mincost=%d", &v) == 1) Jit::minCost = v;
-        else if (sscanf(line, "sliceprof=%d", &v) == 1) Prof::sliceTimer = v;
+        else if (sscanf(line, "sliceprof=%d", &v) == 1) { Prof::sliceTimer = v; if (v) Prof::enabled = true; }
+        else if (sscanf(line, "taskprof=%d", &v) == 1) { Prof::taskTimer = v; if (v) Prof::enabled = true; }
+        else if (sscanf(line, "prof=%d", &v) == 1) Prof::enabled = v;   // the 2D/3D/SPU/GX times of the per-second log
     }
     fclose(f);
 }
@@ -569,9 +571,31 @@ int main() {
                     logf("pica3d edge per second: frames %lu | deviations DE1 %lu DE2 %lu DE3 %lu DE4 %lu DE9 %lu DE10 %lu DE11 %lu\n",
                          (unsigned long)ps.edgeFrames, (unsigned long)ps.edgeDE1, (unsigned long)ps.edgeDE2, (unsigned long)ps.edgeDE3,
                          (unsigned long)ps.edgeDE4, (unsigned long)ps.edgeDE9, (unsigned long)ps.edgeDE10, (unsigned long)ps.edgeDE11);
+                logf("pica3d gpu ms per frame: %.2f\n", ps.gpuDrawMs / nf3);
                 logf("pica3d textures per second: decoded %lu cached %lu | ms per frame: hash %.2f decode %.2f | cache %lu KB\n", (unsigned long)ps.texDecoded,
                      (unsigned long)ps.texCached, ps.hashTicks / tpm / nf3, ps.decodeTicks / tpm / nf3, (unsigned long)(ps.texBytes >> 10));
                 ps = Pica3DStats();
+            }
+            if (Prof::taskTimer) {
+                // Scheduled tasks by type (taskprof=1): ms per loop, the rest of the core time is the CPUs (and getFrame)
+                static const char *names[] = { "updateRun", "resetCycles", "cart9", "cart7", "dma9_0", "dma9_1", "dma9_2", "dma9_3", "dma7_0",
+                    "dma7_1", "dma7_2", "dma7_3", "scanline256", "scanline355", "gba240", "gba308", "gpu3dCommands", "arm9Irq", "arm7Irq",
+                    "spuSample", "gbaSpu", "timer9_0", "timer9_1", "timer9_2", "timer9_3", "timer7_0", "timer7_1", "timer7_2", "timer7_3",
+                    "wifiMs", "wifiReply", "wifiAck", "aes", "ndma9", "ndma7", "sdRead", "sdWrite" };
+                double tpm = Prof::ticksPerMs(), sum = 0;
+                for (int i = 0; i < 64; i++) sum += Prof::taskTicks[i] / tpm;
+                char buf[512]; int n = snprintf(buf, sizeof buf, "tasks ms per loop: total %.2f |", sum / frames);
+                for (int k = 0; k < 6; k++) {
+                    int best = -1;
+                    for (int i = 0; i < 37; i++) if (Prof::taskTicks[i] && (best < 0 || Prof::taskTicks[i] > Prof::taskTicks[best])) best = i;
+                    if (best < 0) break;
+                    n += snprintf(buf + n, sizeof buf - n, " %s %.2f (%llu)", names[best], Prof::taskTicks[best] / tpm / frames,
+                                  (unsigned long long)(Prof::taskCounts[best] / frames));
+                    Prof::taskTicks[best] = 0;
+                }
+                logf("%s\n", buf);
+                memset(Prof::taskTicks, 0, sizeof Prof::taskTicks);
+                memset(Prof::taskCounts, 0, sizeof Prof::taskCounts);
             }
             if (Settings::jit >= 2) {
                 JitStats &js = Jit::stats;

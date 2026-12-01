@@ -19,6 +19,8 @@
 
 #pragma once
 
+#include "../ring_fifo.h"
+
 #include <cstdint>
 #include <queue>
 #include <vector>
@@ -157,7 +159,7 @@ private:
 
     GXState state = GX_IDLE;
 
-    std::deque<Entry> fifo;
+    RingFifo<Entry> fifo;   // std::deque before: its chunk allocations were a large part of the geometry time on the 3DS
     uint32_t pipeSize = 0;
     uint32_t testQueue = 0;
     uint32_t matrixQueue = 0;
@@ -226,17 +228,17 @@ private:
     void mtxStoreCmd(uint32_t param);
     void mtxRestoreCmd(uint32_t param);
     void mtxIdentityCmd();
-    void mtxLoad44Cmd(std::vector<uint32_t> &params);
-    void mtxLoad43Cmd(std::vector<uint32_t> &params);
-    void mtxMult44Cmd(std::vector<uint32_t> &params);
-    void mtxMult43Cmd(std::vector<uint32_t> &params);
-    void mtxMult33Cmd(std::vector<uint32_t> &params);
-    void mtxScaleCmd(std::vector<uint32_t> &params);
-    void mtxTransCmd(std::vector<uint32_t> &params);
+    void mtxLoad44Cmd(uint32_t *params);
+    void mtxLoad43Cmd(uint32_t *params);
+    void mtxMult44Cmd(uint32_t *params);
+    void mtxMult43Cmd(uint32_t *params);
+    void mtxMult33Cmd(uint32_t *params);
+    void mtxScaleCmd(uint32_t *params);
+    void mtxTransCmd(uint32_t *params);
     void colorCmd(uint32_t param);
     void normalCmd(uint32_t param);
     void texCoordCmd(uint32_t param);
-    void vtx16Cmd(std::vector<uint32_t> &params);
+    void vtx16Cmd(uint32_t *params);
     void vtx10Cmd(uint32_t param);
     void vtxXYCmd(uint32_t param);
     void vtxXZCmd(uint32_t param);
@@ -249,12 +251,12 @@ private:
     void speEmiCmd(uint32_t param);
     void lightVectorCmd(uint32_t param);
     void lightColorCmd(uint32_t param);
-    void shininessCmd(std::vector<uint32_t> &params);
+    void shininessCmd(uint32_t *params);
     void beginVtxsCmd(uint32_t param);
     void swapBuffersCmd(uint32_t param);
     void viewportCmd(uint32_t param);
-    void boxTestCmd(std::vector<uint32_t> &params);
-    void posTestCmd(std::vector<uint32_t> &params);
+    void boxTestCmd(uint32_t *params);
+    void posTestCmd(uint32_t *params);
     void vecTestCmd(uint32_t param);
 
     void addEntry(Entry entry);
