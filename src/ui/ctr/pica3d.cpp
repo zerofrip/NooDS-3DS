@@ -344,13 +344,21 @@ namespace {
                 // centres, NooDS at integer positions (coverage already matches; Pokemon B2 battle sprites: every other row
                 // one texel off). Gradient of the plane through the first three vertices (affine; small error with perspective)
                 float sOff = 0, tOff = 0;
+                // Geometry moved down by 7/16 row: the PICA tests coverage at sample centres (y + 0.5), NooDS at the row (y). Without it
+                // the PICA covered an extra row under nearly horizontal top edges, with texture coordinates outside the polygon (Pokemon B2
+                // state of 2026-12-01: a dark one-row line, the texture's opposite edge). Not a full half row: a centre exactly on an
+                // axis-aligned edge is outside for the PICA, so 0.5 lost the top rows (gx3dtests T1-T7). debug 1024: no shift
+                float ys = (Pica3D::debug & 1024) ? 0.0f : 7.0f / 16.0f;
                 if (te) {
                     float x0 = v[0]->x, y0 = v[0]->y, x1 = v[1]->x - x0, y1 = v[1]->y - y0, x2 = v[2]->x - x0, y2 = v[2]->y - y0;
                     float det = x1 * y2 - x2 * y1;
                     if (det > 0.5f || det < -0.5f) {
                         float s1 = v[1]->s - v[0]->s, s2 = v[2]->s - v[0]->s, t1 = v[1]->t - v[0]->t, t2 = v[2]->t - v[0]->t;
-                        sOff = 0.5f * ((s1 * y2 - s2 * y1) + (x1 * s2 - x2 * s1)) / det;   // 0.5 * (ds/dx + ds/dy)
-                        tOff = 0.5f * ((t1 * y2 - t2 * y1) + (x1 * t2 - x2 * t1)) / det;
+                        // 0.5 * ds/dx + (0.5 - ys) * ds/dy: the geometry is moved down by ys rows (below), so the sample centre lies
+                        // (0.5, 0.5 - ys) from NooDS's sample position
+                        float yc = 0.5f - ys;
+                        sOff = (0.5f * (s1 * y2 - s2 * y1) + yc * (x1 * s2 - x2 * s1)) / det;
+                        tOff = (0.5f * (t1 * y2 - t2 * y1) + yc * (x1 * t2 - x2 * t1)) / det;
                     }
                     // Plus 1/256 texel: NooDS lands exactly on texel edges at exact scales (2x sprites) and takes that texel;
                     // the PICA's interpolation error could fall just below it
@@ -369,7 +377,7 @@ namespace {
                         VtxTc &oc = tbuf[nv];
                         Vtx &o = vbuf[nv++];
                         o.x = (s->x / 256.0f - 1.0f) * w;
-                        o.y = (1.0f - s->y / 192.0f) * w;
+                        o.y = (1.0f - (s->y + ys) / 192.0f) * w;
                         // Z polygons: z_ndc = -d (screen-linear, F5); W-buffer polygons (design 4, T2): the PICA's W-buffer mode takes the
                         // depth from clip z without the divide, interpolated perspective-correctly, so clip z = -w / 2^24 gives NooDS's order
                         if (p.wBuffer) o.z = -(float)s->w / 16777216.0f;

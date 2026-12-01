@@ -325,3 +325,13 @@ Status (2026-12-01): implemented as designed (`pica3d.cpp`; counters in the log 
 - V2: the two states of 2026-12-01 give the same numbers as before (SM64DS 2.7 %, Pokemon B2 0.2-0.6 %, no coverage mismatch in SM64DS);
   game scenes with shadows are open (states from the owner).
 - V3: 16.5-17.0 frames per second in the SM64DS state check (16.7 before).
+
+## 15. Row sampling offset (2026-12-01)
+NooDS evaluates polygon edges at the row (y), the PICA at sample centres (y + 0.5). Under nearly horizontal top edges the PICA covered an
+extra row whose texture coordinates (with the half-sample correction of section 12) lay outside the polygon: a dark one-row line from the
+texture's opposite edge (owner report, Pokemon B2 overworld; hi-res row 74, about 34 samples). The geometry is now moved down by 7/16 row
+and the texture correction is 0.5 * d/dx + 1/16 * d/dy. A full half row lost the top rows of axis-aligned polygons (a centre exactly on an
+edge is outside for the PICA): T1-T7 differed in 0.2-0.9 % of the pixels; with 7/16 they are exact again. `p3ddebug=1024` restores the old rule.
+Console, one-row streaks in the 3D samples of that scene: 128 before, 41 after (the software renderer itself has 33); Pokemon B2 state of
+2026-12-01 morning: coverage mismatch 0.32 -> 0.23 %, colour 0.5 -> 0.33 %; SM64DS state unchanged (2.7 %); the overworld scene's colour
+difference rose from 1.0 to 1.15 % (mostly single samples along sloped edges).
