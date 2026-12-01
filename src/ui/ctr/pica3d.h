@@ -31,6 +31,7 @@ struct Pica3DStats {
     uint32_t textured = 0, shadow = 0, wireframe = 0, wbuffer = 0, depthEqual = 0, skippedW = 0;   // per second, features not (yet) handled
     uint32_t shadowD1 = 0, shadowD2 = 0, shadowD3 = 0, shadowD5 = 0, shadowD6 = 0;   // per second, shadow deviations D1-D6 (design 14)
     uint32_t fogFrames = 0, fogDF1 = 0, fogDF2 = 0, fogDF3 = 0, fogDF4a = 0, fogDF4b = 0, fogDF5 = 0, fogDF7 = 0;   // design 16; DF2: max of 128
+    uint32_t edgeFrames = 0, edgeDE1 = 0, edgeDE2 = 0, edgeDE3 = 0, edgeDE4 = 0, edgeDE9 = 0, edgeDE10 = 0, edgeDE11 = 0;   // design 17
     uint64_t buildTicks = 0, gpuTicks = 0, convTicks = 0, waitTicks = 0;   // gpu: submission; wait: the overlap that was left
 };
 

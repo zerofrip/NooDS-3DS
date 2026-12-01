@@ -1,8 +1,9 @@
-// gx3dtests: test scenes T1-T5 of docs/PICA3D_M3_DESIGN.md section 9, T6-T7 of section 14 and T8-T10 of section 16. Scene k is shown
-// for 3D frames 60k+1 .. 60k+60 (k = 0..10), then the cycle repeats; the 3D frame number is counted from the first swap. Compared through
+// gx3dtests: test scenes T1-T5 of docs/PICA3D_M3_DESIGN.md section 9, T6-T7 of section 14, T8-T10 of section 16 and T11-T14 of
+// section 17. Scene k is shown for 3D frames 60k+1 .. 60k+60 (k = 0..14), then the cycle repeats; the 3D frame number is counted from the first swap. Compared through
 // dump3d frames 30, 90, ... T1 Z order, T2 W-buffer, T3 depth-equal decal, T4 texture orientation, T5a translucency with blending, T5b
 // without blending, T6 shadow polygons, T7 a translucent clear plane with a polygon ID, T8 fog, T9 fog with the W-buffer, T10 fog with
-// DS table borders inside PICA LUT entries.
+// DS table borders inside PICA LUT entries, T11 edge marking, T12 edge marking with fog and clear ID 57, T13 edge marking with perspective
+// and rotated quads, T14 the same with the W-buffer.
 #include <nds.h>
 
 #define POLY_DEPTHTEST_EQUAL   BIT(14)   // POLYGON_ATTR bit 14 (GBATEK), not named in this libnds
@@ -84,6 +85,45 @@ static void fogSceneW(void) {
         glPopMatrix(1);
     }
 }
+static void quadT(int x0, int y0, int x1, int y1, int z);
+// T11/T12 geometry (design 17 V1): screen-axis-aligned quads, orthographic far 2.0, clear ID 0; fog: the fog bit on part of the quads
+static void edgeScene(bool fog) {
+    int F = fog ? POLY_FOG : 0, O = POLY_ALPHA(31) | POLY_CULL_NONE;
+    glPolyFmt(O | F | POLY_ID(1));  quadf(-7, 2.5f, -5, 4.5f, -0.5f, -0.5f, 200, 200, 200);        // Q1 in front of the clear plane
+    glPolyFmt(O | POLY_ID(9));      quadf(-5.5f, 2, -3, 4.5f, -1.0f, -1.0f, 120, 120, 160);       // Q2 behind Q1, overlapping it
+    glPolyFmt(O | F | POLY_ID(17)); quadf(-2, 3, 0, 5, -0.8f, -0.8f, 160, 200, 120);              // Q3 two quads sharing an edge
+    glPolyFmt(O | F | POLY_ID(17)); quadf(0, 3, 2, 5, -0.8f, -0.8f, 160, 200, 120);
+    glPolyFmt(O | F | POLY_ID(26)); quadf(3, 2, 7, 5, -1.2f, -1.2f, 120, 160, 200);               // Q5
+    glPolyFmt(O | POLY_ID(0));      quadf(2.5f, 3, 5, 4, -0.6f, -0.6f, 220, 160, 100);            // Q4 ID 0 = clear ID, partly over Q5
+    glPolyFmt(O | POLY_ID(33) | POLY_MODULATION);                                                 // Q6 transparent texels
+    glBindTexture(0, texHoles); quadT(-7, -2, -3, 2, floattov16(-0.7f)); glBindTexture(0, 0);
+    glPolyFmt(O | POLY_ID(49));     quadf(-1, -3, 3, 0, -1.8f, -1.8f, 100, 100, 100);             // Q8
+    glPolyFmt(O | F | POLY_ID(41)); quadf(-2, -2, 2, 1, -0.3f, -1.6f, 200, 120, 200);             // Q7 sloped in depth across x
+    // Q9 (top-left corner) and Q10 (bottom-right corner) reach outside the image: v16 vertices stay inside -8..8, so they are translated
+    glPolyFmt(O | POLY_ID(57));     glPushMatrix(); glTranslatef32(floattof32(-8), floattof32(6), 0);
+    quadf(-1, -1, 1, 1, -0.4f, -0.4f, 200, 200, 100); glPopMatrix(1);                             // Q9: x -9..-7, y 5..7
+    glPolyFmt(O | F | POLY_ID(2));  glPushMatrix(); glTranslatef32(floattof32(8), floattof32(-6), 0);
+    quadf(-1, -1, 1, 1, -0.4f, -0.4f, 100, 200, 200); glPopMatrix(1);                             // Q10: x 7..9, y -7..-5
+    glPolyFmt(O | POLY_ID(10));     quadf(3, -2, 6, 1, -1.0f, -1.0f, 180, 140, 100);              // Q11
+    glPolyFmt(O | F | POLY_ID(25)); quadf(-7, -5.5f, -3, -3, -1.0f, -1.0f, 140, 140, 200);        // Q12 wall
+    glPolyFmt(O | POLY_ID(18) | POLY_DEPTHTEST_EQUAL); quadf(-6, -5, -3, -3.5f, -1.0f, -1.0f, 240, 240, 240);   // Q12 decal, to the wall's edge
+    glPolyFmt(O | POLY_ID(57));     glPushMatrix(); glTranslatef32(floattof32(-8.25f), floattof32(-6.25f), 0);
+    quadf(-0.75f, -0.75f, 0.75f, 0.75f, -0.4f, -0.4f, 200, 100, 200); glPopMatrix(1);             // Q13: x -9..-7.5, y -7..-5.5 (bottom-left)
+    glPolyFmt(POLY_ALPHA(16) | POLY_CULL_NONE | POLY_ID(60)); quadf(5, -3, 7, 0, -0.4f, -0.4f, 255, 255, 255);   // over Q11's edge
+}
+// T13 (design 17 V1c): perspective projection, quads rotated about z and tilted, overlapping, four IDs
+static void edgeSceneP(void) {
+    int O = POLY_ALPHA(31) | POLY_CULL_NONE;
+    glTranslatef32(0, 0, floattof32(-6));
+    glPolyFmt(O | POLY_ID(9));  glPushMatrix(); glTranslatef32(floattof32(0.5f), 0, floattof32(-1)); glRotateZ(-35); glRotateY(40);
+    quadf(-2, -1.5f, 2, 1.5f, 0, 0, 120, 120, 160); glPopMatrix(1);
+    glPolyFmt(O | POLY_ID(1));  glPushMatrix(); glTranslatef32(floattof32(-1.5f), floattof32(0.5f), 0); glRotateZ(20); glRotateX(30);
+    quadf(-1.5f, -1, 1.5f, 1, 0, 0, 200, 200, 200); glPopMatrix(1);
+    glPolyFmt(O | POLY_ID(17)); glPushMatrix(); glTranslatef32(floattof32(1.5f), floattof32(-1), floattof32(0.5f)); glRotateZ(60);
+    quadf(-0.8f, -0.8f, 0.8f, 0.8f, 0, 0, 160, 200, 120); glPopMatrix(1);
+    glPolyFmt(O | POLY_ID(26)); glPushMatrix(); glTranslatef32(floattof32(-2), floattof32(-1.5f), floattof32(-0.5f)); glRotateZ(10); glRotateY(-50);
+    quadf(-1, -1, 1, 1, 0, 0, 120, 160, 200); glPopMatrix(1);
+}
 static void quadT(int x0, int y0, int x1, int y1, int z) {   // textured, the whole 8 x 8 texture
     glColor3b(255, 255, 255);
     glBegin(GL_QUADS);
@@ -102,6 +142,9 @@ int main(void) {
     glDisable(GL_ANTIALIAS);
     glClearPolyID(63);
     glClearDepth(0x7FFF);
+    static const u16 outline[8] = { RGB15(31, 0, 0), RGB15(0, 31, 0), RGB15(0, 0, 31), RGB15(31, 31, 0), RGB15(31, 0, 31), RGB15(0, 31, 31),
+                                    RGB15(31, 31, 31), RGB15(16, 0, 31) };
+    for (int i = 0; i < 8; i++) glSetOutlineColor(i, outline[i]);
     glViewport(0, 0, 255, 191);
     vramSetBankA(VRAM_A_TEXTURE);
     vramSetBankE(VRAM_E_TEX_PALETTE);
@@ -128,19 +171,21 @@ int main(void) {
     glMatrixMode(GL_MODELVIEW);
 
     for (int frame = 0; ; frame++) {
-        int scene = (frame / 60) % 11;
+        int scene = (frame / 60) % 15;
         bool blend = (scene != 5);
         if (blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
         // T5: clear alpha 0 (the left half) shows "over clear alpha 0"; T7: clear alpha 16 with clear polygon ID 7
         glClearColor(4, 4, 8, (scene == 4 || scene == 5) ? 0 : (scene == 7) ? 16 : 31);
-        glClearPolyID((scene == 7) ? 7 : 63);
+        glClearPolyID((scene == 7) ? 7 : (scene == 11) ? 0 : (scene == 12) ? 57 : (scene >= 13) ? 5 : 63);
         glClearDepth((scene == 8 || scene == 10) ? 0x6000 : 0x7FFF);
         if (scene == 8 || scene == 10) GFX_CLEAR_COLOR = RGB15(4, 4, 8) | BIT(15) | (31 << 16) | (63 << 24);   // with the clear fog bit
-        if (scene < 8) glDisable(GL_FOG);
+        if (scene < 8 || scene == 11 || scene >= 13) glDisable(GL_FOG);
+        if (scene >= 11) glEnable(GL_OUTLINE); else glDisable(GL_OUTLINE);
         glMatrixMode(GL_PROJECTION);
         glLoadIdentity();
         if (scene == 9) gluPerspective(60, 256.0f / 192.0f, 0.1f, 2000);
-        else glOrthof32(floattof32(-8), floattof32(8), floattof32(-6), floattof32(6), floattof32(0.1), floattof32((scene == 8 || scene == 10) ? 2.0f : 100));
+        else if (scene >= 13) gluPerspective(60, 256.0f / 192.0f, 0.1f, 100);
+        else glOrthof32(floattof32(-8), floattof32(8), floattof32(-6), floattof32(6), floattof32(0.1), floattof32((scene == 8 || scene >= 10) ? 2.0f : 100));
         glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
         glBindTexture(0, 0);
@@ -233,8 +278,19 @@ int main(void) {
             fogSetup(1, 0x123, 1);
             fogScene();
             break;
+        case 11: // T11 edge marking (design 17 V1)
+            edgeScene(false);
+            break;
+        case 12: // T12 (V1b): the T11 geometry with fog (T8 settings), the fog bit on part of the quads, clear ID 57
+            fogSetup(0, 0x400, 0);
+            edgeScene(true);
+            break;
+        case 13: // T13 (V1c): perspective, rotated quads
+        case 14: // T14 (V1d): the same with the W-buffer
+            edgeSceneP();
+            break;
         }
-        glFlush((scene == 1) ? GL_WBUFFERING : (scene == 9) ? (GL_WBUFFERING | GL_TRANS_MANUALSORT) : (scene >= 6) ? GL_TRANS_MANUALSORT : 0);
+        glFlush((scene == 1) ? GL_WBUFFERING : (scene == 9 || scene == 14) ? (GL_WBUFFERING | GL_TRANS_MANUALSORT) : (scene >= 6) ? GL_TRANS_MANUALSORT : 0);
         swiWaitForVBlank();
     }
     return 0;

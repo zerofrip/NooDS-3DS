@@ -236,6 +236,10 @@ Section 16 (M3c fog), Fable reviews: revision 1 FAIL (8: wShift applied twice, s
 condition, R1 at step 0, verification gaps), revision 2 FAIL (4: depth-writing deferred batches in G1, the PICA's single stencil reference,
 the LUT's 11-bit value, T10 testing almost nothing), revision 3 FAIL (2: fog-0 shadow marks, batches not split by the fog bit),
 revision 4 PASS.
+Section 17 (M3c edge marking), Fable reviews: revision 1 FAIL (7: dropping the edge bit marks texture-hole borders, Q6's expectation, clear
+ID 0 hides the clear fill / border / strip, no perspective scene, E0's stencil op unspecified, missing deviations (wireframe, DE8, depth-equal
+depth), section 12's VRAM-target finding), revision 2 FAIL (3: the code changed during the review, the T13 rule could not fail, no status),
+revision 3 PASS (non-blocking notes applied afterwards: no pass without owner batches, `edgeInit` cleanup, text; T11-T14 re-run unchanged).
 
 ## 14. M3c addendum A: shadow polygons (2026-12-01)
 Reference semantics (the software renderer, `gpu_3d_renderer.cpp`, mask group tracking and the shadow pixel tests in `drawPolygon`):
@@ -440,3 +444,179 @@ Status of section 16 (2026-12-01): implemented as designed (`pica3d.cpp`, log li
   translucent quad over it unfogged (38.9 %), the once-only code (8192) fogs the fog-1 decal twice (2.1 %).
 - V2: T1-T7 unchanged (0 differing pixels); the SM64DS and Pokemon B2 states unchanged. V2b (a game scene with fog) is open.
 - V3: 16.8 frames per second in the SM64DS state check.
+
+## 17. M3c addendum C: edge marking (2026-12-01, revision 3)
+Reference semantics (the software renderer, `finishScanline` edge block, the attribute writes in `drawPolygon`, the clear in `drawScanline1`):
+- R1 With DISP3DCNT bit 5, after all polygons, each pixel p whose attribute edge bit (bit 14) is set takes the edge colour
+  `edgeColor[id(p) >> 3]` (RGB5, alpha 31; attribute edge alpha 0x20) if at least one of its four neighbours q has `id(q) != id(p)` and
+  `depth(p) < depth(q)` (strict). Neighbours outside the 512 x 384 image count as the clear plane (clear polygon ID, clear depth). `id` is
+  the opaque polygon ID (attribute bits 0-5), `depth` the final stored depth of the front layer. All comparisons are per high-resolution
+  pixel (the reference dumps use `resShift` 1).
+- R2 `id`: the clear plane's is the clear polygon ID (CLEAR_COLOR bits 24-29); an opaque pixel write (final alpha 63) sets the polygon's
+  ID; a translucent write keeps it. Edge bit: 0 for the clear plane; an opaque write sets it iff the pixel lies in the polygon's left or
+  right edge span (`x <= x2 || x >= x3`) or on its top or bottom line, whatever the texel (alpha-0 texels are not written at all, so a
+  pixel beside a texture hole is not on an edge); a translucent write keeps it. Wireframe polygons (alpha 0) write only their edge spans,
+  as opaque pixels with ID and edge bit. Depth as in section 16 R3 (translucent polygons change it only with `transNewDepth`; opaque
+  pixels always; a depth-equal polygon stores its own depth where it passes within its margin).
+- R3 The edge colour replaces the pixel (also a translucent result drawn over it). Fog (section 16) runs after it and fogs the edge colour by
+  the pixel's own fog bit and depth; anti-aliasing (bit 4, not modelled) would then blend a marked pixel half with the back layer.
+- R4 (coverage, not edge marking) With bit 4 or 5 set NooDS does not apply its `hideLeft` / `hideRight` bounds, so a sloped silhouette
+  gains the hidden edge span (one high-resolution pixel for Y-major edges, the whole span in x for X-major ones). The backend's coverage is
+  unchanged (DE8).
+
+Reformulation. p is marked iff `E(p)` and some neighbour q = p + d has `id(q) != id(p)` and `D(q) > D(p)`.
+- `E(p)` is approximated per polygon ID: p is on an edge if at least one neighbour is not covered by the geometry (no texture, no alpha test)
+  of an owner batch (below) with p's ID. A neighbour in a texture hole of p's own polygon is covered, so hole borders are not marked (as in
+  NooDS); a neighbour outside all owner geometry with p's ID is not. The differences (DE5): "the mesh" is all owner geometry with that ID,
+  also separate objects; internal polygon edges inside it count as interior (NooDS: edge), which matters only where such a pixel has a
+  different-ID, deeper neighbour inside that geometry (a texture hole, or a translucent texel of a deferred alpha-63 polygon, along an
+  internal edge; or a neighbour whose same-ID geometry lies behind a nearer different-ID surface that is still deeper than p).
+- `D(q) > D(p)`: in the backend's buffer (LESS/LEQUAL tests that write) the stored depth at q is the minimum over the depth-writing fragments
+  that reached q and the clear depth. So it holds iff no depth-writing fragment at q and not the clear plane has a depth `<= D(p)`. The
+  backend re-draws every depth-writing batch translated by -d (q's fragments land on p) with depth LEQUAL against the stored depth, plus the
+  clear plane; any pass rules d out for p. Whole-pixel translation keeps each fragment's coverage, interpolated depth and texture
+  coordinates (so also the alpha-test discards). NooDS's depth-equal polygons store their own depth within the margin instead (DE11).
+- `id(q)`: needs q's owner, which the depth buffer does not give at p. The backend renders an ID image T2 (a second colour buffer that shares
+  the main depth/stencil buffer) and samples it as a texture at p and at p + d.
+- Clear-plane pixels are never marked in NooDS (edge bit 0). In the backend no draw is needed for them: a clear-plane pixel has the clear ID in
+  T2, as its clear neighbours and the out-of-image border, and every polygon neighbour q kills it in E1c (q's fragments are not deeper than
+  the clear depth). A polygon pixel next to the clear plane is marked unless it is stored at exactly the clear depth (DE7).
+
+Design: only frames with bit 5 (`edgePass`) and at least one owner batch (without one T2 is all clear ID and nothing can be marked); other
+frames are drawn and batched exactly as before. In edge frames the opaque batches are split
+by polygon ID (as in shadow frames) and the deferred batches by alpha 63 (`opq`, as in fog frames). Owner batches: kind 0 opaque batches and
+kind 0 deferred batches with polygon alpha 63 (their full-alpha texels are opaque writes).
+- Resources: T2, a 512 x 512 RGBA8 texture in VRAM (1 MB, allocated at the first edge frame; if that fails the frame has no edge marking,
+  counted DE9); its first 512 x 384 pixels are the colour buffer of a frame buffer T2fb = the main frame buffer with T2 as colour buffer (the
+  shared 8 x 8 tile layout section 7's TextureCopy relies on; row 0 at t = 1). ID encoding: R = G = B = 4 * id (A: the fragment's alpha,
+  unused); the clear ID alike. A second shader program instance of `display3d.v.pica` (quad with two texture coordinates, positions in the main
+  geometry's clip space through the same clip-fix matrix as its `projection` uniform; the uniform occupies the same registers as the main
+  program's, so both are rewritten before use).
+- Section 12's console GPU hangs ("one ordinary render target instead of two texture targets") were traced to command lists reaching the GPU
+  unflushed before a transfer, not to texture targets; the T2fb switch happens inside one command list, where citro3d writes
+  GPUREG_FRAMEBUFFER_FLUSH before binding the other frame buffer (`C3Di_UpdateContext`). The T11-T14 console runs (status below) ran without a
+  hang; DE9 remains the fallback.
+- citro3d uploads a combiner stage only when `C3D_GetTexEnv` was called for it after the last draw; every change of a stage goes through a
+  fresh `C3D_GetTexEnv` (a kept pointer changes the struct but not the GPU; the first console run of E0 wrote ID 0 everywhere that way).
+- Stencil during the pass (free after the main passes): bits 0-5 the owner's ID (bits 3-5 = the edge colour group), bit 6 scratch, bit 7 the
+  edge flag E; in E1 bits 0-2 and 6 are reused: bit 0 the mark M, bits 6, 1, 2 the kill bits K of the first three directions, bit 6 again
+  for the fourth. All stencil-only draws write neither colour nor depth (colour write mask 0; writing the colour back unchanged through the
+  blend measured the same speed on T11, the PICA's cost here is the pass count, not the colour traffic).
+- E0 (drawing on T2fb). A full-screen rectangle with the constant colour 4 * clear ID, depth ALWAYS without depth write, blend replace,
+  stencil ALWAYS REPLACE 0 under 0xFF (reset). Then the owner batches in list order, each with its texture and depth mode, depth EQUAL
+  without depth write, alpha test GREATER 0 (opaque batches) or GEQUAL 0xF8 (deferred alpha-63 batches: only full-alpha texels; A5I3 alpha
+  30 is 0xF7); a combiner stage after the batch's own ones replaces RGB by the constant 4 * id and passes alpha; blend replace; stencil test
+  ALWAYS with reference `id`, write mask 0x3F, ops KEEP / KEEP / REPLACE (written on depth pass only). The last owner matching the stored
+  depth wins (a depth-equal decal over its wall, as in NooDS).
+- EE (main target), per direction d: a rectangle clears bit 6 (stencil ALWAYS, REPLACE 0 under write mask 0x40); every owner batch, translated
+  by -d (E1c), untextured, no alpha test, depth ALWAYS without write, stencil EQUAL `0x40 | id` under input mask 0x3F, REPLACE
+  under write mask 0x40 (bit 6: the neighbour is covered by same-ID geometry); a rectangle with stencil EQUAL 0x80 under input mask 0x40,
+  REPLACE under write mask 0x80 (E where bit 6 is clear). Then a rectangle clears bits 0-2 and 6 (write mask 0x47); bits 3-5 and E stay.
+- E1 per direction d in (-1, 0), (1, 0), (0, -1), (0, 1), with kill bit K = 0x40, 0x02, 0x04, 0x40 (bits 1, 2 and 6 are clear after EE;
+  before the fourth direction a rectangle clears bit 6 again):
+  - c. Every depth-writing batch: kind 0 opaque, kind 0 deferred with `transNewDepth`, kind 2 with alpha 63 or `transNewDepth`; with its
+    texture, depth mode (Z or W) and alpha test GREATER 0, the clip-fix matrix multiplied by a translation of -d (one high-resolution pixel:
+    x by -2 dx / 512, y by +2 dy / 384, times w, since DS y runs down and clip y up); depth LEQUAL without depth write, stencil ALWAYS with
+    reference K, REPLACE under write mask K on pass. Afterwards K(p) = [D(p + d) <= D(p)] (some fragment of q not behind p).
+    Precision: the shader computes `x' = x + tx * w` per vertex in float24 (16-bit mantissa): the error is below 2^-16 of |w|, i.e. below
+    2^-16 * 256 = 1/256 pixel after the divide, against the rasterizer's sub-pixel steps; 2/384 itself is not exact in float24 (error about
+    2^-17 of a row). Coverage can differ from the unshifted geometry only where a pixel centre lies within that error of an edge;
+    horizontal edges are 1/16 row away from pixel centres (section 15). T13/T14 measure it with perspective and rotated polygons.
+  - d. One quad with the second program: units 0 and 1 both T2 (nearest, clamp to border, border colour = the clear ID), texture coordinate 0
+    at p's texel centre ((x + 0.5) / 512, 1 - (y + 0.5) / 512), coordinate 1 at p + d's (+dx / 512, -dy / 512). Combiner: stage 0 RGB =
+    SUBTRACT(tex1, tex0), alpha = SUBTRACT(tex0.g, tex1.g), both scale 4; stages 1 and 2 REPLACE(previous) scale 4 (x64: one ID step, 4/255,
+    saturates to 1); stage 3 alpha = ADD(previous alpha, previous R), so alpha is 1 iff `id(q) != id(p)`. Alpha test GEQUAL 0x80; stencil
+    EQUAL 0x81 under input mask `0x80 | K` (E set, K clear), REPLACE under write mask 0x01 (M = 1); no colour or depth write. For d = (0, 1)
+    the quad covers rows 0..382 and a one-row strip covers row 383 with texture coordinate 1 at t > 1 (border: NooDS's out-of-image
+    neighbour; texture rows 384..511 are never rendered). The other directions leave [0, 1] at the image border and get the border colour.
+- E2 For each edge colour group g of an owner batch (one rectangle under input mask 0x01 if all eight colours are equal): a full-screen rectangle
+  with the constant colour `edgeColor[g]` (RGB5 to 8, alpha 255), blend replace, colour and alpha written, depth ALWAYS without write,
+  stencil EQUAL `(g << 3) | 1` under input mask 0x39.
+- Then the state of the main passes is restored (main program, unshifted clip-fix matrix, attribute and buffer layout, toon table on unit 1,
+  combiner stages 2-5 reset), and the fog post-pass follows (it resets the stencil itself, G0), so the edge colour is fogged (R3).
+- Frame buffer switches: citro3d flushes the colour/depth cache when the frame buffer changes after draws (`C3Di_UpdateContext`), and binding a
+  texture clears the texture cache, so E1d reads the finished T2.
+
+Deviations (counted per frame, log line "pica3d edge per second"):
+- DE1 Deferred batches with `transNewDepth` (translucent pixels, or below-full-alpha texels of alpha-63 polygons): where they replaced the
+  depth no owner matches it in E0, so T2 keeps the clear ID or an earlier owner's ID (NooDS keeps the opaque ID under the translucent pixel);
+  E1c re-draws them without the translucent-ID rule of the main pass. Such a pixel over the clear plane has stencil group 0 and E from ID-0
+  geometry, so it can be marked in group 0's colour (when group 0 has an owner batch); NooDS keeps the clear plane's ID and edge bit 0 there.
+  Counter: edge frames with such batches.
+- DE2 Anti-aliasing (bit 4) with bit 5: NooDS blends a marked pixel half with the back layer (edge alpha 0x20); the backend writes the plain
+  edge colour. Counter: edge frames with bit 4.
+- DE3 Opaque texels of deferred polygons without `transNewDepth` (as DF5): NooDS stores their depth and ID, the backend neither. Counter:
+  edge frames with such batches.
+- DE4 Non-mask shadow polygons (mode 3): NooDS sets the ID where one with alpha 63 is drawn; E0 skips them, and E1c re-draws the depth-writing
+  ones over their whole area (the main pass draws them only on shadow-bit pixels). Counter: edge frames with kind-2 batches with alpha 63 or
+  `transNewDepth`.
+- DE5 (not counted) The per-ID edge flag (above).
+- DE6 (not counted) Two owners with exactly the same stored depth at a pixel without depth-equal polygons: NooDS keeps the first (LESS), E0 the last.
+- DE7 (not counted) A polygon pixel stored at exactly the clear depth (only depth-equal polygons can be) is marked against clear-plane
+  neighbours; NooDS's strict comparison does not mark it. Likewise a screen-parallel owner at exactly the clear depth: it fails LESS in the
+  main pass but passes E0's EQUAL, so that clear-plane pixel takes its ID and can be marked.
+- DE8 (not counted; measured by T13/T14) R4: NooDS's silhouettes in edge frames include the hidden spans, so its outline can lie one pixel
+  further out than the backend's, and where two silhouettes and the clear plane meet a corner pixel can belong to the other polygon (its
+  mark then has the other group's colour).
+- DE9 No VRAM for T2: no edge marking. Counter: frames.
+- DE10 Wireframe polygons (not drawn by the backend, section 8): NooDS draws their edge spans as opaque edge pixels with ID, so outlines on
+  and against them are missing. Counter: edge frames with wireframe polygons.
+- DE11 Depth-equal polygons store their own depth in NooDS (within the margin), not the minimum. Counter: edge frames with depth-equal batches.
+
+Verification (the gx3dtests cycle grows to 15 scenes; T1-T10 keep their frames):
+- V1 T11 (3D frames 661..720, compared at 690 on the full 512 x 384 dump): orthographic, far 2.0, clear ID 0, clear depth 0x7FFF, clear alpha
+  31, eight distinct edge colours; screen-axis-aligned quads only (no hidden spans, R4 out of the way):
+  Q1 ID 1 in front of the clear plane (outlined, group 0); Q2 ID 9 behind Q1, overlapping it (Q1 marked along the overlap, Q2 not); Q3 two
+  adjacent ID-17 quads sharing an edge at one depth (one outline, none on the seam); Q4 ID 0 (= clear ID) in front of Q5 ID 26 (Q4 marked only
+  next to Q5, not next to the clear plane); Q6 ID 33 textured with transparent 2 x 2-texel blocks (marked only on its outer border where an
+  opaque texel lies there; not around the holes); Q7 ID 41 sloped in depth across x in front of Q8 ID 49 (no marks inside Q7); Q9 ID 57 at the
+  top-left corner, partly outside the image (marked along the image border); Q10 ID 2 at the bottom-right corner covering the last row and
+  column (marked there, row 383 through the strip); Q11 ID 10 under a translucent ID-60 quad over one of its edges (edge colour, not the
+  blend); Q12 a depth-equal ID-18 decal at exactly the wall's depth on an ID-25 wall, reaching the wall's right edge (no marks between them;
+  the outline there in the decal's group 2); Q13 ID 57 at the bottom-left corner (marked along the left column and row 383).
+  Pass: 9.3 colour difference above 4: 0 samples; coverage mismatch 0.
+- V1b T12 (3D frames 721..780, at 750): T11's geometry with fog (section 16 settings of T8), the fog bit on part of the quads, and clear ID 57:
+  the edge colour fogged by the pixel's own fog bit and depth; the clear fill and the border colour non-zero: Q9 and Q13 (ID 57) unmarked
+  along the image border, Q10 (ID 2) marked there. Pass as V1.
+- V1c T13 (3D frames 781..840, at 810): perspective projection (60 degrees, far 100), four quads with IDs 1, 9, 17, 26 rotated about z,
+  three of them also tilted about x or y, overlapping; clear ID 5. T14 (3D frames 841..900, at 870): the same with the W-buffer. Pass, per scene: (1) no
+  differing sample (coverage or a channel above 4) farther than one sample from a boundary of the reference image; (2) mark sets: every
+  reference edge-colour sample has a backend sample of the same colour at most one sample away, and every backend one a reference one;
+  unmatched samples (junction corners of DE8) at most 0.5 % of the reference marks; the exact and the shifted-by-one counts are reported
+  (DE8). Rule (1) alone cannot fail for outline errors (outlines lie on reference boundaries); rule (2) can: the mutations without E1c and
+  without EE must exceed the 0.5 % on T13 and T14.
+- Mutation check (debug bits): leaving out E1c (32768), the ID test (65536, mark by depth only), the row-383 strip (131072), the group bits
+  (262144, every mark in group 0's colour), the border colour (33554432, 0 instead of the clear ID) or EE (67108864, E everywhere) must each
+  make T11 or T12 fail at the corresponding quad; so must two-pixel translations (268435456); E1c and EE must make T13 and T14 fail rule (2).
+- V2 T1-T10 unchanged (0 differing pixels); the SM64DS, Pokemon B2 and NSMB states (no bit 5) unchanged.
+- V2b A game scene with edge marking: open until a state exists (none of the three games sets bit 5 in the scenes seen so far).
+- V3 Speed: SM64DS state check not below 16.4 frames per second (no edge frames); the T11/T12 seconds with the pass on and off (debug 524288)
+  reported (the GPU time of the pass: about one millisecond per full-screen draw at 512 x 384).
+
+Status of section 17 (2026-12-01): implemented as designed (`pica3d.cpp`, log line "pica3d edge per second" with DE1-DE4, DE9-DE11).
+Console results on the final code (full 512 x 384 dumps against the software renderer):
+- V1/V1b: T11 and T12 0 differing samples; marks 3412 (T11) and 1312 (T12), all at the same position and colour. Counters: DE11 in the
+  T11/T12 seconds (the Q12 decal), DE1 at the T10/T11 switch (T10's geometry drawn with the outline bit), the others 0.
+- V1c: T13 and T14 (W-buffer): 1400 / 1409 differing samples, all within one sample of a reference boundary; reference marks 1380: 691
+  exact, 689 one sample away (DE8), 0 unmatched; backend marks: 1 unmatched in each (a junction corner of the ID-9 and ID-17 quads and
+  the clear plane that NooDS's hidden span gives to the other quad), 0.07 %.
+- Mutation checks (differing samples T11 / T12; unmatched backend marks T13 / T14): no E1c 3866 / 3831, 735 / 735 (53 %); no ID test
+  118094 / 118218 (clear-plane pixels marked as well), 150491; no row-383 strip 44 / 30 (rows 383 of Q10 and Q13); one colour 2876 / 2690;
+  border colour 0: T11 0 (clear ID 0), T12 1724 (Q9 and Q13 along the border; T13/T14 with clear ID 5 likewise); no EE 735 / 735 (Q6's
+  holes), 99 / 97 (7 %); two-pixel translations 12 / 12 on T11/T12 (fail), 6 / 6 on T13/T14 (0.43 %, below the 0.5 % rule: for large
+  flat quads a two-pixel neighbour is mostly decided like a one-pixel one). With the pass off (debug 524288) every reference mark is
+  unmatched (3412, 1312, 1380, 1380).
+- Found on the console during the work: a combiner stage changed through a kept `C3D_TexEnv` pointer is not uploaded (E0 wrote ID 0 into
+  T2 everywhere, E2 painted black); every change now goes through `C3D_GetTexEnv`. The fog pass's last stage reset had the same pattern
+  (no visible effect; fixed).
+- V2: T1-T10 native samples unchanged (0 differing pixels in all eleven); the SM64DS and Pokemon B2 states unchanged (2.7 % and 0.23 /
+  0.33 % against the software renderer, as before); the NSMB state has no 3D (screen and CPU traces equal to the PC for 556 frames).
+- V3: SM64DS state check 16.5-16.9 frames per second. T11/T12 seconds: GPU wait 28.8 ms per frame with the pass, 4.3 ms without (14.6 and
+  25.1 loops per second). About 23 full-screen draws at roughly 1 ms each (E0 1, EE 9, E1 4 quads and 1 rectangle, E2 one per used colour
+  group, eight in T11) plus the owner and depth-writer geometry nine times; a first version with 34 full-screen draws needed 37.9 ms.
+  Writing no colour in the stencil-only draws measured the same as writing it back through the blend. Not yet done: restricting the
+  full-screen draws to the 3D bounding box, and E2 through the owner geometry instead of one rectangle per group.
+- Not measured: the GEQUAL 0xF8 owner path (an alpha-63 polygon with a translucent-format texture; no test scene has one).
+- After the PASS of revision 3 (non-blocking notes): no pass in edge frames without owner batches, T2 freed when `edgeInit` fails later,
+  the text notes above; T11-T14 re-run on that code (see the review log).
+- V2b (a game scene with edge marking) is open.

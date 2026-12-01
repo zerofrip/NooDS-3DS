@@ -58,6 +58,45 @@ namespace {
     uint32_t nextId = 1;
     uint32_t lastId = 1;                  // id of the last submitted frame (diagnostic copy dump)
     float clipFix[16] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1 };
+
+    // Edge marking (design 17): the ID image T2 (VRAM, its first 512 x 384 pixels a colour buffer sharing the main depth/stencil buffer),
+    // a second instance of the screen-space quad shader, and its quads: 0..3 for the directions (-1, 0), (1, 0), (0, -1), (0, 1) (quad 3
+    // covers rows 0..382), 4 the row-383 strip of (0, 1) with texture coordinate 1 above t = 1 (the border colour, NooDS's out-of-image
+    // neighbour). Texture coordinate 0 at the pixel's texel, 1 at the neighbour's; row 0 at t = 1 (section 7's layout)
+    struct EVtx { float x, y, z, u0, v0, u1, v1; };
+    C3D_Tex edgeTex;
+    DVLB_s *edgeDvlb = nullptr;
+    shaderProgram_s edgeProgram;
+    int locEdgeProj = -1;
+    EVtx *edgeQuads = nullptr;
+    bool edgeReady = false, edgeTried = false;
+    const int edgeDirs[4][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } };
+
+    bool edgeInit() {
+        if (!C3D_TexInitVRAM(&edgeTex, 512, 512, GPU_RGBA8)) return false;
+        C3D_TexSetFilter(&edgeTex, GPU_NEAREST, GPU_NEAREST);
+        C3D_TexSetWrap(&edgeTex, GPU_CLAMP_TO_BORDER, GPU_CLAMP_TO_BORDER);
+        edgeDvlb = DVLB_ParseFile((u32 *)display3d_shbin, display3d_shbin_size);
+        if (!edgeDvlb) { C3D_TexDelete(&edgeTex); return false; }
+        shaderProgramInit(&edgeProgram);
+        shaderProgramSetVsh(&edgeProgram, &edgeDvlb->DVLE[0]);
+        locEdgeProj = shaderInstanceGetUniformLocation(edgeProgram.vertexShader, "projection");
+        edgeQuads = (EVtx *)linearAlloc(20 * sizeof(EVtx));
+        if (!edgeQuads) { shaderProgramFree(&edgeProgram); DVLB_Free(edgeDvlb); C3D_TexDelete(&edgeTex); return false; }
+        for (int k = 0; k < 5; k++) {
+            int dx = edgeDirs[k < 4 ? k : 3][0], dy = edgeDirs[k < 4 ? k : 3][1];
+            float yTop = (k == 4) ? 383.0f : 0.0f, yBot = (k == 3) ? 383.0f : 384.0f;
+            const float xs[4] = { 0, 0, 512, 512 }, ys[4] = { yTop, yBot, yTop, yBot };
+            for (int j = 0; j < 4; j++) {
+                EVtx &v = edgeQuads[k * 4 + j];
+                v.x = xs[j] / 256.0f - 1.0f; v.y = 1.0f - ys[j] / 192.0f; v.z = -0.5f;
+                v.u0 = xs[j] / 512.0f; v.v0 = 1.0f - ys[j] / 512.0f;
+                v.u1 = v.u0 + dx / 512.0f; v.v1 = (k == 4) ? 1.5f : v.v0 - dy / 512.0f;
+            }
+        }
+        GSPGPU_FlushDataCache(edgeQuads, 20 * sizeof(EVtx));
+        return true;
+    }
     bool ready = false;
     Render3DBackend be;
 
@@ -304,12 +343,17 @@ namespace {
         // Fog post-pass (design 16): DISP3DCNT bit 7 without bit 6 ("alpha only"); debug 16384 leaves it out (speed comparison)
         bool fogOn = (f.disp3DCnt & BIT(7)) && !(Pica3D::debug & 16384);
         bool fogPass = fogOn && !(f.disp3DCnt & BIT(6));
+        // Edge marking (design 17): DISP3DCNT bit 5; debug 524288 leaves it out (speed comparison)
+        bool edgePass = (f.disp3DCnt & BIT(5)) && !(Pica3D::debug & 524288);
+        if (edgePass && !edgeTried) { edgeTried = true; edgeReady = edgeInit(); }
+        if (edgePass && !edgeReady) { st.edgeDE9++; edgePass = false; }
         // Deviation counters D1-D6 (design 14). D2: NooDS's per-scanline mask group state mirrored on the CPU
         static bool lineBits[192], lineMask[192];
         if (hasShadow) { memset(lineBits, 0, sizeof(lineBits)); memset(lineMask, 0, sizeof(lineMask)); }
         bool prevMask = false, maskSeen = false, grpOther = false, grpCounted = false;
         int grpKey = -1;
         uint64_t nmIds = 0, eqOpaqueIds = 0;
+        bool wireSeen = false;   // DE10 (design 17)
         for (int pass = 0; pass < 2; pass++) {
             for (int i = 0; i < f.polygonCount; i++) {
                 const _Polygon &p = f.polygons[i];
@@ -345,7 +389,7 @@ namespace {
                     prevMask = mask;
                 }
                 if (p.mode == 3) st.shadow++;
-                if (p.alpha == 0) { st.wireframe++; continue; }      // wireframe: not drawn (counted)
+                if (p.alpha == 0) { st.wireframe++; wireSeen = true; continue; }      // wireframe: not drawn (counted)
                 TexEntry *te = nullptr;
                 if (p.textureFmt && p.sizeS >= 8 && p.sizeT >= 8 && !mask) { te = texture(f.renderer, p); st.textured++; }
                 if (te && Settings::dump3DFull == 4 && (int)p.textureAddr == Settings::dumpTexAddr && f.renderer->dumpDue()) {
@@ -372,9 +416,10 @@ namespace {
                 bool opq = p.alpha == 63;
                 if (!nb || batches[nb - 1].translucent != (pass == 1) || (pass == 1 && (batches[nb - 1].id != p.id || batches[nb - 1].newDepth != newDepth))
                     || batches[nb - 1].equal != p.depthTestEqual || batches[nb - 1].tex != te || (te && batches[nb - 1].wrap != wrap) || batches[nb - 1].mode != p.mode
-                    || batches[nb - 1].wbuf != p.wBuffer || batches[nb - 1].kind != kind || groupStart || (hasShadow && batches[nb - 1].id != p.id)
+                    || batches[nb - 1].wbuf != p.wBuffer || batches[nb - 1].kind != kind || groupStart
+                    || ((hasShadow || edgePass) && batches[nb - 1].id != p.id)
                     || (kind == 2 && batches[nb - 1].opq != opq) || (fogPass && batches[nb - 1].fog != p.fog)
-                    || (fogPass && pass == 1 && batches[nb - 1].opq != opq)) {
+                    || ((fogPass || edgePass) && pass == 1 && batches[nb - 1].opq != opq)) {
                     if (nb == 4096) break;
                     batches[nb++] = { nv, 0, pass == 1, p.id, newDepth, p.depthTestEqual, te, wrap, p.mode, p.wBuffer, kind, groupStart, opq, p.fog };
                 }
@@ -449,7 +494,7 @@ namespace {
         // and of the fog post-pass (design 16), plus the clear-plane rectangle at depth cd / 2^24 - 2^-16 (G1, G2)
         int rectFirst = nv;
         uint32_t cdepth = (f.clearDepth == 0x7FFF) ? 0xFFFFFF : ((uint32_t)f.clearDepth << 9);
-        if (hasShadow || fogPass) {
+        if (hasShadow || fogPass || edgePass) {
             static const float q[6][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, -1 }, { 1, 1 }, { -1, 1 } };
             for (int k = 0; k < 6; k++) { vbuf[nv] = { q[k][0], q[k][1], -0.5f, 1, 0, 0, 0, 1 }; tbuf[nv] = { 0, 0 }; nv++; }
             float cz = -((float)cdepth / 16777216.0f - 1.0f / 65536.0f);
@@ -481,6 +526,30 @@ namespace {
                 updateFogLut(f.fogTable, f.fogOffset & 0x7FFF, (f.disp3DCnt >> 8) & 0xF);
                 st.fogDF2 = std::max<uint32_t>(st.fogDF2, fogMaxErr);
             }
+        }
+        uint32_t edgeGroups = 0;   // edge colour groups of the owner batches; without owners nothing can be marked (T2 is all clear ID)
+        if (edgePass) {
+            // Deviation counters DE1-DE4 (design 17)
+            st.edgeFrames++;
+            for (int b = 0; b < nb; b++) {
+                const Batch &bt = batches[b];
+                if (bt.count && bt.kind == 0 && (!bt.translucent || bt.opq)) edgeGroups |= 1u << ((bt.id >> 3) & 7);
+            }
+            bool de1 = false, de3 = false, de4 = false, de11 = false;
+            for (int b = 0; b < nb; b++) {
+                const Batch &bt = batches[b];
+                if (!bt.count) continue;
+                if (bt.kind == 0 && bt.translucent && bt.newDepth) de1 = true;
+                if (bt.kind == 0 && bt.translucent && bt.opq && !bt.newDepth) de3 = true;
+                if (bt.kind == 2 && (bt.opq || bt.newDepth)) de4 = true;
+                if (bt.equal && bt.kind != 1) de11 = true;
+            }
+            if (de1) st.edgeDE1++;
+            if (f.disp3DCnt & BIT(4)) st.edgeDE2++;
+            if (de3) st.edgeDE3++;
+            if (de4) st.edgeDE4++;
+            if (wireSeen) st.edgeDE10++;
+            if (de11) st.edgeDE11++;
         }
         Pica3D::stage = 110;
         GSPGPU_FlushDataCache(vbuf, nv * sizeof(Vtx));
@@ -645,6 +714,223 @@ namespace {
                 st.drawCalls += 2;
             }
         }
+        if (edgePass && edgeGroups) {
+            // Edge-marking post-pass (design 17). Stencil: bits 0-5 the owner's polygon ID (bits 3-5 its edge colour group), bit 6 scratch,
+            // bit 7 the edge flag E; in E1 bit 0 the mark M and bits 6, 1, 2, 6 the per-direction kill bits. Debug bits (mutation checks of
+            // T11-T14): 32768 no E1c, 65536 no ID test (mark by depth only), 131072 no row-383 strip, 262144 one colour, 33554432 border
+            // colour 0 instead of the clear ID, 67108864 no EE (E everywhere), 268435456 translations of two pixels instead of one;
+            // 4194304 diagnostic: T2 drawn over the image
+            Pica3D::stage = 132;
+            uint32_t cid = (f.clearColor >> 24) & 0x3F;
+            auto idColour = [](uint32_t id) { uint32_t g = (id & 0x3F) * 4; return 0xFF000000u | (g << 16) | (g << 8) | g; };
+            auto blendReplace = []() { C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO); };
+            auto owner = [](const Batch &bt) { return bt.count && bt.kind == 0 && (!bt.translucent || bt.opq); };
+            // Main program with the clip-fix matrix translated by (tx, ty) in clip units per w, and its vertex layout
+            auto bindMain = [&](float tx, float ty) {
+                C3D_BindProgram(&program);
+                C3D_Mtx m;
+                for (int r = 0; r < 4; r++) {
+                    m.r[r].x = clipFix[r * 4 + 0]; m.r[r].y = clipFix[r * 4 + 1]; m.r[r].z = clipFix[r * 4 + 2];
+                    m.r[r].w = clipFix[r * 4 + 3] + clipFix[r * 4 + 0] * tx + clipFix[r * 4 + 1] * ty;
+                }
+                C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, locClipFix, &m);
+                C3D_AttrInfo *ai = C3D_GetAttrInfo();
+                AttrInfo_Init(ai);
+                AttrInfo_AddLoader(ai, 0, GPU_FLOAT, 4);
+                AttrInfo_AddLoader(ai, 1, GPU_FLOAT, 4);
+                AttrInfo_AddLoader(ai, 2, GPU_FLOAT, 2);
+                C3D_BufInfo *bi = C3D_GetBufInfo();
+                BufInfo_Init(bi);
+                BufInfo_Add(bi, vbuf, sizeof(Vtx), 2, 0x10);
+                BufInfo_Add(bi, tbuf, sizeof(VtxTc), 1, 0x2);
+                C3D_TexBind(1, &toonTex);
+            };
+            // Screen-space quad program with T2 on units 0 and 1
+            auto bindQuad = [&]() {
+                C3D_BindProgram(&edgeProgram);
+                C3D_Mtx m;   // the quads are in the main geometry's clip space (w = 1), so through the same fix matrix
+                for (int r = 0; r < 4; r++) { m.r[r].x = clipFix[r * 4 + 0]; m.r[r].y = clipFix[r * 4 + 1]; m.r[r].z = clipFix[r * 4 + 2]; m.r[r].w = clipFix[r * 4 + 3]; }
+                C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, locEdgeProj, &m);
+                C3D_AttrInfo *ai = C3D_GetAttrInfo();
+                AttrInfo_Init(ai);
+                AttrInfo_AddLoader(ai, 0, GPU_FLOAT, 3);
+                AttrInfo_AddLoader(ai, 1, GPU_FLOAT, 2);
+                AttrInfo_AddLoader(ai, 2, GPU_FLOAT, 2);
+                C3D_BufInfo *bi = C3D_GetBufInfo();
+                BufInfo_Init(bi);
+                BufInfo_Add(bi, edgeQuads, sizeof(EVtx), 3, 0x210);
+                C3D_TexBind(0, &edgeTex);
+                C3D_TexBind(1, &edgeTex);
+                C3D_DepthMap(true, -1.0f, 0.0f);
+            };
+            // Full-screen rectangle that only changes the stencil (colour kept, depth ALWAYS without write)
+            // Stencil-only draws: no colour or depth write (as fast as writing the colour back through the blend, measured on T11)
+            auto stencilOnly = [](GPU_TESTFUNC depthFunc) { C3D_DepthTest(true, depthFunc, (GPU_WRITEMASK)0); };
+            float shiftPx = (Pica3D::debug & 268435456) ? 2.0f : 1.0f;
+            auto stencilRect = [&](GPU_TESTFUNC func, int ref, int inMask, int wrMask) {
+                C3D_StencilTest(true, func, ref, inMask, wrMask);
+                C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+                setTexEnv(false, 0, false);
+                C3D_AlphaTest(false, GPU_ALWAYS, 0);
+                stencilOnly(GPU_ALWAYS);
+                C3D_DrawArrays(GPU_TRIANGLES, rectFirst, 6);
+                st.drawCalls++;
+            };
+            // E0: the ID image T2 on a frame buffer sharing the main depth/stencil buffer; the stencil gets the owner's ID
+            C3D_FrameBuf t2 = rt->frameBuf;
+            C3D_FrameBufColor(&t2, edgeTex.data, GPU_RB_RGBA8);
+            C3D_SetFrameBuf(&t2);
+            C3D_SetViewport(0, 0, RTW, RTH);
+            // C3D_GetTexEnv marks a stage for upload: every change goes through it (a kept pointer changes nothing on the GPU)
+            setTexEnv(false, 0, false);
+            C3D_TexEnv *e3 = C3D_GetTexEnv(3);
+            C3D_TexEnvInit(e3);
+            C3D_TexEnvSrc(e3, C3D_RGB, GPU_CONSTANT, GPU_CONSTANT, GPU_CONSTANT);
+            C3D_TexEnvFunc(e3, C3D_RGB, GPU_REPLACE);
+            C3D_TexEnvColor(e3, idColour(cid));
+            C3D_DepthMap(true, -1.0f, 0.0f);
+            C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_COLOR);
+            C3D_AlphaTest(false, GPU_ALWAYS, 0);
+            blendReplace();
+            C3D_StencilTest(true, GPU_ALWAYS, 0, 0xFF, 0xFF);
+            C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+            C3D_DrawArrays(GPU_TRIANGLES, rectFirst, 6);
+            st.drawCalls++;
+            for (int b = 0; b < nb; b++) {
+                const Batch &bt = batches[b];
+                if (!owner(bt)) continue;
+                setup(bt);
+                C3D_TexEnvColor(C3D_GetTexEnv(3), idColour(bt.id));
+                C3D_DepthTest(true, GPU_EQUAL, GPU_WRITE_COLOR);
+                if (bt.translucent) C3D_AlphaTest(true, GPU_GEQUAL, 0xF8);   // only the full-alpha texels are opaque writes
+                else C3D_AlphaTest(true, GPU_GREATER, 0);
+                blendReplace();
+                C3D_StencilTest(true, GPU_ALWAYS, bt.id & 0x3F, 0xFF, 0x3F);   // on depth pass only
+                C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+                C3D_DrawArrays(GPU_TRIANGLES, bt.first, bt.count);
+                st.drawCalls++;
+            }
+            C3D_TexEnvInit(C3D_GetTexEnv(3));
+            C3D_FrameDrawOn(rt);   // flushes T2 (citro3d, after draws) and returns to the main target
+            // EE: the edge flag E (bit 7) where some neighbour is not covered by the geometry (no alpha test) of an owner batch with the
+            // pixel's ID: per direction, bit 6 = covered, then E where bit 6 is clear
+            if (Pica3D::debug & 67108864) stencilRect(GPU_ALWAYS, 0x80, 0xFF, 0x80);
+            else for (int dir = 0; dir < 4; dir++) {
+                stencilRect(GPU_ALWAYS, 0, 0xFF, 0x40);
+                bindMain(-2.0f * shiftPx * edgeDirs[dir][0] / RTW, 2.0f * shiftPx * edgeDirs[dir][1] / RTH);
+                setTexEnv(false, 0, false);
+                C3D_DepthMap(true, -1.0f, 0.0f);
+                C3D_AlphaTest(false, GPU_ALWAYS, 0);
+                stencilOnly(GPU_ALWAYS);
+                C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+                for (int b = 0; b < nb; b++) {
+                    const Batch &bt = batches[b];
+                    if (!owner(bt)) continue;
+                    C3D_StencilTest(true, GPU_EQUAL, 0x40 | (bt.id & 0x3F), 0x3F, 0x40);
+                    C3D_DrawArrays(GPU_TRIANGLES, bt.first, bt.count);
+                    st.drawCalls++;
+                }
+                bindMain(0, 0);
+                stencilRect(GPU_EQUAL, 0x80, 0x40, 0x80);
+            }
+            stencilRect(GPU_ALWAYS, 0, 0xFF, 0x47);   // bit 6 and bits 0-2 (M at bit 0) cleared; the group bits 3-5 stay
+            // E1: per direction, kill bit K_d (bits 6, 1, 2, then 6 again) where a depth-writing fragment of q = p + d is not behind p, then
+            // M (bit 0) where E, not K_d and id(q) != id(p). Bits 1, 2 and 6 are clear after EE; bit 6 is cleared again before the last
+            // direction. The clear plane needs no draw: a clear-plane pixel has the clear ID, like its clear neighbours, and its polygon
+            // neighbours kill it in E1c
+            static const int killBit[4] = { 0x40, 0x02, 0x04, 0x40 };
+            edgeTex.border = (Pica3D::debug & 33554432) ? 0xFF000000u : idColour(cid);
+            for (int dir = 0; dir < 4; dir++) {
+                int dx = edgeDirs[dir][0], dy = edgeDirs[dir][1], kb = killBit[dir];
+                if (dir == 3) stencilRect(GPU_ALWAYS, 0, 0xFF, 0x40);
+                // c
+                if (!(Pica3D::debug & 32768)) {
+                    bindMain(-2.0f * shiftPx * dx / RTW, 2.0f * shiftPx * dy / RTH);
+                    C3D_StencilTest(true, GPU_ALWAYS, kb, 0xFF, kb);
+                    C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+                    for (int b = 0; b < nb; b++) {
+                        const Batch &bt = batches[b];
+                        if (!bt.count) continue;
+                        bool writer = (bt.kind == 0 && (!bt.translucent || bt.newDepth)) || (bt.kind == 2 && (bt.opq || bt.newDepth));
+                        if (!writer) continue;
+                        setup(bt);
+                        C3D_AlphaTest(true, GPU_GREATER, 0);
+                        stencilOnly(GPU_LEQUAL);
+                        C3D_DrawArrays(GPU_TRIANGLES, bt.first, bt.count);
+                        st.drawCalls++;
+                    }
+                }
+                // d: the ID test on T2 (units 0 and 1) in one quad: RGB = sat(4 (q - p)), alpha = sat(4 (p - q)), both x4 twice more,
+                // then alpha = alpha + R (one ID step, 4/255, times 64 saturates to 1)
+                bindQuad();
+                C3D_AlphaTest(!(Pica3D::debug & 65536), GPU_GEQUAL, 0x80);
+                stencilOnly(GPU_ALWAYS);
+                C3D_StencilTest(true, GPU_EQUAL, 0x81, 0x80 | kb, 0x01);
+                C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+                for (int k = 0; k < 4; k++) {
+                    C3D_TexEnv *e = C3D_GetTexEnv(k);
+                    C3D_TexEnvInit(e);
+                    if (k == 0) {
+                        C3D_TexEnvSrc(e, C3D_RGB, GPU_TEXTURE1, GPU_TEXTURE0, GPU_PRIMARY_COLOR);
+                        C3D_TexEnvFunc(e, C3D_RGB, GPU_SUBTRACT);
+                        C3D_TexEnvSrc(e, C3D_Alpha, GPU_TEXTURE0, GPU_TEXTURE1, GPU_PRIMARY_COLOR);
+                        C3D_TexEnvOpAlpha(e, GPU_TEVOP_A_SRC_G, GPU_TEVOP_A_SRC_G, GPU_TEVOP_A_SRC_ALPHA);
+                        C3D_TexEnvFunc(e, C3D_Alpha, GPU_SUBTRACT);
+                    }
+                    if (k == 3) {
+                        C3D_TexEnvSrc(e, C3D_Alpha, GPU_PREVIOUS, GPU_PREVIOUS, GPU_PRIMARY_COLOR);
+                        C3D_TexEnvOpAlpha(e, GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_ALPHA);
+                        C3D_TexEnvFunc(e, C3D_Alpha, GPU_ADD);
+                    }
+                    else C3D_TexEnvScale(e, C3D_Both, GPU_TEVSCALE_4);
+                }
+                C3D_DrawArrays(GPU_TRIANGLE_STRIP, dir * 4, 4);
+                st.drawCalls++;
+                if (dir == 3 && !(Pica3D::debug & 131072)) { C3D_DrawArrays(GPU_TRIANGLE_STRIP, 16, 4); st.drawCalls++; }
+                C3D_TexEnvInit(C3D_GetTexEnv(2));
+                C3D_TexEnvInit(C3D_GetTexEnv(3));
+                bindMain(0, 0);
+            }
+            // E2: the edge colour of the owner's group where M is set
+            bool oneColour = (Pica3D::debug & 262144) != 0;
+            if (!oneColour) {
+                oneColour = true;
+                for (int g = 1; g < 8; g++) if ((f.edgeColor[g] & 0x7FFF) != (f.edgeColor[0] & 0x7FFF)) oneColour = false;
+            }
+            for (int g = 0; g < (oneColour ? 1 : 8); g++) {
+                if (!oneColour && !(edgeGroups & (1u << g))) continue;   // only the groups of owner batches can be marked
+                uint16_t c = f.edgeColor[g];
+                uint32_t col = 0xFF000000u | (rgb5To8((c >> 10) & 0x1F) << 16) | (rgb5To8((c >> 5) & 0x1F) << 8) | rgb5To8(c & 0x1F);
+                setTexEnv(false, 0, false);
+                C3D_TexEnv *e0 = C3D_GetTexEnv(0);
+                C3D_TexEnvSrc(e0, C3D_Both, GPU_CONSTANT, GPU_CONSTANT, GPU_CONSTANT);
+                C3D_TexEnvFunc(e0, C3D_Both, GPU_REPLACE);
+                C3D_TexEnvColor(e0, col);
+                C3D_DepthMap(true, -1.0f, 0.0f);
+                C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_COLOR);
+                C3D_AlphaTest(false, GPU_ALWAYS, 0);
+                blendReplace();
+                C3D_StencilTest(true, GPU_EQUAL, (g << 3) | 1, oneColour ? 0x01 : 0x39, 0);
+                C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP);
+                C3D_DrawArrays(GPU_TRIANGLES, rectFirst, 6);
+                st.drawCalls++;
+            }
+            if (Pica3D::debug & 4194304) {
+                // Diagnostic: T2 itself over the image (grey 4 * ID)
+                bindQuad();
+                C3D_TexEnv *e0 = C3D_GetTexEnv(0);
+                C3D_TexEnvInit(e0);
+                C3D_TexEnvSrc(e0, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvSrc(e0, C3D_Alpha, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvInit(C3D_GetTexEnv(1));
+                C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_COLOR);
+                C3D_AlphaTest(false, GPU_ALWAYS, 0);
+                C3D_StencilTest(false, GPU_ALWAYS, 0, 0, 0);
+                blendReplace();
+                C3D_DrawArrays(GPU_TRIANGLE_STRIP, 0, 4);
+                bindMain(0, 0);
+            }
+        }
         if (fogPass) {
             // Fog post-pass (design 16). Stencil = fog code: 0 none yet, 1 fog bit 0, 2 fog bit 1, 3 fogged. Debug bits (mutation check of
             // T8): 2048 no fog-0 marks, 4096 no clear rectangle, 8192 the once-only code left out (2 and 3 both pass G2)
@@ -720,7 +1006,7 @@ namespace {
                 if (!bt.count || bt.kind == 1 || !bt.fog) continue;
                 if (!bt.translucent || (bt.kind == 2 && bt.opq) || bt.newDepth) apply(&bt);
             }
-            C3D_TexEnvInit(e2);
+            C3D_TexEnvInit(C3D_GetTexEnv(2));   // C3D_GetTexEnv marks the stage for upload
             C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
         }
         Pica3D::stage = 140;

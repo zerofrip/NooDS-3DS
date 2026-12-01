@@ -565,6 +565,10 @@ int main() {
                     logf("pica3d fog per second: frames %lu | deviations DF1 %lu DF2 max %lu/128 DF3 %lu DF4 %lu/%lu DF5 %lu DF7 %lu\n",
                          (unsigned long)ps.fogFrames, (unsigned long)ps.fogDF1, (unsigned long)ps.fogDF2, (unsigned long)ps.fogDF3,
                          (unsigned long)ps.fogDF4a, (unsigned long)ps.fogDF4b, (unsigned long)ps.fogDF5, (unsigned long)ps.fogDF7);
+                if (ps.edgeFrames || ps.edgeDE9)
+                    logf("pica3d edge per second: frames %lu | deviations DE1 %lu DE2 %lu DE3 %lu DE4 %lu DE9 %lu DE10 %lu DE11 %lu\n",
+                         (unsigned long)ps.edgeFrames, (unsigned long)ps.edgeDE1, (unsigned long)ps.edgeDE2, (unsigned long)ps.edgeDE3,
+                         (unsigned long)ps.edgeDE4, (unsigned long)ps.edgeDE9, (unsigned long)ps.edgeDE10, (unsigned long)ps.edgeDE11);
                 logf("pica3d textures per second: decoded %lu cached %lu | ms per frame: hash %.2f decode %.2f | cache %lu KB\n", (unsigned long)ps.texDecoded,
                      (unsigned long)ps.texCached, ps.hashTicks / tpm / nf3, ps.decodeTicks / tpm / nf3, (unsigned long)(ps.texBytes >> 10));
                 ps = Pica3DStats();
