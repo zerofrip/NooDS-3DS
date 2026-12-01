@@ -1,13 +1,14 @@
-// gx3dtests: test scenes T1-T5 of docs/PICA3D_M3_DESIGN.md section 9 and T6-T7 of section 14. Scene k is shown for 3D frames
-// 60k+1 .. 60k+60 (k = 0..7), then the cycle repeats; the 3D frame number is counted from the first swap. Compared through dump3d
-// frames 30, 90, ... T1 Z order, T2 W-buffer, T3 depth-equal decal, T4 texture orientation, T5a translucency with blending, T5b without
-// blending, T6 shadow polygons, T7 a translucent clear plane with a polygon ID.
+// gx3dtests: test scenes T1-T5 of docs/PICA3D_M3_DESIGN.md section 9, T6-T7 of section 14 and T8-T10 of section 16. Scene k is shown
+// for 3D frames 60k+1 .. 60k+60 (k = 0..10), then the cycle repeats; the 3D frame number is counted from the first swap. Compared through
+// dump3d frames 30, 90, ... T1 Z order, T2 W-buffer, T3 depth-equal decal, T4 texture orientation, T5a translucency with blending, T5b
+// without blending, T6 shadow polygons, T7 a translucent clear plane with a polygon ID, T8 fog, T9 fog with the W-buffer, T10 fog with
+// DS table borders inside PICA LUT entries.
 #include <nds.h>
 
 #define POLY_DEPTHTEST_EQUAL   BIT(14)   // POLYGON_ATTR bit 14 (GBATEK), not named in this libnds
 #define POLY_DEPTH_TRANSPARENT BIT(11)   // POLYGON_ATTR bit 11: translucent pixels update the depth buffer
 
-static int tex;
+static int tex, texHoles;
 static void quad(int x0, int y0, int x1, int y1, int z, int r, int g, int b) {
     glColor3b(r, g, b);
     glBegin(GL_QUADS);
@@ -16,6 +17,73 @@ static void quad(int x0, int y0, int x1, int y1, int z, int r, int g, int b) {
     glEnd();
 }
 // coordinates in units of the orthographic view (-8..8 x -6..6), z in v16 (negative is farther)
+static void quadf(float x0, float y0, float x1, float y1, float z0, float z1, int r, int g, int b) {   // z0 at x0, z1 at x1
+    glColor3b(r, g, b);
+    glBegin(GL_QUADS);
+    glVertex3v16(floattov16(x0), floattov16(y0), floattov16(z0)); glVertex3v16(floattov16(x1), floattov16(y0), floattov16(z1));
+    glVertex3v16(floattov16(x1), floattov16(y1), floattov16(z1)); glVertex3v16(floattov16(x0), floattov16(y1), floattov16(z0));
+    glEnd();
+}
+static void fogSetup(int shift, int offset, int kind) {   // fog colour (31, 16, 8), alpha 31; table kind 0: 4n, 1: min(n * n / 2, 127), 2: 20 + 3n
+    glEnable(GL_FOG);
+    glFogShift(shift);
+    glFogOffset(offset);
+    glFogColor(31, 16, 8, 31);
+    for (int n = 0; n < 32; n++) glFogDensity(n, kind == 0 ? 4 * n : kind == 1 ? ((n * n / 2 < 127) ? n * n / 2 : 127) : 20 + 3 * n);
+}
+// T8/T10 geometry (design 16 V1); orthographic projection with far 2.0, clear depth 0x6000 with the clear fog bit
+static void fogScene(void) {
+    const int F = POLY_ALPHA(31) | POLY_CULL_NONE | POLY_FOG;
+    float zs[5] = { -0.15f, -0.4f, -0.7f, -1.0f, -1.3f };            // -0.15: D = 0 in T8 (unfogged)
+    for (int i = 0; i < 5; i++) { glPolyFmt(F | POLY_ID(1)); quadf(-7 + 2 * i, 2, -5 + 2 * i, 5, zs[i], zs[i], 200, 200, 200); }
+    glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(1));         // fog 0
+    quadf(3, 2, 5, 5, -1.0f, -1.0f, 200, 200, 200);
+    glPolyFmt(F | POLY_ID(1));
+    quadf(5, 2, 7, 5, -1.8f, -1.8f, 255, 0, 0);                       // behind the clear depth: hidden
+    quadf(-7, -1, -1, 1.8f, -0.2f, -1.4f, 0, 200, 255);               // sloped in depth
+    glPolyFmt(F | POLY_ID(3));
+    quadf(-1, -1, 7, 1.8f, -0.9f, -0.9f, 255, 255, 255);              // wall
+    glPolyFmt(F | POLY_ID(4) | POLY_DEPTHTEST_EQUAL);
+    quadf(-0.5f, -0.5f, 1.5f, 1.5f, -0.9f, -0.9f, 255, 0, 0);         // fog-1 decal: fogged once
+    glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(5) | POLY_DEPTHTEST_EQUAL);
+    quadf(4, -0.5f, 6, 1.5f, -0.9f, -0.9f, 0, 255, 0);                // fog-0 decal: unfogged
+    glPolyFmt(F | POLY_ID(6));
+    quadf(-7, -5, -3, -1.5f, -1.2f, -1.2f, 255, 255, 0);
+    quadf(-1, -5, 3, -1.5f, -1.2f, -1.2f, 255, 255, 0);
+    quadf(3, -5, 7, -1.5f, -1.3f, -1.3f, 0, 255, 255);
+    glBindTexture(0, texHoles);                                       // textured, transparent texels: the far quad shows through
+    glPolyFmt(F | POLY_ID(7));
+    glColor3b(255, 255, 255);
+    glBegin(GL_QUADS);
+    glTexCoord2t16(inttot16(0), inttot16(0)); glVertex3v16(floattov16(3.5f), floattov16(-2.0f), floattov16(-0.3f));
+    glTexCoord2t16(inttot16(8), inttot16(0)); glVertex3v16(floattov16(6.5f), floattov16(-2.0f), floattov16(-0.3f));
+    glTexCoord2t16(inttot16(8), inttot16(8)); glVertex3v16(floattov16(6.5f), floattov16(-4.5f), floattov16(-0.3f));
+    glTexCoord2t16(inttot16(0), inttot16(8)); glVertex3v16(floattov16(3.5f), floattov16(-4.5f), floattov16(-0.3f));
+    glEnd();
+    glBindTexture(0, 0);
+    glPolyFmt(POLY_ALPHA(16) | POLY_CULL_NONE | POLY_ID(10));         // translucent fog 0 over a fog-1 quad: unfogged
+    quadf(-6, -4, -4, -2.5f, -0.5f, -0.5f, 0, 0, 255);
+    glPolyFmt(POLY_ALPHA(16) | POLY_CULL_NONE | POLY_ID(11) | POLY_FOG);   // translucent fog 1 over the clear plane
+    quadf(-2.8f, -4, -1.2f, -2.5f, -0.6f, -0.6f, 255, 0, 255);
+    glPolyFmt(POLY_ALPHA(16) | POLY_CULL_NONE | POLY_ID(12) | POLY_FOG | POLY_DEPTH_TRANSPARENT);   // new depth: fogged at its own
+    quadf(-0.5f, -4, 2, -2.5f, -0.3f, -0.3f, 255, 0, 255);
+}
+// T9: perspective, W-buffer, quads at distances 0.5, 8, 100, 1000 (wShift -4, 0, +4, +8), the same size on the screen
+static void fogSceneW(void) {
+    const float d[4] = { 0.5f, 8, 100, 1000 }, sx[4] = { -0.55f, -0.18f, 0.18f, 0.55f };
+    glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_FOG | POLY_ID(1));
+    for (int i = 0; i < 4; i++) {
+        glPushMatrix();
+        glTranslatef32(floattof32(sx[i] * d[i]), 0, floattof32(-d[i]));
+        glScalef32(floattof32(0.15f * d[i]), floattof32(0.15f * d[i]), floattof32(0.15f * d[i]));
+        glColor3b(200, 200, 200);
+        glBegin(GL_QUADS);
+        glVertex3v16(inttov16(-1), inttov16(-1), 0); glVertex3v16(inttov16(1), inttov16(-1), 0);
+        glVertex3v16(inttov16(1), inttov16(1), 0); glVertex3v16(inttov16(-1), inttov16(1), 0);
+        glEnd();
+        glPopMatrix(1);
+    }
+}
 static void quadT(int x0, int y0, int x1, int y1, int z) {   // textured, the whole 8 x 8 texture
     glColor3b(255, 255, 255);
     glBegin(GL_QUADS);
@@ -47,6 +115,12 @@ int main(void) {
     glGenTextures(1, &tex);
     glBindTexture(0, tex);
     glTexImage2D(0, 0, GL_RGB, TEXTURE_SIZE_8, TEXTURE_SIZE_8, 0, TEXGEN_TEXCOORD, texels);
+    // T8: 8 x 8 direct-colour texture whose 2 x 2 blocks alternate between transparent (alpha bit 0) and opaque orange
+    static u16 holes[64];
+    for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) holes[y * 8 + x] = (((x / 2) + (y / 2)) & 1) ? (RGB15(31, 16, 0) | BIT(15)) : 0;
+    glGenTextures(1, &texHoles);
+    glBindTexture(0, texHoles);
+    glTexImage2D(0, 0, GL_RGBA, TEXTURE_SIZE_8, TEXTURE_SIZE_8, 0, TEXGEN_TEXCOORD, holes);
 
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
@@ -54,12 +128,20 @@ int main(void) {
     glMatrixMode(GL_MODELVIEW);
 
     for (int frame = 0; ; frame++) {
-        int scene = (frame / 60) % 8;
+        int scene = (frame / 60) % 11;
         bool blend = (scene != 5);
         if (blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
         // T5: clear alpha 0 (the left half) shows "over clear alpha 0"; T7: clear alpha 16 with clear polygon ID 7
         glClearColor(4, 4, 8, (scene == 4 || scene == 5) ? 0 : (scene == 7) ? 16 : 31);
         glClearPolyID((scene == 7) ? 7 : 63);
+        glClearDepth((scene == 8 || scene == 10) ? 0x6000 : 0x7FFF);
+        if (scene == 8 || scene == 10) GFX_CLEAR_COLOR = RGB15(4, 4, 8) | BIT(15) | (31 << 16) | (63 << 24);   // with the clear fog bit
+        if (scene < 8) glDisable(GL_FOG);
+        glMatrixMode(GL_PROJECTION);
+        glLoadIdentity();
+        if (scene == 9) gluPerspective(60, 256.0f / 192.0f, 0.1f, 2000);
+        else glOrthof32(floattof32(-8), floattof32(8), floattof32(-6), floattof32(6), floattof32(0.1), floattof32((scene == 8 || scene == 10) ? 2.0f : 100));
+        glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
         glBindTexture(0, 0);
         switch (scene) {
@@ -139,8 +221,20 @@ int main(void) {
             glPolyFmt(POLY_ALPHA(16) | POLY_CULL_NONE | POLY_ID(8));
             quad(0, -3, 6, 3, -floattov16(0.5), 0, 0, 255);                // another ID: blended
             break;
+        case 8: // T8 fog (design 16 V1): shift 0, offset 0x400 (DS borders on PICA LUT borders), table 4n
+            fogSetup(0, 0x400, 0);
+            fogScene();
+            break;
+        case 9: // T9 fog with the W-buffer (V1b): shift 2, offset 0, table 20 + 3n
+            fogSetup(2, 0, 2);
+            fogSceneW();
+            break;
+        case 10: // T10 (V1c): the T8 geometry, shift 1, offset 0x123, table min(n * n / 2, 127)
+            fogSetup(1, 0x123, 1);
+            fogScene();
+            break;
         }
-        glFlush((scene == 1) ? GL_WBUFFERING : (scene >= 6) ? GL_TRANS_MANUALSORT : 0);
+        glFlush((scene == 1) ? GL_WBUFFERING : (scene == 9) ? (GL_WBUFFERING | GL_TRANS_MANUALSORT) : (scene >= 6) ? GL_TRANS_MANUALSORT : 0);
         swiWaitForVBlank();
     }
     return 0;

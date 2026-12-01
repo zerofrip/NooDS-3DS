@@ -232,6 +232,10 @@ Section 14 (M3c shadow polygons), Fable reviews: revision 1 FAIL (6 defects: mis
 shadow polygons, T6 could not detect a missing P1 or reach step b), revision 2 FAIL (D2 per scanline with its counter, D1 with a polygon of
 another kind between batches), revision 3 PASS (notes: D6's parenthetical does not hold for depth-equal masks, covered by D5; a state with
 clear alpha 1..30 may change towards the reference through the new clear code).
+Section 16 (M3c fog), Fable reviews: revision 1 FAIL (8: wShift applied twice, shadow fog-0 marks, four missing deviations, the DF1
+condition, R1 at step 0, verification gaps), revision 2 FAIL (4: depth-writing deferred batches in G1, the PICA's single stencil reference,
+the LUT's 11-bit value, T10 testing almost nothing), revision 3 FAIL (2: fog-0 shadow marks, batches not split by the fog bit),
+revision 4 PASS.
 
 ## 14. M3c addendum A: shadow polygons (2026-12-01)
 Reference semantics (the software renderer, `gpu_3d_renderer.cpp`, mask group tracking and the shadow pixel tests in `drawPolygon`):
@@ -335,3 +339,104 @@ edge is outside for the PICA): T1-T7 differed in 0.2-0.9 % of the pixels; with 7
 Console, one-row streaks in the 3D samples of that scene: 128 before, 41 after (the software renderer itself has 33); Pokemon B2 state of
 2026-12-01 morning: coverage mismatch 0.32 -> 0.23 %, colour 0.5 -> 0.33 %; SM64DS state unchanged (2.7 %); the overworld scene's colour
 difference rose from 1.0 to 1.15 % (mostly single samples along sloped edges).
+
+## 16. M3c addendum B: fog (2026-12-01)
+Reference semantics (the software renderer, `finishScanline` fog block and the attribute writes in `drawPolygon` / `drawScanline1`):
+- R1 Fog is a post-process when DISP3DCNT bit 7 is set: each pixel whose attribute fog bit (bit 13) is set is blended with the fog colour by
+  a density from its FINAL stored depth: `offset = depth / 0x200 - fogOffset`, `step = 0x400 >> shift` (DISP3DCNT bits 8-11),
+  `n = step > 0 ? offset / step - 1 : (offset > 0 ? 31 : 0)`; then n >= 31: table[31]; n < 0 or step 0: table[0]; else linear between
+  table[n] and table[n + 1] by `offset % step` (so with step 0: table[31] for offset > 0, else table[0]); density 127 counts as 128.
+  Colour (6-bit): `(fog * d + pixel * (128 - d)) / 128` per channel, alpha as well; with DISP3DCNT bit 6 ("alpha only") only the alpha.
+- R2 Fog bit: the clear plane's from CLEAR_COLOR bit 15; an opaque write sets the polygon's bit; a translucent write ANDs the pixel's bit
+  with the polygon's (a fog-0 translucent polygon removes fog from the pixel, a fog-1 one keeps what was there).
+- R3 The stored depth is the Z value or, for W-buffer polygons, the interpolated `w >> wShift` shifted back (the real w with low bits
+  cleared); translucent polygons change it only with `transNewDepth`. The anti-aliasing back layer is fogged too (not modelled, section 8).
+
+PICA facts used (citro3d `fog.c`, 3dbrew): the fog unit acts on the combiner output before blending, RGB only:
+`out = f * combiner + (1 - f) * fogColour`, f from a 128-entry LUT (value + difference, linear inside an entry) indexed by
+`depth * 128` with `zFlip` false, depth being the fragment's depth-buffer value in [0, 1]. The backend stores Z as z / 2^24 and W as the
+unshifted vertex w / 2^24 (section 12), i.e. R3's depth / 2^24 in both modes, so one LUT serves Z and W. V1 checks the index, the W
+case and the colour format on the console.
+
+Design: after all polygons (only if bit 7 is set and bit 6 is clear) a fog post-pass. The stencil is free at this point (no more ID or shadow
+tests) and is reused as a per-pixel fog code: 0 none yet, 1 fog bit 0, 2 fog bit 1, 3 fogged. In frames that run the post-pass the batches
+are also split by the polygon's fog bit, in both passes, so each batch has one fog bit; other frames batch exactly as before. Mask batches
+(mode 3, ID 0) take no part in G1 or G2: they write neither colour nor depth.
+- G0 Full-screen rectangle (section 14's): stencil ALWAYS, REPLACE 0 under 0xFF; colour kept, depth ALWAYS without write.
+- G1 Fog bit, in list order (R2): first the clear plane (a full-screen rectangle at depth cd / 2^24 - 2^-16 with LEQUAL, cd the 24-bit clear
+  depth: it passes where the stored depth is still the clear depth; the 2^-16 margin is representable in the PICA's 24-bit floats, and
+  polygons stored within it are overwritten by their own G1 draw below); then every opaque batch with depth EQUAL; stencil ALWAYS with
+  reference 2 (fog 1) or 1 (fog 0), REPLACE under 0xFF, so the last owner of the stored depth decides, also for a depth-equal decal on its
+  wall. Then the deferred batches in list order:
+  - fog 0, translucent (not shadow): LEQUAL, ALWAYS reference 1, REPLACE (the AND; a nearer fog-0 polygon written later still wins);
+  - fog 0, non-mask shadow with alpha 63 or `transNewDepth`: EQUAL (they wrote their depth where they were drawn), ALWAYS reference 1,
+    REPLACE; other fog-0 non-mask shadow batches: nothing (DF3);
+  - fog 1, non-mask shadow with alpha 63 (an opaque write): EQUAL, ALWAYS reference 2, REPLACE (exact);
+  - fog 1 with `transNewDepth` (translucent, or non-mask shadow below 63): EQUAL, stencil EQUAL 0 under 0xFF, INVERT under write mask 0x02
+    (0 becomes 2): the underlying owner no longer matches the final depth, so its code is unknown and assumed 1 (DF7); a code set by an
+    earlier deferred draw stays;
+  - other fog-1 deferred batches: nothing (the AND keeps the code).
+  All G1 draws: their texture and alpha test, colour kept, no depth write. (The PICA uses one reference value for the test and REPLACE,
+  hence the test ALWAYS with the written value as reference, and INVERT where a test value is needed.)
+- G2 Apply, once: the clear rectangle (if its fog bit is set), the opaque batches with fog 1, the deferred batches with fog 1 and
+  `transNewDepth`, and the non-mask shadow batches with fog 1 and alpha 63 or `transNewDepth`; depth EQUAL (rectangle LEQUAL), no depth
+  write, their texture and alpha test (stage 0/1 as drawn, a stage 2 replaces RGB by black and passes alpha), fog unit on with colour white
+  and LUT L(z) = 1 - D(z) / 128, so the fog output is D / 128; blend RGB (CONSTANT_COLOR, ONE_MINUS_SRC_COLOR) with the blend colour = the
+  DS fog colour (RGB5 to 8 bit): pixel * (1 - D/128) + fog * D/128; alpha (ZERO, ONE); stencil EQUAL 2 under 0xFF, INVERT under write
+  mask 0x01 (2 becomes 3: each pixel once, also where two owners share a depth). Only the owner matching the final depth passes EQUAL.
+- LUT: built on the CPU from the DS table, offset and shift (R1's D at the 129 entry borders depth = i * 2^17, i = 0..128), rebuilt only
+  when they change; one LUT for Z, W and the clear rectangle. The value field is 11-bit: `FogLut_FromArray` clamps L to 0x7FF / 0x800 (it does
+  not wrap), so D = 0 leaves a residual fog of 1/2048, below one 8-bit step; the differences are computed from the clamped values.
+- Fog off again after the post-pass and in `restoreState` (citro2d does not reset it).
+
+Deviations (counted per frame, logged with the others):
+- DF1 Alpha is not fogged (the fog unit is RGB only). Counter: frames with fog where the fog alpha is below 31, or bit 6 is set ("alpha
+  only": then nothing is drawn), or the clear plane has the fog bit and a clear alpha below 31, or deferred batches exist (their pixels'
+  alpha below 63 rises towards the fog alpha in NooDS).
+- DF2 LUT resolution: 128 linear entries against the DS's 32 entries placed at `fogOffset + (n + 1) * step`; where a DS border falls inside a
+  PICA entry the density is smoothed (W-buffer scenes, whose w values are small against 2^24, use few entries). Logged: the largest
+  |D - LUT| over all depths (of 128), computed when the LUT is rebuilt.
+- DF3 Non-mask shadow batches with fog 0 are not marked in G1 (their pixels are known only during the shadow passes). Counter: frames with
+  fog-0 non-mask shadow batches.
+- DF4 A fog-0 translucent polygon is marked where its depth test passes against the final stored depth: also where the translucent ID rule
+  stopped it, and not where a later, nearer `transNewDepth` polygon replaced the depth (NooDS: the AND keeps 0, the backend fogs it).
+  Counter: frames with fog-0 deferred batches together with fog-1 `transNewDepth` deferred batches, or with fog-0 deferred batches at all
+  (one counter, two causes logged separately).
+- DF5 Opaque texels of deferred polygons (translucent-texture formats, polygon alpha 31, no `transNewDepth`): NooDS stores their depth and
+  fog bit; the backend writes no depth there, so the pixel keeps the underlying owner's code and depth. Counter: frames with fog and such
+  batches.
+- DF6 8-bit colour maths instead of 6-bit (`/128` rounding): differences up to 1 (6-bit) per channel.
+- DF7 A fog-1 `transNewDepth` deferred polygon over a fog-0 opaque pixel or a clear plane with fog bit 0 is fogged (G1 assumes the lost
+  underlying code is 1); NooDS's AND leaves it unfogged. Counter: frames with fog-1 `transNewDepth` deferred batches together with fog-0
+  opaque batches or a clear plane with fog bit 0.
+
+Verification (T8-T10 use clear alpha 31; new scenes extend the gx3dtests cycle to 11 scenes, T1-T7 keep their frames):
+- V1 `gx3dtests` T8 (3D frames 481..540, compared at 510): orthographic projection with far 2.0; fog on, shift 0 (step 1024), offset 0x400
+  (DS borders on PICA entry borders), table rising 0, 4, ..., 124, fog colour (31, 16, 8), alpha 31; clear depth 0x6000 with the clear fog
+  bit, and an opaque quad behind the clear depth (hidden). Opaque fog-1 quads at five depths, an opaque fog-0 quad, a fog-1 quad sloped in
+  depth, a translucent fog-0 quad over a fog-1 quad (no fog there), a translucent fog-1 quad over the clear plane (fogged at the clear depth),
+  a translucent fog-1 `transNewDepth` quad over a fog-1 quad (fogged at its own depth), a depth-equal fog-1 decal on a fog-1 wall (fogged
+  once) and a depth-equal fog-0 decal on a fog-1 wall (unfogged), a textured fog-1 quad with transparent texels in front of a fog-1 quad at
+  another depth (the far quad fogged at its depth through the holes), and a fog-1 quad at z -0.15 (depth below `fogOffset + step`, D = 0:
+  unfogged, catches a wrapped LUT value). Pass: 9.3 colour difference above 4: 0 pixels; coverage mismatch 0.
+  Mutation check (debug bits): leaving out the G1 fog-0 marks, the clear rectangle, or the once-only code (G2 test ALWAYS) must each make
+  T8 fail at the corresponding quad.
+- V1b T9 (3D frames 541..600, at 570): perspective projection, W-buffer, fog-1 quads at distances 0.5, 8, 100 and 1000 (w 0x800, 0x8000,
+  0x64000, 0x3E8000: wShift -4, 0, +4, +8), shift 2 (step 256 = one PICA entry), offset 0, table 20 + 3n. Pass: per-channel difference at
+  most the logged DF2 maximum * 63 / 128 + 1, coverage mismatch 0.
+- V1c T10 (3D frames 601..660, at 630): the T8 geometry with shift 1 (step 512) and offset 0x123 (DS borders inside PICA entries; the
+  ramp covers depth / 0x200 = 0x323..0x4123, about 2.5-51 % of the range, where five of the quads lie), table min(n * n / 2, 127) (non-linear,
+  so the smoothing inside PICA entries shows). Pass rule as V1b.
+- V2 T1-T7 unchanged (0 differing pixels); the saved SM64DS and Pokemon B2 states (no fog) unchanged.
+- V2b A game scene with fog (DISP3DCNT bit 7; a state saved on the console by the owner when one is found): 9.3 against the software
+  renderer, the DF counters reported. Open until such a state exists.
+- V3 Speed: SM64DS state check not below 16.4 frames per second (no fog: the post-pass is skipped); on the V2b state the frames per second
+  with the post-pass on and off (debug bit) are reported.
+
+Status of section 16 (2026-12-01): implemented as designed (`pica3d.cpp`, log line "pica3d fog per second" with DF1-DF7).
+- V1/V1b/V1c, console: T8 and T9 colour difference above 4: 0 pixels, coverage mismatch 0, largest channel difference 1 (DF6); T10 largest
+  channel difference 2 with DF2 maximum 3/128 (allowed 3 * 63 / 128 + 1 = 2.5). Mutation check on T8: leaving out the fog-0 marks
+  (`p3ddebug=2048`) fogs the translucent fog-0 quad (1.6 % of the pixels differ), the clear rectangle (4096) leaves the clear plane and the
+  translucent quad over it unfogged (38.9 %), the once-only code (8192) fogs the fog-1 decal twice (2.1 %).
+- V2: T1-T7 unchanged (0 differing pixels); the SM64DS and Pokemon B2 states unchanged. V2b (a game scene with fog) is open.
+- V3: 16.8 frames per second in the SM64DS state check.

@@ -20,7 +20,7 @@
 
 // PICA200 backend of the DS 3D renderer, milestone M3a (docs/PICA3D_M3_DESIGN.md): geometry, vertex colours, depth, the opaque
 // and translucent passes with the stencil rule, alpha discard, the 512 x 384 render, the transfer and the native samples.
-// Textures (M3b), toon/highlight, shadow polygons (M3c, design 14); fog and edge marking are not drawn yet; each is counted.
+// Textures (M3b), toon/highlight, shadow polygons (M3c, design 14), fog (design 16); edge marking is not drawn yet; each is counted.
 
 #include <3ds.h>
 #include <citro3d.h>
@@ -73,7 +73,42 @@ namespace {
         C3D_AlphaTest(false, GPU_ALWAYS, 0);
         C3D_DepthMap(true, -1.0f, 0.0f);
         C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+        C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);   // the fog post-pass (design 16); citro2d does not reset it
         for (int k = 0; k < 6; k++) C3D_TexEnvInit(C3D_GetTexEnv(k));
+    }
+
+    // Fog (design 16): the DS density (R1, of 128) at a 24-bit depth
+    int fogDensity(int32_t depth, const uint8_t *table, int fogOffset, int shift) {
+        int32_t offset = depth / 0x200 - fogOffset;
+        int step = 0x400 >> shift;
+        int n = (step > 0) ? (offset / step - 1) : ((offset > 0) ? 31 : 0);
+        int d;
+        if (n >= 31) d = table[31];
+        else if (n < 0 || step == 0) d = table[0];
+        else { int m = offset % step; d = (m >= 0) ? ((table[n + 1] * m + table[n] * (step - m)) / step) : table[0]; }
+        return (d == 127) ? 128 : d;
+    }
+    // The fog LUT, L = 1 - D / 128 at the 129 entry borders (depth i * 2^17), clamped to 0x7FF / 0x800 as FogLut_FromArray does; rebuilt
+    // when the table, offset or shift change. fogMaxErr: DF2, the largest |D - LUT| over all depth units (of 128)
+    C3D_FogLut fogLut;
+    uint8_t fogKeyTable[32]; int fogKeyOffset = -1, fogKeyShift = -1, fogMaxErr = 0;
+    void updateFogLut(const uint8_t *table, int fogOffset, int shift) {
+        if (fogKeyOffset == fogOffset && fogKeyShift == shift && !memcmp(fogKeyTable, table, 32)) return;
+        memcpy(fogKeyTable, table, 32); fogKeyOffset = fogOffset; fogKeyShift = shift;
+        float l[129], data[256];
+        for (int i = 0; i <= 128; i++) {
+            int32_t depth = (i == 128) ? 0xFFFFFF : (i << 17);
+            l[i] = std::min(1.0f - fogDensity(depth, table, fogOffset, shift) / 128.0f, 2047.0f / 2048.0f);
+        }
+        for (int i = 0; i < 128; i++) { data[i] = l[i]; data[128 + i] = l[i + 1] - l[i]; }
+        FogLut_FromArray(&fogLut, data);
+        float err = 0;
+        for (int u = 0; u < 0x8000; u++) {
+            float x = u / 256.0f; int i = (int)x;
+            float lut = (1.0f - (l[i] + (l[i + 1] - l[i]) * (x - i))) * 128.0f;
+            err = std::max(err, fabsf(lut - fogDensity(u * 0x200, table, fogOffset, shift)));
+        }
+        fogMaxErr = (int)(err + 0.5f);
     }
 
     // Texture cache (design 6): key from the polygon's texture parameters, value the PICA texture and a hash of its source bytes
@@ -249,7 +284,7 @@ namespace {
 
     // kind: 0 ordinary, 1 shadow mask (mode 3, ID 0), 2 non-mask shadow (design 14); groupStart: P1 before a mask batch; opq: alpha 63
     struct Batch { int first, count; bool translucent; uint8_t id; bool newDepth; bool equal; TexEntry *tex; uint32_t wrap; uint8_t mode; bool wbuf;
-                   uint8_t kind; bool groupStart; bool opq; };
+                   uint8_t kind; bool groupStart; bool opq; bool fog; };
 
     uint32_t renderFrame(void *, const Render3DFrame &f, uint32_t *out) {
         if (!ready) return 0;
@@ -266,6 +301,9 @@ namespace {
         // Shadow polygons (design 14): only frames with mode-3 polygons take the extra passes and split the opaque batches by ID
         bool hasShadow = false;
         for (int i = 0; i < f.polygonCount && !hasShadow; i++) hasShadow = f.polygons[i].mode == 3;
+        // Fog post-pass (design 16): DISP3DCNT bit 7 without bit 6 ("alpha only"); debug 16384 leaves it out (speed comparison)
+        bool fogOn = (f.disp3DCnt & BIT(7)) && !(Pica3D::debug & 16384);
+        bool fogPass = fogOn && !(f.disp3DCnt & BIT(6));
         // Deviation counters D1-D6 (design 14). D2: NooDS's per-scanline mask group state mirrored on the CPU
         static bool lineBits[192], lineMask[192];
         if (hasShadow) { memset(lineBits, 0, sizeof(lineBits)); memset(lineMask, 0, sizeof(lineMask)); }
@@ -335,9 +373,10 @@ namespace {
                 if (!nb || batches[nb - 1].translucent != (pass == 1) || (pass == 1 && (batches[nb - 1].id != p.id || batches[nb - 1].newDepth != newDepth))
                     || batches[nb - 1].equal != p.depthTestEqual || batches[nb - 1].tex != te || (te && batches[nb - 1].wrap != wrap) || batches[nb - 1].mode != p.mode
                     || batches[nb - 1].wbuf != p.wBuffer || batches[nb - 1].kind != kind || groupStart || (hasShadow && batches[nb - 1].id != p.id)
-                    || (kind == 2 && batches[nb - 1].opq != opq)) {
+                    || (kind == 2 && batches[nb - 1].opq != opq) || (fogPass && batches[nb - 1].fog != p.fog)
+                    || (fogPass && pass == 1 && batches[nb - 1].opq != opq)) {
                     if (nb == 4096) break;
-                    batches[nb++] = { nv, 0, pass == 1, p.id, newDepth, p.depthTestEqual, te, wrap, p.mode, p.wBuffer, kind, groupStart, opq };
+                    batches[nb++] = { nv, 0, pass == 1, p.id, newDepth, p.depthTestEqual, te, wrap, p.mode, p.wBuffer, kind, groupStart, opq, p.fog };
                 }
                 float a = p.alpha / 63.0f;
                 // Texture coordinates half a sample back along the polygon's screen gradient: the PICA samples them at sample
@@ -407,10 +446,41 @@ namespace {
             if ((nmIds >> ((f.clearColor >> 24) & 0x3F)) & 1 && f.clearDepth < 0x7FFF) st.shadowD6++;
         }
         // Full-screen rectangle of the shadow passes P1 and b (design 14), after the polygons
+        // and of the fog post-pass (design 16), plus the clear-plane rectangle at depth cd / 2^24 - 2^-16 (G1, G2)
         int rectFirst = nv;
-        if (hasShadow) {
+        uint32_t cdepth = (f.clearDepth == 0x7FFF) ? 0xFFFFFF : ((uint32_t)f.clearDepth << 9);
+        if (hasShadow || fogPass) {
             static const float q[6][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, -1 }, { 1, 1 }, { -1, 1 } };
             for (int k = 0; k < 6; k++) { vbuf[nv] = { q[k][0], q[k][1], -0.5f, 1, 0, 0, 0, 1 }; tbuf[nv] = { 0, 0 }; nv++; }
+            float cz = -((float)cdepth / 16777216.0f - 1.0f / 65536.0f);
+            for (int k = 0; k < 6; k++) { vbuf[nv] = { q[k][0], q[k][1], cz, 1, 0, 0, 0, 1 }; tbuf[nv] = { 0, 0 }; nv++; }
+        }
+        if (fogOn) {
+            // Deviation counters DF1-DF7 (design 16)
+            st.fogFrames++;
+            bool clearFog = f.clearColor & BIT(15);
+            uint32_t clearA = (f.clearColor >> 16) & 0x1F, fogA = (f.fogColor >> 16) & 0x1F;
+            bool deferred = false, df3 = false, fog0Def = false, fog1NewDef = false, fog0Opq = false, df5 = false;
+            for (int b = 0; b < nb; b++) {
+                const Batch &bt = batches[b];
+                if (bt.kind == 1) continue;
+                if (!bt.translucent) { if (!bt.fog) fog0Opq = true; continue; }
+                deferred = true;
+                if (bt.kind == 2 && !bt.fog && !bt.opq && !bt.newDepth) df3 = true;
+                if (bt.kind == 0 && !bt.fog) fog0Def = true;
+                if (bt.fog && bt.newDepth && !(bt.kind == 2 && bt.opq)) fog1NewDef = true;
+                if (bt.kind == 0 && bt.opq && !bt.newDepth) df5 = true;
+            }
+            if (fogA < 31 || !fogPass || (clearFog && clearA < 31) || deferred) st.fogDF1++;
+            if (df3) st.fogDF3++;
+            if (fog0Def && fog1NewDef) st.fogDF4a++;
+            if (fog0Def) st.fogDF4b++;
+            if (df5) st.fogDF5++;
+            if (fog1NewDef && (fog0Opq || !clearFog)) st.fogDF7++;
+            if (fogPass) {
+                updateFogLut(f.fogTable, f.fogOffset & 0x7FFF, (f.disp3DCnt >> 8) & 0xF);
+                st.fogDF2 = std::max<uint32_t>(st.fogDF2, fogMaxErr);
+            }
         }
         Pica3D::stage = 110;
         GSPGPU_FlushDataCache(vbuf, nv * sizeof(Vtx));
@@ -473,6 +543,14 @@ namespace {
             C3D_AlphaTest(false, GPU_ALWAYS, 0);
             keepColour();
             C3D_DrawArrays(GPU_TRIANGLES, rectFirst, 6);
+            st.drawCalls++;
+        };
+        // The clear-plane rectangle (design 16): LEQUAL passes where the stored depth is still the clear depth
+        auto drawClearRect = [&]() {
+            C3D_DepthMap(true, -1.0f, 0.0f);
+            C3D_DepthTest(true, GPU_LEQUAL, GPU_WRITE_COLOR);
+            C3D_AlphaTest(false, GPU_ALWAYS, 0);
+            C3D_DrawArrays(GPU_TRIANGLES, rectFirst + 6, 6);
             st.drawCalls++;
         };
 
@@ -567,6 +645,84 @@ namespace {
                 st.drawCalls += 2;
             }
         }
+        if (fogPass) {
+            // Fog post-pass (design 16). Stencil = fog code: 0 none yet, 1 fog bit 0, 2 fog bit 1, 3 fogged. Debug bits (mutation check of
+            // T8): 2048 no fog-0 marks, 4096 no clear rectangle, 8192 the once-only code left out (2 and 3 both pass G2)
+            Pica3D::stage = 135;
+            bool clearFog = f.clearColor & BIT(15);
+            // G0
+            C3D_StencilTest(true, GPU_ALWAYS, 0, 0xFF, 0xFF);
+            C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+            drawRect();
+            // G1: the fog bit in list order; draws keep the colour and write no depth
+            auto mark = [&](const Batch &bt, GPU_TESTFUNC func) {
+                setup(bt);
+                C3D_DepthTest(true, func, GPU_WRITE_COLOR);
+                C3D_AlphaTest(true, GPU_GREATER, 0);
+                keepColour();
+                C3D_DrawArrays(GPU_TRIANGLES, bt.first, bt.count);
+                st.drawCalls++;
+            };
+            auto setCode = [](int code) {   // ALWAYS with the written value as reference (one reference for test and REPLACE)
+                C3D_StencilTest(true, GPU_ALWAYS, code, 0xFF, 0xFF);
+                C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+            };
+            if (!(Pica3D::debug & 4096)) {
+                setCode(clearFog ? 2 : 1);
+                setTexEnv(false, 0, false);
+                keepColour();
+                drawClearRect();
+            }
+            for (int b = 0; b < nb; b++) {
+                const Batch &bt = batches[b];
+                if (!bt.count || bt.kind == 1) continue;
+                if (!bt.translucent || (bt.kind == 2 && bt.opq)) { setCode(bt.fog ? 2 : 1); mark(bt, GPU_EQUAL); continue; }   // owners
+                if (!bt.fog) {
+                    if (Pica3D::debug & 2048) continue;
+                    if (bt.kind == 0) { setCode(1); mark(bt, GPU_LEQUAL); }                       // the AND
+                    else if (bt.newDepth) { setCode(1); mark(bt, GPU_EQUAL); }                   // a depth-writing shadow (else DF3)
+                    continue;
+                }
+                if (bt.newDepth) {                                                                // 0 becomes 2 (DF7)
+                    C3D_StencilTest(true, GPU_EQUAL, 0, 0xFF, 0x02);
+                    C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_INVERT);
+                    mark(bt, GPU_EQUAL);
+                }
+            }
+            // G2: apply once. Combiner RGB black, fog colour white: the fog output is D / 128; blend pixel * (1 - D) + fog * D
+            uint32_t fc = f.fogColor;
+            C3D_BlendingColor(rgb5To8(fc & 0x1F) | (rgb5To8((fc >> 5) & 0x1F) << 8) | (rgb5To8((fc >> 10) & 0x1F) << 16) | 0xFF000000);
+            C3D_FogGasMode(GPU_FOG, GPU_PLAIN_DENSITY, false);
+            C3D_FogColor(0xFFFFFF);
+            C3D_FogLutBind(&fogLut);   // uploaded while fog is on (citro3d), so bound again every frame
+            if (Pica3D::debug & 8192) C3D_StencilTest(true, GPU_EQUAL, 2, 0x02, 0x01);
+            else C3D_StencilTest(true, GPU_EQUAL, 2, 0xFF, 0x01);
+            C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_INVERT);
+            C3D_TexEnv *e2 = C3D_GetTexEnv(2);
+            auto apply = [&](const Batch *bt) {
+                if (bt) setup(*bt); else setTexEnv(false, 0, false);
+                C3D_TexEnvInit(e2);
+                C3D_TexEnvSrc(e2, C3D_RGB, GPU_CONSTANT, GPU_CONSTANT, GPU_CONSTANT);
+                C3D_TexEnvFunc(e2, C3D_RGB, GPU_REPLACE);
+                C3D_TexEnvColor(e2, 0xFF000000);
+                C3D_TexEnvSrc(e2, C3D_Alpha, GPU_PREVIOUS, GPU_PREVIOUS, GPU_PREVIOUS);
+                C3D_TexEnvFunc(e2, C3D_Alpha, GPU_REPLACE);
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_CONSTANT_COLOR, GPU_ONE_MINUS_SRC_COLOR, GPU_ZERO, GPU_ONE);
+                if (!bt) { drawClearRect(); return; }
+                C3D_DepthTest(true, GPU_EQUAL, GPU_WRITE_COLOR);
+                C3D_AlphaTest(true, GPU_GREATER, 0);
+                C3D_DrawArrays(GPU_TRIANGLES, bt->first, bt->count);
+                st.drawCalls++;
+            };
+            if (clearFog && !(Pica3D::debug & 4096)) apply(nullptr);
+            for (int b = 0; b < nb; b++) {
+                const Batch &bt = batches[b];
+                if (!bt.count || bt.kind == 1 || !bt.fog) continue;
+                if (!bt.translucent || (bt.kind == 2 && bt.opq) || bt.newDepth) apply(&bt);
+            }
+            C3D_TexEnvInit(e2);
+            C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+        }
         Pica3D::stage = 140;
         // Transfer the target (tiled) to the linear buffer. The draw commands are split off with GX_CMDLIST_FLUSH first:
         // C3D_SyncDisplayTransfer splits without flushing the command list, and C3D_FrameEnd(GX_CMDLIST_FLUSH) does not flush
@@ -638,8 +794,8 @@ bool Pica3D::init() {
     if (!C3D_TexInit(&toonTex, 32, 8, GPU_RGBA8)) return false;
     C3D_TexSetFilter(&toonTex, GPU_NEAREST, GPU_NEAREST);
     C3D_TexSetWrap(&toonTex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-    vbuf = (Vtx *)linearAlloc((MAX_VTX + 6) * sizeof(Vtx));        // + the full-screen rectangle of the shadow passes
-    tbuf = (VtxTc *)linearAlloc((MAX_VTX + 6) * sizeof(VtxTc));
+    vbuf = (Vtx *)linearAlloc((MAX_VTX + 12) * sizeof(Vtx));       // + the full-screen rectangles of the shadow and fog passes
+    tbuf = (VtxTc *)linearAlloc((MAX_VTX + 12) * sizeof(VtxTc));
     if (!tbuf) return false;
     lin = (uint32_t *)linearAlloc(512 * 512 * 4);
     if (!vbuf || !lin) return false;

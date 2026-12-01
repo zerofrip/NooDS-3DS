@@ -561,6 +561,10 @@ int main() {
                      ps.buildTicks / tpm / nf3, ps.gpuTicks / tpm / nf3, ps.waitTicks / tpm / nf3, ps.convTicks / tpm / nf3, (unsigned long)ps.textured, (unsigned long)ps.shadow,
                      (unsigned long)ps.shadowD1, (unsigned long)ps.shadowD2, (unsigned long)ps.shadowD3, (unsigned long)ps.shadowD5, (unsigned long)ps.shadowD6,
                      (unsigned long)ps.wireframe, (unsigned long)ps.wbuffer, (unsigned long)ps.depthEqual, (unsigned long)ps.skippedW);
+                if (ps.fogFrames)
+                    logf("pica3d fog per second: frames %lu | deviations DF1 %lu DF2 max %lu/128 DF3 %lu DF4 %lu/%lu DF5 %lu DF7 %lu\n",
+                         (unsigned long)ps.fogFrames, (unsigned long)ps.fogDF1, (unsigned long)ps.fogDF2, (unsigned long)ps.fogDF3,
+                         (unsigned long)ps.fogDF4a, (unsigned long)ps.fogDF4b, (unsigned long)ps.fogDF5, (unsigned long)ps.fogDF7);
                 logf("pica3d textures per second: decoded %lu cached %lu | ms per frame: hash %.2f decode %.2f | cache %lu KB\n", (unsigned long)ps.texDecoded,
                      (unsigned long)ps.texCached, ps.hashTicks / tpm / nf3, ps.decodeTicks / tpm / nf3, (unsigned long)(ps.texBytes >> 10));
                 ps = Pica3DStats();
