@@ -496,6 +496,69 @@ early and late frames of a case could produce identical lists, so mutation (a) c
   renderer exists without speculation; it is not part of 12c/12d. Console comparisons of spectests are therefore run with `thread2d=0`
   (or the ROM's register writes would have to move into H-blank).
 
+## 12e. Speed: ROM read cache (2026-12-02, design revision 4)
+Problem: without `romInRam` (the 3DS: Pokemon B2 is 512 MB) every ROM command loads its window from the ROM file:
+`Cartridge::loadRomSection(offset, size)` frees and allocates `rom`, then `fseek` + `fread` of the window (B7 data reads: one 512-byte
+block per command; header, secure area and the first-32 KB workaround windows likewise), then `Dldi::patchRom` on the window. On the
+console each such read is an SD access. The SM64DS transition state (owner, 2026-12-02, UP held: about 70 DS frames of loading, LZ77 and
+ROM reads) takes 9.7 s on the console; with `rominram=1` 7.3 s.
+
+Reference behaviour that must not change: after `loadRomSection(offset, size)` the first `count` bytes of `rom` hold the file bytes at
+`offset ..`, `count` being what `fread` returns, followed by the DLDI patch of that window. Bytes past `count` are uninitialised heap today;
+the cache changes the heap history, so equality is claimed only up to `count`, and the trace runs must contain no short window (R1).
+Nothing else reads the file during the run; `trimRom` (frontend action) rewrites it.
+
+Design:
+- E1 `loadRomSection` keeps its window, allocation and DLDI patch (on the `rom` copy; the cache holds unpatched file bytes); only the
+  `fseek` + `fread` is replaced by `readRomFile(offset, dst, size)`.
+- E2 Scope and lifetime: the cache is a non-static member of `Cartridge`, tied to that object's `romFile` (a `Core` has two cartridges, the
+  desktop frontend several `Core`s). It is allocated on the first cached read (an allocation failure leaves it off: direct reads), freed in
+  `~Cartridge` and where `romFile` is closed (after the whole-ROM loads of `CartridgeNds::loadRom` with `romInRam` and of the GBA
+  cartridge). It is not part of the save state and `loadState` does not touch it.
+- E3 Which reads use it: only windows with `0 < size <= 256 KB`, `size != romSize` and `offset + size <= romSize` (computed without
+  wrap-around). Every other window takes the unchanged `fseek` + `fread`: size 0, larger windows, windows reaching past the end of the
+  file, offsets from the header beyond the file, and the whole-ROM loads (`size == romSize`: `CartridgeNds::loadRom` with `romInRam`,
+  `CartridgeGba::loadRom`; no other caller loads the whole file), so today's behaviour there (including `fseek` failures on the 3DS's
+  32-bit offsets) is kept. Inside the cache: chunk i holds file bytes 64 KB * i .. (its expected length `min(64 KB, romSize - 64 KB * i)`);
+  a missing chunk is read with `fseek` + `fread` into the least recently used of at most 32 slots (2 MB). A chunk is valid only if that
+  read returns exactly its expected length; otherwise the slot is marked empty (a slot never holds a partly read chunk) and the window is
+  read directly (counted as a fallback). The window is copied chunk by chunk (it may cross chunk boundaries); the count is `size`.
+- E4 Clearing: when `loadRom` opens a file and in `trimRom` after it rewrote the file. Both are defensive: `loadRom` runs once per
+  cartridge object (from `setRom` in the `Core` constructor), and `trimRom` in file mode reads `rom` as if it were the whole ROM (an
+  existing out-of-bounds read on the window), so neither can be exercised against the cache in a test; they get no mutation. `romFile` is
+  used only in `loadRom` and `loadRomSection`; DLDI writes only the SD image; save states neither read nor write the ROM file.
+- E5 Switch: `Settings::romCache` (default 1; 0: the old path for every window). PC bench env `ROMCACHE`; 3DS options.txt `romcache=0|1`.
+- Reference: nds-bootstrap's card engine caches ROM reads the same way (fixed blocks, a descriptor per slot, the slot with the lowest
+  access counter replaced) and can prefetch the next block asynchronously; a read-ahead thread is left for later (it needs the 3DS file
+  access from two threads). pico-loader instead patches the game's card read functions, which this emulator does not do.
+
+Verification:
+- R1 PC: frame traces equal with the cache off and on for the six ROMs, the three states, the transition state (UP held) and Pokemon B2
+  from boot (600 frames each, `romInRam` 0). Check mode (bench env `ROMCACHECHECK`): every cached `readRomFile` also reads the window
+  directly and compares count and bytes; reported per run: windows, cached windows, chunk misses, evictions, short windows (count <
+  size, any path), fallbacks, mismatches. Pass in every trace run: cached windows > 0, mismatches 0, short windows 0, fallbacks 0; and
+  evictions > 0 in at least one run (B2 from boot, or bench env `ROMCACHECHUNKS=2`, which lowers the slot limit for a second run of the
+  transition state).
+- R2 Self-test (bench env `ROMCACHETEST`, PC, slot limit 2, a fresh cache per file, check mode): every window's count and bytes equal to
+  the direct read, and the counters exactly as listed. File A `tools/gx3dtests/gx3dtests.nds` (133120 = 0x20800 bytes: chunks 0 and 1 of
+  64 KB, chunk 2 of 2 KB):
+  A1 offset 0, size 0: direct, count 0. A2 0x10, 4: cached, miss chunk 0. A3 0xFF00, 0x200 (crosses into chunk 1): cached, hit 0, miss 1.
+  A4 0, 0xC200 (`0x8200 + 0x4000`): cached, hit 0. A5 0x20700, 0x100 (ends at the end): cached, miss 2 (expected length 2 KB), evicts
+  chunk 1 (least recently used). A6 0x20700, 0x200 (crosses the end): direct, count 0x100 (short). A7 0x20800, 4 (starts at the end):
+  direct, count 0 (short). A8 0x30000, 4 (beyond the end): direct, count 0 (short). A9 0x10000, 4 (re-read of the evicted chunk 1):
+  cached, miss, evicts chunk 0. A10 0, 0x20800 (whole ROM): direct. Counters A: windows 10, cached 5, misses 4, evictions 2, fallbacks 0,
+  short windows 3, mismatches 0.
+  File B SM64DS (16 MB): B1 0x1234, 0x40000 (256 KB, unaligned, chunks 0..4): cached, misses 5, evictions 3. B2 0, 0x40001 (256 KB + 1):
+  direct. Counters B: windows 2, cached 1, misses 5, evictions 3, fallbacks 0, short 0, mismatches 0.
+- R3 Mutations, each must fail R2 (counters or bytes): a chunk read at the wrong file offset (64 KB * i + 512): A2 mismatches (file bytes
+  at 0x10 `00 00 02 00`, at 0x210 `00 08 02 00`), A4 and B1 too, and A5 becomes a fallback (chunk 2 read at 0x20200 returns 0x600 bytes,
+  not 0x800: fallbacks 1); an evicted slot keeping its old chunk index: after A5 the slot holding chunk 2 still carries index 1, so A9 is
+  a false hit (mismatches; misses 3 instead of 4, evictions 1 instead of 2); the last chunk's expected length taken as a full 64 KB: A5 is
+  dropped (fallbacks 1); a wrong split at a chunk boundary, copying from the next chunk one byte early: A3 (bytes at 0xFFFF and 0x10000
+  differ) and B1 mismatch.
+- R4 Console: the transition state with `romcache=0` and `romcache=1` (time of the dark part; target near `rominram=1`, 7.3 s); frame
+  traces equal off/on for the SM64DS state; the Pokemon B2 state and SM64DS speed unchanged or better.
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
