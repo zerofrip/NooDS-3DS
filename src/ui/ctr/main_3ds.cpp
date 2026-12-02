@@ -123,6 +123,7 @@ static void readOptions() {
         else if (sscanf(line, "rom=%255s", g_rom) == 1) {}
         else if (sscanf(line, "keys=%127s", g_keys) == 1) {}
         else if (sscanf(line, "rominram=%d", &v) == 1) Settings::romInRam = v;   // the whole ROM in memory (no SD read per ROM command)
+        else if (sscanf(line, "romcache=%d", &v) == 1) Settings::romCache = v;   // ROM read cache of 64 KB chunks (design 12e, default on)
         else if (sscanf(line, "exitafter=%d", &v) == 1) g_exitAfter = v;
         else if (sscanf(line, "mut=%d", &v) == 1) Jit::mutation = v;
         else if (sscanf(line, "mincost=%d", &v) == 1) Jit::minCost = v;

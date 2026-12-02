@@ -50,6 +50,14 @@ public:
     int getRomSize() { return romSize; }
     int getSaveSize() { return saveSize; }
 
+    // ROM read cache (docs/PICA3D_M3_DESIGN.md 12e): counters of all cartridges, the slot limit and the check mode (bench)
+    struct RomCacheStats { uint32_t windows = 0, cached = 0, misses = 0, evictions = 0, fallbacks = 0, shortWindows = 0, mismatches = 0; };
+    static RomCacheStats romCacheStats;
+    static int romCacheSlots;               // at most this many 64 KB chunks (32 = 2 MB)
+    static bool romCacheCheck;              // every cached window is also read directly and compared
+    size_t readRomFile(size_t offset, uint8_t *dst, size_t size);   // the bytes and count fseek + fread would give
+    void freeRomCache();
+
 protected:
     Core *core;
 
@@ -64,6 +72,14 @@ protected:
 
     virtual bool loadRom();
     void loadRomSection(size_t offset, size_t size);
+
+    struct RomChunk { uint32_t index = 0, lastUse = 0; bool valid = false; };
+    uint8_t *chunkData = nullptr;           // romCacheSlots chunks of 64 KB, unpatched file bytes
+    RomChunk *chunks = nullptr;
+    int chunkSlots = 0;
+    uint32_t chunkClock = 0;
+    size_t romPos = 0;                      // where the previous window ended (offset + count), the stream position fread had before 12e
+    size_t readRomDirect(size_t offset, uint8_t *dst, size_t size, bool window);
 
 private:
     std::string romPath, savePath;

@@ -50,6 +50,7 @@ int Settings::dumpTexAddr = -1;
 int Settings::dump3DCount = 1;
 int Settings::jitQuantum = 256;
 int Settings::skipStatic2D = 0;
+int Settings::romCache = 1;
 int Settings::spec3D = 1;
 int Settings::spec3DBackoff = 1;
 int Settings::rtcFixed = 0;

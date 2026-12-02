@@ -17,12 +17,19 @@
     along with NooDS. If not, see <https://www.gnu.org/licenses/>.
 */
 
+#include <algorithm>
 #include <cstring>
+#include <new>
 #include "../core.h"
+
+Cartridge::RomCacheStats Cartridge::romCacheStats;
+int Cartridge::romCacheSlots = 32;
+bool Cartridge::romCacheCheck = false;
 
 Cartridge::~Cartridge() {
     // Update the save file before exiting
     writeSave();
+    freeRomCache();
 
     // Free the ROM and save memory
     if (romFile) fclose(romFile);
@@ -55,7 +62,9 @@ bool Cartridge::setRom(std::string romPath, int romFd, int saveFd, int stateFd, 
 }
 
 bool Cartridge::loadRom() {
-    // Attempt to open a ROM file
+    // Attempt to open a ROM file (a cache of an earlier file is dropped, design 12e E4)
+    freeRomCache();
+    romPos = 0;
     romFile = (romFd == -1) ? fopen(romPath.c_str(), "rb") : fdopen(dup(romFd), "rb");
     if (!romFile) return false;
     fseek(romFile, 0, SEEK_END);
@@ -83,9 +92,92 @@ void Cartridge::loadRomSection(size_t offset, size_t size) {
     // Load a section of the current ROM file into memory
     if (rom) delete[] rom;
     rom = new uint8_t[size];
-    fseek(romFile, offset, SEEK_SET);
-    fread(rom, sizeof(uint8_t), size, romFile);
+    readRomFile(offset, rom, size);
     if (!core->dsiMode) core->dldi.patchRom(rom, offset, size);
+}
+
+size_t Cartridge::readRomDirect(size_t offset, uint8_t *dst, size_t size, bool window) {
+    // A window whose fseek fails (an offset of 2 GB or more from a header, 32-bit long on the 3DS) is read from where the previous window
+    // ended, as fread did before the cache moved the stream position (design 12e E3); chunk and check reads keep romPos
+    size_t start = offset;
+    if (fseek(romFile, offset, SEEK_SET) != 0) {
+        if (!window) return 0;   // a chunk or check read never takes bytes from another place (the window falls back)
+        start = romPos;
+        fseek(romFile, romPos, SEEK_SET);
+    }
+    size_t count = fread(dst, sizeof(uint8_t), size, romFile);
+    if (window) romPos = start + count;
+    return count;
+}
+
+void Cartridge::freeRomCache() {
+    delete[] chunkData;
+    delete[] chunks;
+    chunkData = nullptr;
+    chunks = nullptr;
+    chunkSlots = 0;
+}
+
+size_t Cartridge::readRomFile(size_t offset, uint8_t *dst, size_t size) {
+    // ROM read cache (design 12e): only windows 0 < size <= 256 KB inside the file and not the whole file use it (E3); the others,
+    // a failed allocation and a short chunk read take the unchanged fseek + fread
+    const size_t CHUNK = 0x10000;
+    RomCacheStats &st = romCacheStats;
+    st.windows++;
+    bool cacheable = Settings::romCache && size > 0 && size <= 0x40000 && size != (size_t)romSize &&
+        offset <= (size_t)romSize && size <= (size_t)romSize - offset;
+    if (cacheable && !chunkData) {
+        int slots = romCacheSlots > 0 ? romCacheSlots : 1;
+        chunkData = new (std::nothrow) uint8_t[slots * CHUNK];
+        chunks = new (std::nothrow) RomChunk[slots];
+        if (!chunkData || !chunks) freeRomCache();
+        else chunkSlots = slots;
+    }
+    if (!cacheable || !chunkData) {
+        size_t count = readRomDirect(offset, dst, size, true);
+        if (count < size) st.shortWindows++;
+        return count;
+    }
+
+    // Copy the window chunk by chunk; a missing chunk replaces an empty slot or the least recently used one
+    for (size_t pos = 0; pos < size; ) {
+        size_t abs = offset + pos;
+        uint32_t index = abs / CHUNK;
+        size_t in = abs % CHUNK, n = std::min(CHUNK - in, size - pos);
+        int slot = -1;
+        for (int i = 0; i < chunkSlots; i++)
+            if (chunks[i].valid && chunks[i].index == index) { slot = i; break; }
+        if (slot < 0) {
+            for (int i = 0; i < chunkSlots; i++)
+                if (slot < 0 || (!chunks[i].valid && chunks[slot].valid) ||
+                    (chunks[i].valid == chunks[slot].valid && chunks[i].lastUse < chunks[slot].lastUse)) slot = i;
+            if (chunks[slot].valid) st.evictions++;
+            st.misses++;
+            size_t expected = std::min(CHUNK, (size_t)romSize - (size_t)index * CHUNK);
+            chunks[slot].valid = false;
+            if (readRomDirect((size_t)index * CHUNK, &chunkData[slot * CHUNK], expected, false) != expected) {
+                // A slot never holds a partly read chunk: the window is read directly
+                st.fallbacks++;
+                size_t count = readRomDirect(offset, dst, size, true);
+                if (count < size) st.shortWindows++;
+                return count;
+            }
+            chunks[slot].index = index;
+            chunks[slot].valid = true;
+        }
+        chunks[slot].lastUse = ++chunkClock;
+        memcpy(&dst[pos], &chunkData[slot * CHUNK + in], n);
+        pos += n;
+    }
+    st.cached++;
+    romPos = offset + size;
+
+    if (romCacheCheck) {
+        // Check mode (bench): the direct read must give the same count and bytes
+        std::vector<uint8_t> ref(size);
+        if (readRomDirect(offset, ref.data(), size, false) != size || memcmp(ref.data(), dst, size)) st.mismatches++;
+    }
+    return size;
 }
 
 void Cartridge::writeSave() {
@@ -131,6 +223,7 @@ void Cartridge::trimRom() {
                 fwrite(rom, sizeof(uint8_t), newSize, romFile);
             fclose(romFile);
         }
+        freeRomCache();   // design 12e E4: the file was rewritten
     }
 }
 
@@ -234,6 +327,7 @@ bool CartridgeNds::loadRom() {
             loadRomSection(0, romSize);
             fclose(romFile);
             romFile = nullptr;
+            freeRomCache();
         }
         catch (std::bad_alloc &ba) {
             loadRomSection(0, 0x5000);
@@ -957,6 +1051,7 @@ bool CartridgeGba::loadRom() {
     loadRomSection(0, romSize);
     fclose(romFile);
     romFile = nullptr;
+    freeRomCache();
 
     // Calculate the mask for ROM mirroring
     if (romSize > 0xAC && rom[0xAC] == 'F') { // NES classic

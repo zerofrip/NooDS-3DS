@@ -303,7 +303,7 @@ console trace equalled the previous commit's for both screens in all 525 common 
 Problem (12a): the PICA needs about 6.6 ms per 3D frame in the SM64DS state, but only about 1 ms of emulation passes between the
 submission at scanline 215 and `finishFrame` at the end of scanline 262, so the emulation waits about 5.5 ms per 3D frame. Measured
 (PC, SWAP_BUFFERS command executed, by scanline): SM64DS (both states) lines 16-47 in every case; NSMB at boot mostly 16-79, some in
-192-240; Pokemon B2's state draws its 3D only rarely. After SWAP_BUFFERS the geometry engine stops taking new batches until the swap at
+192-240; Pokemon B2's state halts at VCOUNT 192 or later in every overworld frame (corrected, see V1). After SWAP_BUFFERS the geometry engine stops taking new batches until the swap at
 the start of scanline 192; commands that follow SWAP_BUFFERS inside the same `runCommands` batch (up to 16 commands) still execute, so the
 In lists are final only at the end of that batch.
 
@@ -402,7 +402,9 @@ the back-off). Bench (outside the repository): stub backend, `SPEC3D`, `SPECBACK
 - V1 (high resolution, off against on with back-off 0 and 1): traces (screens, CPU state, `backendId`) equal for the six ROMs and three
   states; speculation hash equal to the 215 hash for every committed frame (0 mismatches). The SM64DS state commits 300 of its 301 3D frames.
   gx3dtests, the textured cube and NSMB/SM64DS from boot issue SWAP_BUFFERS at line 160 or later in almost every frame (`late`), so they get
-  almost no speculation; the B2 and NSMB states draw almost no 3D.
+  almost no speculation; the NSMB state draws no 3D (0 3D frames in 600). Correction (2026-12-02): the Pokemon B2 state did not load in the V1 runs (wrong
+  path in the script; they ran B2 from boot). With the state: traces equal off/on, every halt of the overworld at VCOUNT 192 or later,
+  so 12c alone speculates none; with 12d 599 of 600 3D frames committed, 0 hash mismatches.
 - V2/V2b (PC, spectests, 600 frames, back-off 0, R1 at 101, R2 at 201, R3 at 301, LOADMID at 401): traces equal; counters: lists 1 (R1),
   resolution 1 (R2), R3 committed, state load 1, registers 215 (each of the 8 groups in every cycle, and the burst), VRAM 23, not rendered
   23, packed case committed with 0 "lists" cancels and 100 list-changing commands after SWAP_BUFFERS, swap at line 170: no speculation (`late`
@@ -475,7 +477,8 @@ later sets `specDeferred` and counts `deferred` without touching an outstanding 
 `Gpu::scanline355` case 263 right after its `finishBackend`; the mark is cleared by that speculation, `swapBuffers` and state load. The
 counter `late` became `deferred`. spectests: c 13..c 19 as W2; the scene's quad edge now moves by more than a pixel every frame (with sub-pixel steps the
 early and late frames of a case could produce identical lists, so mutation (a) committed correctly instead of failing).
-- W1: traces equal off/on (back-off 0 and 1) for the six ROMs, three states and the transition state, 0 hash mismatches. Committed 3D
+- W1: traces equal off/on (back-off 0 and 1) for the six ROMs, three states (the Pokemon B2 state: see the correction in 12c V1, run again
+  with the right path: 599 of 600 committed) and the transition state, 0 hash mismatches. Committed 3D
   frames of 600: gx3dtests 592 (before: 0), textured cube 598 (0), NSMB from boot 314, SM64DS from boot 350 (1), transition state 274 (223).
 - W2 (PC, back-off 0, R1 at 101, R2 at 200, R3 at 301, LOADMID in the c 13 case at frame 417): traces equal; c 11 committed; c 13, c 14, c 15,
   c 19 committed at 215 of frame k+1 after the early frame committed at 215 of frame k; c 16 "registers", c 17 "VRAM", c 18 "not rendered";
@@ -518,8 +521,9 @@ Design:
 - E3 Which reads use it: only windows with `0 < size <= 256 KB`, `size != romSize` and `offset + size <= romSize` (computed without
   wrap-around). Every other window takes the unchanged `fseek` + `fread`: size 0, larger windows, windows reaching past the end of the
   file, offsets from the header beyond the file, and the whole-ROM loads (`size == romSize`: `CartridgeNds::loadRom` with `romInRam`,
-  `CartridgeGba::loadRom`; no other caller loads the whole file), so today's behaviour there (including `fseek` failures on the 3DS's
-  32-bit offsets) is kept. Inside the cache: chunk i holds file bytes 64 KB * i .. (its expected length `min(64 KB, romSize - 64 KB * i)`);
+  `CartridgeGba::loadRom`; no other caller loads the whole file), so today's behaviour there is kept; a window whose `fseek` fails (an
+  offset of 2 GB or more from a header, 32-bit `long` on the 3DS) is read from where the previous window ended (`romPos`), the stream
+  position it had before the cache, since chunk reads move the real position. Inside the cache: chunk i holds file bytes 64 KB * i .. (its expected length `min(64 KB, romSize - 64 KB * i)`);
   a missing chunk is read with `fseek` + `fread` into the least recently used of at most 32 slots (2 MB). A chunk is valid only if that
   read returns exactly its expected length; otherwise the slot is marked empty (a slot never holds a partly read chunk) and the window is
   read directly (counted as a fallback). The window is copied chunk by chunk (it may cross chunk boundaries); the count is `size`.
@@ -559,6 +563,22 @@ Verification:
 - R4 Console: the transition state with `romcache=0` and `romcache=1` (time of the dark part; target near `rominram=1`, 7.3 s); frame
   traces equal off/on for the SM64DS state; the Pokemon B2 state and SM64DS speed unchanged or better.
 
+Status of 12e (2026-12-02): implemented as designed (`Cartridge::readRomFile`, `readRomDirect`, `freeRomCache` and the counters in
+`cartridge.cpp/.h`; `Settings::romCache`; options.txt `romcache=`; bench `ROMCACHE`, `ROMCACHECHECK`, `ROMCACHECHUNKS`, `ROMCACHETEST`).
+- R1: traces equal off/on for the six ROMs, the three states (Pokemon B2 with the right path), the transition state with 32 and with 2 slots
+  and Pokemon B2 from boot (512 MB); mismatches 0, fallbacks 0, short windows 0, cached windows > 0 in every run; evictions: B2 from boot 24,
+  NSMB 30, the transition state 8 (32 slots) and 96 (2 slots).
+- R2: file A windows 10, cached 5, misses 4, evictions 2, fallbacks 0, short 3, mismatches 0; file B windows 2, cached 1, misses 5,
+  evictions 3; every window's count and bytes equal to the direct read.
+- R3: all four mutations fail R2: wrong chunk offset (A2, A3, A4, A9, B1 mismatches, A5 fallback), stale index on eviction (A9 false hit:
+  misses 3, evictions 1, mismatches 1), last chunk taken as 64 KB (A5 fallback), boundary split one byte early (A3, B1 mismatches).
+- R4 (console): transition state, dark part (from the last bright second to the last dark second) 8.5 s with the cache, 9.5 s with
+  `romcache=0` on the same build, 7.4 s with `rominram=1`: the rest is the SD reading of the chunks themselves (a read-ahead thread could
+  hide it; nds-bootstrap and pcsx_rearmed's `cdrom-async.c` do that). SM64DS
+  state traces equal off/on (332 frames, id3D and image CRC included), speed 14.53 / 14.57 loops/s; Pokemon B2 state 13.83 (cache off,
+  speculation off), 13.82 (cache on), 13.80 loops/s (both on; 14 of 14 3D frames committed per second, its 3D needs about 4 ms of GPU
+  time, so speculation hides little; the state is CPU-bound).
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
@@ -592,6 +612,10 @@ whose slot can hold the speculative image), revision 2 PASS.
 Section 12d (speculation for late SWAP_BUFFERS), Fable reviews: design revision 1 FAIL (1: the deferred test cases ran in frames without
 a swap at 192, so nothing was pending and the mutations could not fail), revision 2 PASS; implementation revision 1 PASS (notes applied:
 spectests comments, status figures, the threaded-2D attribution checked by the single-threaded CRC).
+Section 12e (ROM read cache), Fable reviews: design revision 1 FAIL (5: cache scope, the cacheable rule and short reads, tests for
+eviction and boundaries, defensive clears, the console switch), revision 2 FAIL (5: partly read chunks, the R2 list, R1 pass rule,
+whole-ROM loads), revision 3 FAIL (2: which R2 windows kill two mutations), revision 4 PASS; implementation revision 1 FAIL (2: a stale
+B2 sentence in 12c, the stream position after a failed fseek), revision 2 PASS (note applied: a chunk read whose fseek fails returns 0).
 
 ## 14. M3c addendum A: shadow polygons (2026-12-01)
 Reference semantics (the software renderer, `gpu_3d_renderer.cpp`, mask group tracking and the shadow pixel tests in `drawPolygon`):
