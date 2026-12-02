@@ -749,6 +749,109 @@ scratch arrays).
   (-15 %); traces equal off/on for the SM64DS state (327 frames) and the transition state (302 frames), id3D and image CRC included;
   SM64DS state 14.42, Pokemon B2 state 13.63 loops/s (as before).
 
+## 12h. Speed: flat register file of the interpreter (2026-12-02, design revision 5)
+Problem: the console runs about 130 host instructions per guest instruction (`pmu=2`: 45.6 M instructions and 94 M cycles per loop in
+the dark part of the SM64DS transition, about 0.35 M guest instructions), with 30 % of the cycles in data-dependency stalls (`pmu=3`).
+Every register access of the interpreter goes through `uint32_t *registers[32]` (`*registers[n]`): two dependent loads.
+
+Reference behaviour that must not change: the ARM9/ARM7 architectural state and every instruction's effect, the save state format, the
+JIT's register copies, the HLE BIOS; with the one accepted exception of F4 (c).
+
+Facts (`interpreter.h/.cpp`): `registers[0..15]` point to the current mode's storage (`registersUsr[0..7, 15]` always; r8-r14 to
+`registersUsr`, `registersFiq` (r8-r14), or the IRQ/SVC/ABT/UND banks (r13-r14)); `registers[16..31]` always point to `registersUsr`
+(the user bank used by LDM/STM with `^` without R15 in the list); `swapRegisters` (from `setCpsr` and `loadState`) remaps r8-r14 and
+`spsr` for the six modes and leaves both unchanged for an unknown mode value (it logs it). `registers` is private (friend: `Jit`).
+Direct users of the banks: the eight STM `^` functions (read `registersUsr[i]`), save state, `init`/`directBoot` (write
+`registersUsr[15]`, `[12..14]`, `registersIrq[0]`, `registersSvc[0]`), the constructor. Other users of `registers`: the eight LDM `^`
+functions (`&registers[16]` as the user view), the handlers that keep a register pointer (`op0 = registers[rd]`, `op0 != registers[15]`),
+`handleReserved` (DLDI), the HLE BIOS (`execute(vector, registers)`, `uint32_t **`), the JIT (`*cpu->registers[i]` in `Jit::execute`,
+native on the 3DS only; on the PC blocks run through `Interpreter::jitStep`), `debugHash` (current mode's r0-r15 only), `getPC`. In the
+writeback forms of the `^` functions the base is read and updated before the transfer loop: `stm*UW` write the ARM7 early writeback
+(`if (arm7 && (opcode & (BIT(op0 + 1) - 1)) > BIT(op0)) *registers[op0] = address;`), `ldm*UW` add or subtract `m << 2` first; an ARM9
+`ldm*UW` writes the final address after the loop under a condition. Paths that change the mapping inside a handler: `setCpsr` from the
+12 ALU-S handlers with Rd = 15, `msrRc`/`msrIc`, `exception`, `handleHleIrq`/`finishHleIrq`, the eight LDM `^` with R15, `init`,
+`directBoot`; and an ARM7 store to HALTCNT with bits 7-6 = 01 (`Memory::writeHaltCnt` -> `Core::enterGbaMode` -> `init()` and, without a
+real GBA BIOS, `directBoot()`) inside any store handler.
+
+Design:
+- F1 `uint32_t regs[16]` holds the current mode's registers; the bank arrays and `spsr` stay as they are. `bankMode` (initially user)
+  is the mode whose r8-r14 are in `regs`. `swapRegisters(value)`: for an unknown mode it logs and returns (as before); otherwise it stores
+  `regs[8..14]` into `bankMode`'s storage, loads them from the new mode's storage, sets `spsr` and `bankMode`.
+- F2 `syncBanks()` writes `regs` to their storage (r0-r7 and r15 to `registersUsr`, r8-r14 to `bankMode`'s storage); `loadBanks()` reads
+  them back. In all 16 `^` functions `syncBanks()` comes after the base read and update (after the ARM7 early writeback in `stm*UW`,
+  after the `+=`/`-=` in `ldm*UW`) and immediately before the transfer loop; STM `^` then reads `registersUsr` as before; LDM `^` without
+  R15 writes `registersUsr` in the loop and `loadBanks()` follows immediately after the loop, before the ARM9 final writeback (which the
+  old code wrote after the loop into the same storage). Also: `saveState` syncs before writing; `loadState` sets the mapping as
+  `swapRegisters(cpsr)` did (`bankMode` from a known mode, else unchanged) and loads. `init` and `directBoot` write, after their
+  `setCpsr`, directly with no sync or load: `init` `regs[15]` (supervisor mode), `directBoot` `regs[12..15]` (system mode, whose r12-r15
+  are the user registers the old code wrote) and `registersIrq[0]`, `registersSvc[0]` (storage of modes that are not `bankMode` after
+  `setCpsr(0xDF)`).
+- F3 Mechanical rewrite: `*registers[n]` -> `regs[n]`, `registers[n]` -> `&regs[n]`; the HLE BIOS takes `uint32_t *`; the JIT copies
+  `cpu->regs[i]`; `debugHash`, `getPC` read `regs`; a read-only `getCpsr()` is added (for V2).
+- F4 Pointers and bank copies across a mapping change: (a) the `setCpsr` callers are equivalent: the ALU-S handlers write `*op0` (only
+  R15 reaches the `setCpsr` branch) before `setCpsr` and do not use `op0` after it; MSR, `exception`, the HLE IRQ entry/exit, `init` and
+  `directBoot` access the current mode's registers only through `regs[n]` after the mode change (reads and writes of the new mode, as the
+  pointer table gave them after the remap; `directBoot` also writes the IRQ and SVC r13 storage, see F2); the LDM `^` with R15 load into `regs` (the current mode) before `setCpsr`. (b) Handlers that use a kept pointer or
+  `registersUsr` after `core->memory.write`: the post-indexed STR/STRH/STRB (`*op1 += op2` after the store), SWP/SWPB (rewrite `*op0`), STRD
+  post-indexed (`strdPt`: `*op1 += op2` after both writes) and pre-indexed (`strdPr`: `*op1 + 4` after the first write), the STM `^`
+  loop (later iterations read `registersUsr`). They differ only if the write changes the mapping, which only the HALTCNT path can do, and
+  only an ARM7 store reaches HALTCNT: `strdPt`/`strdPr` return before any write on the ARM7 (ARM9 exclusive), so they cannot differ.
+  Handlers that index the table again after a write (`*registers[n]` in the STM/PUSH loops, the STM and Thumb STMIA writeback, the LR
+  of `pushLrT`) read the new mode's register in both versions.
+  (c) Accepted exception: an ARM7 store that enters GBA mode through HALTCNT and is (i) a post-indexed STR/STRH/STRB or SWP whose Rn
+  or Rd is r8-r14: the writeback lands in the new mode's register instead of the old mode's bank, or (ii) an STM `^` with registers
+  after that store in its list: a later stored r15 is the value before the re-initialisation's pipeline flush. NooDS-3DS does not run GBA
+  mode, and DS software enters it only through a plain store to HALTCNT.
+
+Verification:
+- V1 PC traces (screens, `debugHash`, cycles) equal to the current build for the six ROMs, the three states, the transition state,
+  spectests, Pokemon B2 from boot, `JIT=2` runs of SM64DS, the transition state and jittests (600 frames each), and `tools/banktests`
+  (150 frames). banktests runs on the ARM9 and the ARM7 (ARMv4T code, interrupts off, all banks and SPSRs saved first and restored last):
+  every bank and SPSR set by MSR to every mode; STM `^` and LDM `^` without R15 from FIQ, IRQ, SVC, ABT and UND, 13 forms each: the
+  four addressing modes without writeback (`ia r2, {r0-r14}`, `ib r2, {r2, r8-r14}`, `da r3, {r1, r3, r13, r14}`,
+  `db r13, {r0, r1, r13, r14}` for STM: r1 is the output pointer, which differs from test to test, so a stale user copy shows;
+  `db r13, {r0, r13, r14}` for LDM (unchanged: a missing `loadBanks` shows in the loaded r0, which the test outputs)) and with writeback (`ib r2!, {r2-r6}`, `da r3!, {r1, r3, r5}`, `db r4!, {r1, r2, r4}`, `ia r5!, {r5}`,
+  `ib r6!, {r8-r14}`, `db r8!, {r8-r14}`, `ia r13!, {r0, r13, r14}`, `ib r3!, {r1, r3, r5}`, `ia r4!, {r2, r4}`), so every one of the 16
+  functions runs with Rn in the list and, for the writeback forms of all four modes, with Rn not first (the ARM7 early writeback); Rn first,
+  middle, last, only and absent, banked (r8, r13) and unbanked; the base starts in the middle of a 64-word scratch area that is filled
+  with a per-test pattern and dumped completely; the final Rn is copied to r7 right after the instruction (in the test mode) and output;
+  the LDM tests also output the loaded r0/r1 and leave r2-r6 for the dump; MOVS PC, LR from SVC and LDM with PC `^` from IRQ; an unknown
+  mode value (0x00) between writes, then known modes; after every test all of r2-r6, r8-r14 of SYS and FIQ, r13/r14 of IRQ, ABT, UND, SVC
+  and the five SPSRs are dumped (8708 words per CPU); the ARM9 shows the word counts and checksums of both CPUs and of each 1024-word part
+  (21 lines); the ARM7 then stays in IRQ mode with distinct banked registers.
+- V2 Save states across builds: a state saved by the new build (bench `SAVEMID`, which prints both CPUs' mode from `getCpsr()`) at a
+  frame and loaded by the current build continues with traces equal to the saving build's own continuation, and the reverse direction;
+  states: banktests frame 100 (ARM7 mode 0x12 with banked r8-r14 live, printed) and SM64DS from boot frame 300 (modes printed). The record
+  names ROM, frame and printed modes.
+- V3 Mutations, each must fail a named check: STM `^` with `syncBanks` at function entry (banktests: the ARM7 `stm*UW` early writeback;
+  `stmibUW` checked separately); `stmibU`, `stmdaU`, `stmdbU` without `syncBanks` and `ldmibU`, `ldmdaU`, `ldmdbU` without `loadBanks`
+  (banktests: the non-writeback forms); LDM `^` with `loadBanks` after the ARM9 writeback (banktests, `ldmdbUW`); `swapRegisters`
+  without storing the old r8-r14 (banktests); `saveState` without `syncBanks` and `loadState` without `loadBanks` (V2). Prototype (record:
+  differing words of the frame-150 result buffers against the current build, in the named form, on the ARM9 and the ARM7): `stmibU`
+  no sync: `ib r2` word 35-39 (scratch r8-r12) in SVC mode; `stmdaU`: `da r3` the stored r1/r3 in all five modes; `stmdbU`: `db r13`
+  the stored r1 in all five modes; `ldmibU`/`ldmdaU`/`ldmdbU` no load: the final Rn and loaded registers of their forms in all modes;
+  `ldmdbUW` late load: `db r8!` (ARM9 only: the ARM9 final writeback); `stmibUW` early sync: `ib r3!, {r1, r3, r5}` the stored r3
+  (ARM7 only: the early writeback). Before revision 4 the `stmdbU` mutant changed the trace only through calico's `armContextSave`
+  (`stmdb r0, {r4-r14}^`, thread switch), not through the test form. With `init`/`directBoot` as in F2 the 15 V1 runs and banktests are
+  equal to the current build.
+- V4 Console: traces (`trace=1`, `rtc=1`, id3D and image CRC) equal to the current build for the SM64DS state and the transition state,
+  with `jit=0` and with `jit=2` (`Jit::execute` and its register copies run natively only there); `jittest=N` with 0 mismatches and both
+  translator mutations detected, as before; speed. Prototype figures (console): SM64DS state 14.46 -> 15.21 loops/s; dark part of the
+  transition 123.2 -> 113.4 ms core time per loop, data-dependency stalls 28.9 M -> 25.1 M, cycles 94.3 M -> 87.8 M per loop.
+
+Status of 12h (2026-12-02): implemented as designed (`interpreter.h/.cpp`, `interpreter_alu/branch/transfer.cpp`, `jit.cpp`,
+`hle_bios.h/.cpp`; `getCpsr()` added; the source equals the verified prototype). V1: the 15 bench runs (600 frames, incl. the three
+`JIT=2` runs) and banktests (150 frames, 8708 words per CPU) equal to the current build. V2 (bench `SAVEMID`, the new build prints the
+modes: banktests frame 100 arm9 0x1f arm7 0x12, SM64DS boot frame 300 arm9 0x1f arm7 0x1f): the state files of both builds are
+byte-identical; each state loaded by either build equals the other build's load for all 120 frames and the saving build's
+continuation from the third frame (the first two frames after a mid-frame load differ from the continuation in the current build as
+well: partial screens of frame 1, ARM9 cycles of frame 2). V3: the eight banktests mutations of the record above (prototype, same
+source) and, on this source, `swapRegisters` without storing the old r8-r14 (banktests trace from frame 1), `saveState` without
+`syncBanks` (state file differs, its load differs from the continuation) and `loadState` without `loadBanks` (the current build's state
+loaded differs from the continuation) are detected. V4 (console): traces equal to the current build with 0 differing lines for the
+SM64DS state and the transition state, `jit=0` and `jit=2`; `jittest=50000` PASS with both mutations detected; SM64DS state 14.43 ->
+15.18 loops/s, dark part of the transition 123.2 -> 113.3 ms core time per loop.
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
@@ -792,6 +895,10 @@ Section 12g (VRAM map updates by period), Fable reviews: design revision 1 FAIL 
 direct TCM call, the JIT claim), revision 2 FAIL (3: DTCM extent, engine B OBJ mutation, ITCM facts), revision 3 FAIL (1: the 32-bit
 selection mutation needed the selected-pages rule), revision 4 PASS; implementation revision 1 FAIL (1: the self-test stopped bank E at
 MST 3), revision 2 PASS.
+Section 12h (flat register file), Fable reviews: design revision 1 FAIL (5: sync placement in the writeback `^` forms, the HALTCNT path,
+a bank test ROM, cross-build states, console JIT traces), revision 2 FAIL (5: six `^` functions never run by banktests, 16-word scratch
+dump, Rn and r2-r6 lost before the dump, `init`/`directBoot` contradiction, `strdPt`/`strdPr`), revision 3 FAIL (2: the `stmdbU` form
+could not show a missing sync), revision 4 FAIL (1: a false reason for the LDM `db` form), revision 5 PASS.
 
 ## 14. M3c addendum A: shadow polygons (2026-12-01)
 Reference semantics (the software renderer, `gpu_3d_renderer.cpp`, mask group tracking and the shadow pixel tests in `drawPolygon`):

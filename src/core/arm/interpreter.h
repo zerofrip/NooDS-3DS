@@ -61,7 +61,8 @@ public:
     void interrupt();
 
     bool isThumb() { return cpsr & BIT(5); }
-    uint32_t getPC() { return *registers[15]; }
+    uint32_t getPC() { return regs[15]; }
+    uint32_t getCpsr() { return cpsr; }
     int handleHleIrq();
 
     uint32_t getCycles() { return cycles; }
@@ -84,7 +85,13 @@ private:
     uint8_t *pcData = nullptr;
     uint32_t pipeline[2] = {};
 
-    uint32_t *registers[32] = {};
+    // Flat register file of the current mode (r8-r14 swapped with the banks on mode changes; bankMode is the mode whose banks are
+    // mapped, unchanged by unknown mode values); the banks below hold the other modes and are synchronised for user-bank transfers
+    uint32_t regs[16] = {};
+    uint8_t bankMode = 0x10;
+    uint32_t *bankReg(int mode, int i);
+    void syncBanks();
+    void loadBanks();
     uint32_t registersUsr[16] = {};
     uint32_t registersFiq[7] = {};
     uint32_t registersSvc[2] = {};

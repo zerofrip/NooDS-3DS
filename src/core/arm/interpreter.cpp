@@ -21,12 +21,11 @@
 #include "../profile.h"
 
 Interpreter::Interpreter(Core *core, bool arm7): core(core), arm7(arm7) {
-    // Initialize the registers for user mode
-    for (int i = 0; i < 32; i++)
-        registers[i] = &registersUsr[i & 0xF];
+    // The registers start in user mode (regs and the banks are zero)
 }
 
 void Interpreter::saveState(FILE *file) {
+    syncBanks();   // the state format keeps the banks
     // Write state data to the file
     fwrite(pipeline, 4, sizeof(pipeline) / 4, file);
     fwrite(registersUsr, 4, sizeof(registersUsr) / 4, file);
@@ -73,15 +72,24 @@ void Interpreter::loadState(FILE *file) {
     fread(&irf, sizeof(irf), 1, file);
     fread(&postFlg, sizeof(postFlg), 1, file);
 
-    // Update mapped registers
-    swapRegisters(cpsr);
+    // Update mapped registers (as swapRegisters: an unknown mode keeps the previous mapping)
+    switch (cpsr & 0x1F) {
+        case 0x10: case 0x1F: spsr = nullptr; bankMode = cpsr & 0x1F; break;
+        case 0x11: spsr = &spsrFiq; bankMode = 0x11; break;
+        case 0x12: spsr = &spsrIrq; bankMode = 0x12; break;
+        case 0x13: spsr = &spsrSvc; bankMode = 0x13; break;
+        case 0x17: spsr = &spsrAbt; bankMode = 0x17; break;
+        case 0x1B: spsr = &spsrUnd; bankMode = 0x1B; break;
+        default: LOG_CRIT("Unknown ARM%d CPU mode: 0x%X\n", arm7 ? 7 : 9, cpsr & 0x1F); break;
+    }
+    loadBanks();
     pcData = nullptr;
 }
 
 void Interpreter::init() {
     // Prepare to boot the BIOS
     setCpsr(0x000000D3); // Supervisor, interrupts off
-    registersUsr[15] = arm7 ? 0x00000000 : 0xFFFF0000;
+    regs[15] = arm7 ? 0x00000000 : 0xFFFF0000;
     flushPipeline();
 
     // Reset the I/O registers
@@ -93,10 +101,10 @@ void Interpreter::init() {
 void Interpreter::directBoot() {
     // Prepare to directly boot a ROM
     setCpsr(0x000000DF); // System, interrupts off
-    registersUsr[15] = core->gbaMode ? 0x8000000 : entryAddr;
-    registersUsr[14] = registersUsr[15];
-    registersUsr[12] = registersUsr[15];
-    registersUsr[13] = arm7 ? (core->gbaMode ? 0x3007F00 : 0x380FD80) : 0x3002F7C;
+    regs[15] = core->gbaMode ? 0x8000000 : entryAddr;
+    regs[14] = regs[15];
+    regs[12] = regs[15];
+    regs[13] = arm7 ? (core->gbaMode ? 0x3007F00 : 0x380FD80) : 0x3002F7C;
     registersIrq[0] = arm7 ? (core->gbaMode ? 0x3007FA0 : 0x380FF80) : 0x3003F80;
     registersSvc[0] = arm7 ? (core->gbaMode ? 0x3007FE0 : 0x380FFC0) : 0x3003FC0;
     flushPipeline();
@@ -232,19 +240,19 @@ void Interpreter::runSlice(uint32_t base, uint32_t target, int shift) {
         int mode = 0;
         do {
             if (mode == 0 && !(cpsr & BIT(5))) {
-                int r = jit.run(this, *registers[15] - 4);   // R15 is the next instruction + 4 between instructions
+                int r = jit.run(this, regs[15] - 4);   // R15 is the next instruction + 4 between instructions
                 if (r == Jit::RUN_DONE) continue;
                 mode = (r == Jit::RUN_REST) ? 2 : (r == Jit::RUN_UNTRANSLATABLE) ? 3 : 1;
             }
-            uint32_t expect = *registers[15] + 4;
+            uint32_t expect = regs[15] + 4;
             if (cpsr & BIT(5)) Jit::stats.interpThumb[arm7]++; else Jit::stats.interpArm[arm7]++;
             uint32_t start = cycles;
             core->globalCycles = start;
             cycles = start + (runOpcode() << shift);
-            if (mode == 1 && (*registers[15] != expect || (cpsr & BIT(5)))) mode = 0;
+            if (mode == 1 && (regs[15] != expect || (cpsr & BIT(5)))) mode = 0;
             // mode 3 (after an untranslatable instruction): dispatch again at a change of the control flow or as soon as the
             // next instruction is translatable
-            else if (mode == 3) { int c; if (*registers[15] != expect || (cpsr & BIT(5)) || Jit::classify(pipeline[0], c)) mode = 0; }
+            else if (mode == 3) { int c; if (regs[15] != expect || (cpsr & BIT(5)) || Jit::classify(pipeline[0], c)) mode = 0; }
         } while (cycles < target && cycles < core->events[0].cycles);
         if (Prof::sliceTimer) { Prof::ticks[arm7 ? P_SLICE7 : P_SLICE9] += Prof::now() - t0; Prof::counts[arm7 ? P_SLICE7 : P_SLICE9]++; }
         return;
@@ -266,7 +274,7 @@ int Interpreter::jitStep(Interpreter *cpu, uint32_t expectedPc) {
     cpu->core->globalCycles = start;
     cpu->cycles = start + (cpu->runOpcode() << cpu->sliceShift);
     Jit::stats.steps++;
-    return !(cpu->cycles < cpu->sliceTarget && cpu->cycles < cpu->core->events[0].cycles) || *cpu->registers[15] != expectedPc || (cpu->cpsr & BIT(5));
+    return !(cpu->cycles < cpu->sliceTarget && cpu->cycles < cpu->core->events[0].cycles) || cpu->regs[15] != expectedPc || (cpu->cpsr & BIT(5));
 }
 
 void Interpreter::runCoreNdsSliced(Core &core) {
@@ -303,7 +311,7 @@ void Interpreter::runCoreNdsSliced(Core &core) {
 uint32_t Interpreter::debugHash() {
     uint32_t h = 2166136261u;
     auto mix = [&](uint32_t v) { h = (h ^ v) * 16777619u; };
-    for (int i = 0; i < 16; i++) mix(*registers[i]);
+    for (int i = 0; i < 16; i++) mix(regs[i]);
     mix(cpsr);
     mix(halted);
     mix(ime);
@@ -356,14 +364,14 @@ FORCE_INLINE int Interpreter::runOpcode() {
     // Execute an instruction
     if (cpsr & BIT(5)) { // THUMB mode
         // Increment the program counter and fill the pipeline from pointer or fallback
-        pipeline[1] = (((*registers[15] += 2) & 0xFFE) && pcData) ? U8TO16(pcData += 2, 0) : getOpcode16();
+        pipeline[1] = (((regs[15] += 2) & 0xFFE) && pcData) ? U8TO16(pcData += 2, 0) : getOpcode16();
 
         // Execute a THUMB instruction
         return (this->*thumbInstrs[(opcode >> 6) & 0x3FF])(opcode);
     }
     else { // ARM mode
         // Increment the program counter and fill the pipeline from pointer or fallback
-        pipeline[1] = (((*registers[15] += 4) & 0xFFC) && pcData) ? U8TO32(pcData += 4, 0) : getOpcode32();
+        pipeline[1] = (((regs[15] += 4) & 0xFFC) && pcData) ? U8TO32(pcData += 4, 0) : getOpcode32();
 
         // Execute an ARM instruction based on its condition
         switch (condition[((opcode >> 24) & 0xF0) | (cpsr >> 28)]) {
@@ -376,17 +384,17 @@ FORCE_INLINE int Interpreter::runOpcode() {
 
 uint16_t Interpreter::getOpcode16() {
     // Set the opcode pointer or fall back to a regular 16-bit opcode read
-    if (!(pcData = (arm7 ? core->memory.readMap7 : core->memory.readMap9A)[*registers[15] >> 12]))
-        return core->memory.read<uint16_t>(arm7, *registers[15]);
-    pcData += (*registers[15] & 0xFFE);
+    if (!(pcData = (arm7 ? core->memory.readMap7 : core->memory.readMap9A)[regs[15] >> 12]))
+        return core->memory.read<uint16_t>(arm7, regs[15]);
+    pcData += (regs[15] & 0xFFE);
     return U8TO16(pcData, 0);
 }
 
 uint32_t Interpreter::getOpcode32() {
     // Set the opcode pointer or fall back to a regular 32-bit opcode read
-    if (!(pcData = (arm7 ? core->memory.readMap7 : core->memory.readMap9A)[*registers[15] >> 12]))
-        return core->memory.read<uint32_t>(arm7, *registers[15]);
-    pcData += (*registers[15] & 0xFFC);
+    if (!(pcData = (arm7 ? core->memory.readMap7 : core->memory.readMap9A)[regs[15] >> 12]))
+        return core->memory.read<uint32_t>(arm7, regs[15]);
+    pcData += (regs[15] & 0xFFC);
     return U8TO32(pcData, 0);
 }
 
@@ -433,13 +441,13 @@ void Interpreter::interrupt() {
 int Interpreter::exception(uint8_t vector) {
     // Forward the call to HLE BIOS if enabled, unless on ARM9 with the exception address changed
     if (bios && (arm7 || core->cp15.exceptionAddr))
-        return bios->execute(vector, registers);
+        return bios->execute(vector, regs);
 
     // Switch the CPU mode, save the return address, and jump to the exception vector
     static const uint8_t modes[] = { 0x13, 0x1B, 0x13, 0x17, 0x17, 0x13, 0x12, 0x11 };
     setCpsr((cpsr & ~0x3F) | BIT(7) | modes[vector >> 2], true); // ARM, interrupts off, new mode
-    *registers[14] = *registers[15] + ((*spsr & BIT(5)) >> 4);
-    *registers[15] = (arm7 ? 0 : core->cp15.exceptionAddr) + vector;
+    regs[14] = regs[15] + ((*spsr & BIT(5)) >> 4);
+    regs[15] = (arm7 ? 0 : core->cp15.exceptionAddr) + vector;
     flushPipeline();
     return 3;
 }
@@ -447,91 +455,60 @@ int Interpreter::exception(uint8_t vector) {
 void Interpreter::flushPipeline() {
     // Adjust the program counter and refill the pipeline after a jump
     if (cpsr & BIT(5)) { // THUMB mode
-        *registers[15] = (*registers[15] & ~0x1) + 2;
-        pipeline[0] = core->memory.read<uint16_t>(arm7, *registers[15] - 2);
+        regs[15] = (regs[15] & ~0x1) + 2;
+        pipeline[0] = core->memory.read<uint16_t>(arm7, regs[15] - 2);
         pipeline[1] = getOpcode16();
     }
     else { // ARM mode
-        *registers[15] = (*registers[15] & ~0x3) + 4;
-        pipeline[0] = core->memory.read<uint32_t>(arm7, *registers[15] - 4);
+        regs[15] = (regs[15] & ~0x3) + 4;
+        pipeline[0] = core->memory.read<uint32_t>(arm7, regs[15] - 4);
         pipeline[1] = getOpcode32();
     }
 }
 
+uint32_t *Interpreter::bankReg(int mode, int i) {
+    // Storage of banked register i (8..14) in a mode (user and system share the user bank)
+    switch (mode) {
+        case 0x11: return &registersFiq[i - 8];
+        case 0x12: return (i >= 13) ? &registersIrq[i - 13] : &registersUsr[i];
+        case 0x13: return (i >= 13) ? &registersSvc[i - 13] : &registersUsr[i];
+        case 0x17: return (i >= 13) ? &registersAbt[i - 13] : &registersUsr[i];
+        case 0x1B: return (i >= 13) ? &registersUnd[i - 13] : &registersUsr[i];
+        default: return &registersUsr[i];
+    }
+}
+
+void Interpreter::syncBanks() {
+    // Write the flat registers back to their storage (the shared ones to the user bank)
+    for (int i = 0; i < 8; i++) registersUsr[i] = regs[i];
+    for (int i = 8; i < 15; i++) *bankReg(bankMode, i) = regs[i];
+    registersUsr[15] = regs[15];
+}
+
+void Interpreter::loadBanks() {
+    // Read the flat registers from their storage
+    for (int i = 0; i < 8; i++) regs[i] = registersUsr[i];
+    for (int i = 8; i < 15; i++) regs[i] = *bankReg(bankMode, i);
+    regs[15] = registersUsr[15];
+}
+
 void Interpreter::swapRegisters(uint32_t value) {
     // Swap banked registers based on a CPU mode value
-    switch (value & 0x1F) {
-    case 0x10: // User
-    case 0x1F: // System
-        registers[8] = &registersUsr[8];
-        registers[9] = &registersUsr[9];
-        registers[10] = &registersUsr[10];
-        registers[11] = &registersUsr[11];
-        registers[12] = &registersUsr[12];
-        registers[13] = &registersUsr[13];
-        registers[14] = &registersUsr[14];
-        spsr = nullptr;
-        break;
-
-    case 0x11: // FIQ
-        registers[8] = &registersFiq[0];
-        registers[9] = &registersFiq[1];
-        registers[10] = &registersFiq[2];
-        registers[11] = &registersFiq[3];
-        registers[12] = &registersFiq[4];
-        registers[13] = &registersFiq[5];
-        registers[14] = &registersFiq[6];
-        spsr = &spsrFiq;
-        break;
-
-    case 0x12: // IRQ
-        registers[8] = &registersUsr[8];
-        registers[9] = &registersUsr[9];
-        registers[10] = &registersUsr[10];
-        registers[11] = &registersUsr[11];
-        registers[12] = &registersUsr[12];
-        registers[13] = &registersIrq[0];
-        registers[14] = &registersIrq[1];
-        spsr = &spsrIrq;
-        break;
-
-    case 0x13: // Supervisor
-        registers[8] = &registersUsr[8];
-        registers[9] = &registersUsr[9];
-        registers[10] = &registersUsr[10];
-        registers[11] = &registersUsr[11];
-        registers[12] = &registersUsr[12];
-        registers[13] = &registersSvc[0];
-        registers[14] = &registersSvc[1];
-        spsr = &spsrSvc;
-        break;
-
-    case 0x17: // Abort
-        registers[8] = &registersUsr[8];
-        registers[9] = &registersUsr[9];
-        registers[10] = &registersUsr[10];
-        registers[11] = &registersUsr[11];
-        registers[12] = &registersUsr[12];
-        registers[13] = &registersAbt[0];
-        registers[14] = &registersAbt[1];
-        spsr = &spsrAbt;
-        break;
-
-    case 0x1B: // Undefined
-        registers[8] = &registersUsr[8];
-        registers[9] = &registersUsr[9];
-        registers[10] = &registersUsr[10];
-        registers[11] = &registersUsr[11];
-        registers[12] = &registersUsr[12];
-        registers[13] = &registersUnd[0];
-        registers[14] = &registersUnd[1];
-        spsr = &spsrUnd;
-        break;
-
-    default:
-        LOG_CRIT("Unknown ARM%d CPU mode: 0x%X\n", arm7 ? 7 : 9, value & 0x1F);
-        break;
+    uint8_t mode = value & 0x1F;
+    switch (mode) {
+        case 0x10: case 0x1F: spsr = nullptr; break;   // User, System
+        case 0x11: spsr = &spsrFiq; break;              // FIQ
+        case 0x12: spsr = &spsrIrq; break;              // IRQ
+        case 0x13: spsr = &spsrSvc; break;              // Supervisor
+        case 0x17: spsr = &spsrAbt; break;              // Abort
+        case 0x1B: spsr = &spsrUnd; break;              // Undefined
+        default:
+            LOG_CRIT("Unknown ARM%d CPU mode: 0x%X\n", arm7 ? 7 : 9, value & 0x1F);
+            return;
     }
+    for (int i = 8; i < 15; i++) *bankReg(bankMode, i) = regs[i];
+    for (int i = 8; i < 15; i++) regs[i] = *bankReg(mode, i);
+    bankMode = mode;
 }
 
 void Interpreter::setCpsr(uint32_t value, bool save) {
@@ -559,14 +536,14 @@ int Interpreter::handleReserved(uint32_t opcode) {
 
     // If a DLDI function was jumped to, HLE it and return
     if (core->dldi.isPatched()) {
-        uint32_t **r = registers;
+        uint32_t *r = regs;
         switch (opcode) {
-            case DLDI_START: *r[0] = core->dldi.startup(); break;
-            case DLDI_INSERT: *r[0] = core->dldi.isInserted(); break;
-            case DLDI_READ: *r[0] = core->dldi.readSectors(arm7, *r[0], *r[1], *r[2]); break;
-            case DLDI_WRITE: *r[0] = core->dldi.writeSectors(arm7, *r[0], *r[1], *r[2]); break;
-            case DLDI_CLEAR: *r[0] = core->dldi.clearStatus(); break;
-            case DLDI_STOP: *r[0] = core->dldi.shutdown(); break;
+            case DLDI_START: r[0] = core->dldi.startup(); break;
+            case DLDI_INSERT: r[0] = core->dldi.isInserted(); break;
+            case DLDI_READ: r[0] = core->dldi.readSectors(arm7, r[0], r[1], r[2]); break;
+            case DLDI_WRITE: r[0] = core->dldi.writeSectors(arm7, r[0], r[1], r[2]); break;
+            case DLDI_CLEAR: r[0] = core->dldi.clearStatus(); break;
+            case DLDI_STOP: r[0] = core->dldi.shutdown(); break;
         }
         return bx(14);
     }
@@ -578,12 +555,12 @@ int Interpreter::handleReserved(uint32_t opcode) {
 int Interpreter::handleHleIrq() {
     // Switch to IRQ mode, save the return address, and push registers to the stack
     setCpsr((cpsr & ~0x3F) | BIT(7) | 0x12, true);
-    *registers[14] = *registers[15] + ((*spsr & BIT(5)) ? 2 : 0);
+    regs[14] = regs[15] + ((*spsr & BIT(5)) ? 2 : 0);
     stmdbW((13 << 16) | BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(12) | BIT(14));
 
     // Set the return address to the special HLE BIOS opcode amd jump to the interrupt handler
-    *registers[14] = arm7 ? 0x00000000 : 0xFFFF0000;
-    *registers[15] = core->memory.read<uint32_t>(arm7, arm7 ? 0x3FFFFFC : (core->cp15.dtcmAddr + 0x3FFC));
+    regs[14] = arm7 ? 0x00000000 : 0xFFFF0000;
+    regs[15] = core->memory.read<uint32_t>(arm7, arm7 ? 0x3FFFFFC : (core->cp15.dtcmAddr + 0x3FFC));
     flushPipeline();
     return 3;
 }
@@ -595,7 +572,7 @@ int Interpreter::finishHleIrq() {
 
     // Pop registers from the stack, jump to the return address, and restore the mode
     ldmiaW((13 << 16) | BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(12) | BIT(14));
-    *registers[15] = *registers[14] - 4;
+    regs[15] = regs[14] - 4;
     if (spsr) setCpsr(*spsr);
     flushPipeline();
     return 3;

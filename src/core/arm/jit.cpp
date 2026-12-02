@@ -667,7 +667,7 @@ bool Jit::execute(Interpreter *cpu, Entry *e, uint32_t budget) {
     // Copy the guest state in, run the block, copy it out and refill the pipeline at the next instruction
     JitCtx &c = ctx[cpu->arm7];
     // Only the registers the block names are copied (the others keep their values on both sides)
-    for (uint32_t m = e->regMask; m; m &= m - 1) { int i = __builtin_ctz(m); c.r[i] = *cpu->registers[i]; }
+    for (uint32_t m = e->regMask; m; m &= m - 1) { int i = __builtin_ctz(m); c.r[i] = cpu->regs[i]; }
     c.flags = cpu->cpsr & 0xF0000000;
     c.budget = budget;
     c.slow = 0;
@@ -675,7 +675,7 @@ bool Jit::execute(Interpreter *cpu, Entry *e, uint32_t budget) {
     c.writeMap = cpu->core->memory.writeMap9A;
     typedef void (*BlockFn)(JitCtx *);
     ((BlockFn)(void *)e->code)(&c);
-    for (uint32_t m = e->regMask; m; m &= m - 1) { int i = __builtin_ctz(m); *cpu->registers[i] = c.r[i]; }
+    for (uint32_t m = e->regMask; m; m &= m - 1) { int i = __builtin_ctz(m); cpu->regs[i] = c.r[i]; }
     cpu->cpsr = (cpu->cpsr & 0x0FFFFFFF) | (c.flags & 0xF0000000);
     cpu->cycles += c.cost << cpu->sliceShift;
     stats.units += c.cost << cpu->sliceShift;
@@ -686,13 +686,13 @@ bool Jit::execute(Interpreter *cpu, Entry *e, uint32_t budget) {
     uint32_t next = c.next & ~3u;
     uint8_t *page = cpu->core->memory.readMap9A[next >> 12];
     if (!cpu->arm7 && page && (next & 0xFFC) != 0xFFC) {
-        *cpu->registers[15] = next + 4;
+        cpu->regs[15] = next + 4;
         cpu->pipeline[0] = U8TO32(page, next & 0xFFC);
         cpu->pcData = page + ((next + 4) & 0xFFC);
         cpu->pipeline[1] = U8TO32(cpu->pcData, 0);
     }
     else {
-        *cpu->registers[15] = c.next;
+        cpu->regs[15] = c.next;
         cpu->flushPipeline();
     }
     if (c.slow) stats.slowExits++;
@@ -743,7 +743,7 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
     const uint32_t W = 0x02180800, WN = 0x1000;  // data window for loads and stores (two pages, own range)
     static uint8_t before[0x1000], afterI[0x1000];
     uint32_t saveRegs[16], saveCpsr = cpu->cpsr, saveCycles = cpu->cycles;
-    for (int i = 0; i < 16; i++) saveRegs[i] = *cpu->registers[i];
+    for (int i = 0; i < 16; i++) saveRegs[i] = cpu->regs[i];
     uint32_t oldTarget = cpu->sliceTarget, oldGlobal = cpu->core->globalCycles; int oldShift = cpu->sliceShift;
     cpu->sliceShift = 0;
     cpu->sliceTarget = 0xFFFFFFFF;
@@ -826,9 +826,9 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         uint8_t *wpage = mem.readMap9A[(W + 0x400) >> 12];
 
         // Interpreter
-        for (int i = 0; i < 15; i++) *cpu->registers[i] = regs[i];
+        for (int i = 0; i < 15; i++) cpu->regs[i] = regs[i];
         cpu->cpsr = (saveCpsr & 0x0FFFFFFF) | flags;
-        *cpu->registers[15] = A;
+        cpu->regs[15] = A;
         cpu->flushPipeline();                 // R15 = A + 4, pipeline and fetch pointer valid
         cpu->pipeline[0] = op;
         cpu->cycles = 0;
@@ -836,12 +836,12 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         Interpreter::jitStep(cpu, 0);
         if (ls) for (uint32_t k = 0; k < WN; k++) { afterI[k] = mem.read<uint8_t>(false, W + k); mem.write<uint8_t>(false, W + k, before[k]); }
         uint32_t iRegs[16], iCpsr = cpu->cpsr, iCost = cpu->cycles, iPipe[2] = { cpu->pipeline[0], cpu->pipeline[1] };
-        for (int i = 0; i < 16; i++) iRegs[i] = *cpu->registers[i];
+        for (int i = 0; i < 16; i++) iRegs[i] = cpu->regs[i];
 
         // Translated block
-        for (int i = 0; i < 15; i++) *cpu->registers[i] = regs[i];
+        for (int i = 0; i < 15; i++) cpu->regs[i] = regs[i];
         cpu->cpsr = (saveCpsr & 0x0FFFFFFF) | flags;
-        *cpu->registers[15] = A;
+        cpu->regs[15] = A;
         cpu->flushPipeline();
         cpu->cycles = 0;
         Entry ent;
@@ -849,7 +849,7 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         if (protect) mem.jitProtect(mem.jitPageIndex(wpage), wpage);
         if (execute(cpu, &ent, 0)) { cpu->pipeline[0] = op; Interpreter::jitStep(cpu, 0); }   // the slow-exit path (the tested word is not in memory)
         uint32_t jRegs[16], jCpsr = cpu->cpsr, jCost = cpu->cycles, jPipe[2] = { cpu->pipeline[0], cpu->pipeline[1] };
-        for (int i = 0; i < 16; i++) jRegs[i] = *cpu->registers[i];
+        for (int i = 0; i < 16; i++) jRegs[i] = cpu->regs[i];
 
         bool ok = iCpsr == jCpsr && iCost == jCost && iPipe[0] == jPipe[0] && iPipe[1] == jPipe[1];
         for (int i = 0; i < 16; i++) ok &= iRegs[i] == jRegs[i];
@@ -868,12 +868,12 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         done++;
     }
 
-    for (int i = 0; i < 16; i++) *cpu->registers[i] = saveRegs[i];
+    for (int i = 0; i < 16; i++) cpu->regs[i] = saveRegs[i];
     cpu->cpsr = saveCpsr;
     cpu->cycles = saveCycles;
     cpu->sliceTarget = oldTarget; cpu->sliceShift = oldShift;
     cpu->core->globalCycles = oldGlobal;
-    *cpu->registers[15] = saveRegs[15] - 4;
+    cpu->regs[15] = saveRegs[15] - 4;
     cpu->flushPipeline();
     if (log) fprintf(log, "jit selftest: %d cases (dp %d mul %d mull %d branch %d ls %d lsh %d ldm %d ldrd %d dsp %d), %d skipped, %d mismatches, mutation %d\n",
                      done, kinds[K_DP], kinds[K_MUL], kinds[K_MULL], kinds[K_B], kinds[K_LS], kinds[K_LSH], kinds[K_LDM], kinds[K_LDRD], kinds[K_DSP], skipped, fails, mutation);
@@ -887,7 +887,7 @@ int Jit::selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
     const uint32_t A = 0x02100000;
     int fails = 0, done = 0, oldJit = Settings::jit;
     uint32_t saveRegs[16], saveCpsr = cpu->cpsr, saveCycles = cpu->cycles, oldGlobal = cpu->core->globalCycles;
-    for (int i = 0; i < 16; i++) saveRegs[i] = *cpu->registers[i];
+    for (int i = 0; i < 16; i++) saveRegs[i] = cpu->regs[i];
     const uint32_t g = cpu->core->globalCycles;
 
     while (done < count) {
@@ -905,15 +905,15 @@ int Jit::selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         uint32_t flags = rnd() & 0xF0000000, budget = 1 + rnd() % 600;
         uint32_t out[2][19];
         for (int mode = 0; mode < 2; mode++) {
-            for (int i = 0; i < 15; i++) *cpu->registers[i] = regs[i];
+            for (int i = 0; i < 15; i++) cpu->regs[i] = regs[i];
             cpu->cpsr = (saveCpsr & 0x0FFFFFFF) | flags;
-            *cpu->registers[15] = A;
+            cpu->regs[15] = A;
             cpu->flushPipeline();
             cpu->cycles = g;
             cpu->core->globalCycles = g;
             Settings::jit = mode ? 2 : 1;
             cpu->runSlice(g, g + budget, 0);
-            for (int i = 0; i < 16; i++) out[mode][i] = *cpu->registers[i];
+            for (int i = 0; i < 16; i++) out[mode][i] = cpu->regs[i];
             out[mode][16] = cpu->cpsr; out[mode][17] = cpu->cycles; out[mode][18] = cpu->pipeline[0];
         }
         if (memcmp(out[0], out[1], sizeof(out[0]))) {
@@ -929,11 +929,11 @@ int Jit::selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
 
     Settings::jit = oldJit;
     flushAll();
-    for (int i = 0; i < 16; i++) *cpu->registers[i] = saveRegs[i];
+    for (int i = 0; i < 16; i++) cpu->regs[i] = saveRegs[i];
     cpu->cpsr = saveCpsr;
     cpu->cycles = saveCycles;
     cpu->core->globalCycles = oldGlobal;
-    *cpu->registers[15] = saveRegs[15] - 4;
+    cpu->regs[15] = saveRegs[15] - 4;
     cpu->flushPipeline();
     if (log) fprintf(log, "jit loop test: %d cases, %d mismatches\n", done, fails);
     return fails;
@@ -947,20 +947,20 @@ void Jit::selfBench(Interpreter *cpu, FILE *log, uint64_t (*now)(), double ticks
     for (int i = 0; i < 8; i++) cpu->core->memory.write<uint32_t>(false, A + 4 * i, code[i]);
     flushAll();
     uint32_t saveRegs[16], saveCpsr = cpu->cpsr, saveCycles = cpu->cycles;
-    for (int i = 0; i < 16; i++) saveRegs[i] = *cpu->registers[i];
+    for (int i = 0; i < 16; i++) saveRegs[i] = cpu->regs[i];
     Entry ent, *e = &ent;
     uint32_t words[7]; for (int i = 0; i < 7; i++) words[i] = code[i];
     translate(words, 7, A, e);
 
     // Raw: one call, budget 9 M units (a 1 M-iteration loop)
-    *cpu->registers[3] = 1000000;
+    cpu->regs[3] = 1000000;
     uint64_t t = now();
     execute(cpu, e, 9000000);
     double rawUs = (now() - t) / ticksPerUs;
     uint32_t rawUnits = ctx[0].cost;
 
     // Entry and exit: 100000 calls of one iteration each
-    *cpu->registers[3] = 0x7FFFFFFF;
+    cpu->regs[3] = 0x7FFFFFFF;
     t = now();
     for (int i = 0; i < 100000; i++) execute(cpu, e, 9);
     double callUs = (now() - t) / ticksPerUs / 100000;
@@ -968,9 +968,9 @@ void Jit::selfBench(Interpreter *cpu, FILE *log, uint64_t (*now)(), double ticks
             rawUnits / rawUs, (unsigned)rawUnits, rawUs, callUs);
 
     flushAll();
-    for (int i = 0; i < 16; i++) *cpu->registers[i] = saveRegs[i];
+    for (int i = 0; i < 16; i++) cpu->regs[i] = saveRegs[i];
     cpu->cpsr = saveCpsr;
     cpu->cycles = saveCycles;
-    *cpu->registers[15] = saveRegs[15] - 4;
+    cpu->regs[15] = saveRegs[15] - 4;
     cpu->flushPipeline();
 }

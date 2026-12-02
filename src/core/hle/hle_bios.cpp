@@ -21,7 +21,7 @@
 #include "../core.h"
 
 // HLE ARM9 BIOS SWI lookup table
-int (HleBios::*HleBios::swiTable9[])(uint32_t**) = {
+int (HleBios::*HleBios::swiTable9[])(uint32_t*) = {
     &HleBios::swiUnknown, &HleBios::swiUnknown, &HleBios::swiUnknown, &HleBios::swiWaitByLoop, // 0x00-0x03
     &HleBios::swiInterruptWait, &HleBios::swiVBlankIntrWait, &HleBios::swiHalt, &HleBios::swiUnknown, // 0x04-0x07
     &HleBios::swiUnknown, &HleBios::swiDivide, &HleBios::swiUnknown, &HleBios::swiCpuSet, // 0x08-0x0B
@@ -34,7 +34,7 @@ int (HleBios::*HleBios::swiTable9[])(uint32_t**) = {
 };
 
 // HLE ARM7 BIOS SWI lookup table
-int (HleBios::*HleBios::swiTable7[])(uint32_t**) = {
+int (HleBios::*HleBios::swiTable7[])(uint32_t*) = {
     &HleBios::swiUnknown, &HleBios::swiUnknown, &HleBios::swiUnknown, &HleBios::swiWaitByLoop, // 0x00-0x03
     &HleBios::swiInterruptWait, &HleBios::swiVBlankIntrWait, &HleBios::swiHalt, &HleBios::swiSleep, // 0x04-0x07
     &HleBios::swiSoundBias, &HleBios::swiDivide, &HleBios::swiUnknown, &HleBios::swiCpuSet, // 0x08-0x0B
@@ -47,7 +47,7 @@ int (HleBios::*HleBios::swiTable7[])(uint32_t**) = {
 };
 
 // HLE GBA BIOS SWI lookup table
-int (HleBios::*HleBios::swiTableGba[])(uint32_t**) = {
+int (HleBios::*HleBios::swiTableGba[])(uint32_t*) = {
     &HleBios::swiUnknown, &HleBios::swiRegRamReset, &HleBios::swiHalt, &HleBios::swiSleep, // 0x00-0x03
     &HleBios::swiInterruptWait, &HleBios::swiVBlankIntrWait, &HleBios::swiDivide, &HleBios::swiDivArm, // 0x04-0x07
     &HleBios::swiSquareRoot, &HleBios::swiArcTan, &HleBios::swiArcTan2, &HleBios::swiCpuSet, // 0x08-0x0B
@@ -69,15 +69,15 @@ void HleBios::loadState(FILE *file) {
     fread(&waitFlags, sizeof(waitFlags), 1, file);
 }
 
-int HleBios::execute(uint8_t vector, uint32_t **registers) {
+int HleBios::execute(uint8_t vector, uint32_t *registers) {
     // Execute the HLE version of the given exception vector
     switch (vector) {
     case 0x08: { // SWI
         // The PC was adjusted for an exception, so adjust it back
-        *registers[15] += 4;
+        registers[15] += 4;
 
         // Use the comment from the SWI opcode to lookup what function to execute
-        uint32_t address = *registers[15] - (core->interpreter[arm7].isThumb() ? 4 : 6);
+        uint32_t address = registers[15] - (core->interpreter[arm7].isThumb() ? 4 : 6);
         uint8_t comment = core->memory.read<uint8_t>(arm7, address);
         return (this->*swiTable[std::min<uint8_t>(comment, 0x20)])(registers);
     }
@@ -108,57 +108,57 @@ void HleBios::checkWaitFlags() {
     core->interpreter[arm7].halt(0);
 }
 
-int HleBios::swiRegRamReset(uint32_t **registers) {
+int HleBios::swiRegRamReset(uint32_t *registers) {
     // Enable forced blank for PPU memory access
     core->memory.write<uint16_t>(arm7, 0x4000000, 0x80);
 
     // Clear GBA on-board WRAM if bit 0 is set
-    if (*registers[0] & BIT(0))
+    if (registers[0] & BIT(0))
         for (uint32_t i = 0x2000000; i < 0x2040000; i += 4)
             core->memory.write<uint32_t>(arm7, i, 0);
 
     // Clear GBA on-chip WRAM if bit 1 is set
-    if (*registers[0] & BIT(1))
+    if (registers[0] & BIT(1))
         for (uint32_t i = 0x3000000; i < 0x3007E00; i += 4)
             core->memory.write<uint32_t>(arm7, i, 0);
 
     // Clear GBA palette if bit 2 is set
-    if (*registers[0] & BIT(2))
+    if (registers[0] & BIT(2))
         for (uint32_t i = 0x5000000; i < 0x5000400; i += 4)
             core->memory.write<uint32_t>(arm7, i, 0);
 
     // Clear GBA VRAM if bit 3 is set
-    if (*registers[0] & BIT(3))
+    if (registers[0] & BIT(3))
         for (uint32_t i = 0x6000000; i < 0x6018000; i += 4)
             core->memory.write<uint32_t>(arm7, i, 0);
 
     // Clear GBA OAM if bit 4 is set
-    if (*registers[0] & BIT(4))
+    if (registers[0] & BIT(4))
         for (uint32_t i = 0x7000000; i < 0x7000800; i += 4)
             core->memory.write<uint32_t>(arm7, i, 0);
 
     // Don't handle register resets for now
-    if (uint8_t bits = *registers[0] & 0xE0)
+    if (uint8_t bits = registers[0] & 0xE0)
         LOG_WARN("Unimplemented GBA HLE reset bits: 0x%X\n", bits);
     return 3;
 }
 
-int HleBios::swiWaitByLoop(uint32_t **registers) {
+int HleBios::swiWaitByLoop(uint32_t *registers) {
     // Wait 4 cycles for each loop iteration (1 for subtraction, 3 for branch)
-    uint32_t loops = *registers[0];
-    *registers[0] = 0;
+    uint32_t loops = registers[0];
+    registers[0] = 0;
     return loops * 4 + 3;
 }
 
-int HleBios::swiInterruptWait(uint32_t **registers) {
+int HleBios::swiInterruptWait(uint32_t *registers) {
     // Set the flags to wait for and start waiting
-    waitFlags = *registers[1];
+    waitFlags = registers[1];
     core->interpreter[arm7].halt(0);
 
-    if (*registers[0]) { // Discard old
+    if (registers[0]) { // Discard old
         // Clear old flags and continue waiting for a new one
         checkWaitFlags();
-        waitFlags = *registers[1];
+        waitFlags = registers[1];
         core->interpreter[arm7].halt(0);
     }
     else if (arm7) {
@@ -169,59 +169,59 @@ int HleBios::swiInterruptWait(uint32_t **registers) {
     return 3;
 }
 
-int HleBios::swiVBlankIntrWait(uint32_t **registers) {
+int HleBios::swiVBlankIntrWait(uint32_t *registers) {
     // Wait until a new V-blank interrupt occurs
-    *registers[0] = 1;
-    *registers[1] = 1;
+    registers[0] = 1;
+    registers[1] = 1;
     return swiInterruptWait(registers);
 }
 
-int HleBios::swiHalt(uint32_t **registers) {
+int HleBios::swiHalt(uint32_t *registers) {
     // Halt the CPU
     core->interpreter[arm7].halt(0);
     return 3;
 }
 
-int HleBios::swiSleep(uint32_t **registers) {
+int HleBios::swiSleep(uint32_t *registers) {
     // Put the ARM7 in sleep mode
     core->memory.write<uint8_t>(1, 0x4000301, 0xC0); // HALTCNT
     return 3;
 }
 
-int HleBios::swiSoundBias(uint32_t **registers) {
+int HleBios::swiSoundBias(uint32_t *registers) {
     // Set the sound bias value
     // Actual BIOS adjusts this over time with delay, but oh well
-    core->memory.write<uint16_t>(1, 0x4000504, *registers[0] ? 0x200 : 0); // SOUNDBIAS
+    core->memory.write<uint16_t>(1, 0x4000504, registers[0] ? 0x200 : 0); // SOUNDBIAS
     return 3;
 }
 
-int HleBios::swiDivide(uint32_t **registers) {
+int HleBios::swiDivide(uint32_t *registers) {
     // Calculate the division result and remainder
-    int32_t div = int32_t(*registers[0]) / int32_t(*registers[1]);
-    int32_t mod = int32_t(*registers[0]) % int32_t(*registers[1]);
+    int32_t div = int32_t(registers[0]) / int32_t(registers[1]);
+    int32_t mod = int32_t(registers[0]) % int32_t(registers[1]);
 
     // Return the results
-    *registers[0] = div;
-    *registers[1] = mod;
-    *registers[3] = abs(div);
+    registers[0] = div;
+    registers[1] = mod;
+    registers[3] = abs(div);
     return 3;
 }
 
-int HleBios::swiDivArm(uint32_t **registers) {
+int HleBios::swiDivArm(uint32_t *registers) {
     // Divide with numerator and denominator swapped
-    SWAP(*registers[0], *registers[1]);
+    SWAP(registers[0], registers[1]);
     return swiDivide(registers);
 }
 
-int HleBios::swiSquareRoot(uint32_t **registers) {
+int HleBios::swiSquareRoot(uint32_t *registers) {
     // Calculate the square root result
-    *registers[0] = sqrt(*registers[0]);
+    registers[0] = sqrt(registers[0]);
     return 3;
 }
 
-int HleBios::swiArcTan(uint32_t **registers) {
+int HleBios::swiArcTan(uint32_t *registers) {
     // Calculate the inverse of a fixed-point tangent
-    int32_t square = -(int32_t(*registers[0] * *registers[0]) >> 14);
+    int32_t square = -(int32_t(registers[0] * registers[0]) >> 14);
     int32_t result = ((square * 0xA9) >> 14) + 0x390;
     result = ((result * square) >> 14) + 0x91C;
     result = ((result * square) >> 14) + 0xFB6;
@@ -229,15 +229,15 @@ int HleBios::swiArcTan(uint32_t **registers) {
     result = ((result * square) >> 14) + 0x2081;
     result = ((result * square) >> 14) + 0x3651;
     result = ((result * square) >> 14) + 0xA2F9;
-    *registers[0] = int32_t(*registers[0] * result) >> 16;
+    registers[0] = int32_t(registers[0] * result) >> 16;
     return 3;
 }
 
-int HleBios::swiArcTan2(uint32_t **registers) {
+int HleBios::swiArcTan2(uint32_t *registers) {
     // Define parameters for calculating inverse tangent with correction processing
     static const uint8_t offsets[] = { 0, 1, 1, 2, 2, 3, 3, 4 };
-    int32_t x = *registers[0];
-    int32_t y = *registers[1];
+    int32_t x = registers[0];
+    int32_t y = registers[1];
     uint8_t octant = 0;
 
     // Determine which octant the angle resides in
@@ -248,69 +248,69 @@ int HleBios::swiArcTan2(uint32_t **registers) {
     // Calculate a tangent within -pi/4 and pi/4, swapping parameters if necessary
     bool swap = (abs(x) >= abs(y));
     if (swap) SWAP(x, y);
-    *registers[0] = y ? ((x << 14) / y) : 0;
+    registers[0] = y ? ((x << 14) / y) : 0;
 
     // Calculate the tangent's inverse and adjust based on octant
     swiArcTan(registers);
-    if (!swap) *registers[0] = -*registers[0];
-    *registers[0] += offsets[octant] << 14;
+    if (!swap) registers[0] = -registers[0];
+    registers[0] += offsets[octant] << 14;
     return 3;
 }
 
-int HleBios::swiCpuSet(uint32_t **registers) {
+int HleBios::swiCpuSet(uint32_t *registers) {
     // Decode some parameters
-    bool word = (*registers[2] & BIT(26));
-    bool fixed = (*registers[2] & BIT(24));
-    uint32_t size = (*registers[2] & 0xFFFFF) << (1 + word);
+    bool word = (registers[2] & BIT(26));
+    bool fixed = (registers[2] & BIT(24));
+    uint32_t size = (registers[2] & 0xFFFFF) << (1 + word);
 
     if (word) {
         // Copy/fill memory from the source to the destination (32-bit)
         for (uint32_t i = 0; i < size; i += 4) {
-            uint32_t address = *registers[0] + (fixed ? 0 : i);
+            uint32_t address = registers[0] + (fixed ? 0 : i);
             uint32_t value = core->memory.read<uint32_t>(arm7, address);
-            core->memory.write<uint32_t>(arm7, *registers[1] + i, value);
+            core->memory.write<uint32_t>(arm7, registers[1] + i, value);
         }
     }
     else {
         // Copy/fill memory from the source to the destination (16-bit)
         for (uint32_t i = 0; i < size; i += 2) {
-            uint32_t address = *registers[0] + (fixed ? 0 : i);
+            uint32_t address = registers[0] + (fixed ? 0 : i);
             uint16_t value = core->memory.read<uint16_t>(arm7, address);
-            core->memory.write<uint16_t>(arm7, *registers[1] + i, value);
+            core->memory.write<uint16_t>(arm7, registers[1] + i, value);
         }
     }
     return 3;
 }
 
-int HleBios::swiCpuFastSet(uint32_t **registers) {
+int HleBios::swiCpuFastSet(uint32_t *registers) {
     // Decode some parameters
-    bool fixed = (*registers[2] & BIT(24));
-    uint32_t size = (*registers[2] & 0xFFFFF) << 2;
+    bool fixed = (registers[2] & BIT(24));
+    uint32_t size = (registers[2] & 0xFFFFF) << 2;
 
     // Copy/fill memory from the source to the destination
     for (uint32_t i = 0; i < size; i += 4) {
-        uint32_t address = *registers[0] + (fixed ? 0 : i);
+        uint32_t address = registers[0] + (fixed ? 0 : i);
         uint32_t value = core->memory.read<uint32_t>(arm7, address);
-        core->memory.write<uint32_t>(arm7, *registers[1] + i, value);
+        core->memory.write<uint32_t>(arm7, registers[1] + i, value);
     }
     return 3;
 }
 
-int HleBios::swiGetCrc16(uint32_t **registers) {
+int HleBios::swiGetCrc16(uint32_t *registers) {
     static const uint16_t table[] = { 0xC0C1, 0xC181, 0xC301, 0xC601, 0xCC01, 0xD801, 0xF001, 0xA001 };
 
     // Calculate a CRC16 value for the given data
-    for (size_t i = 0; i < *registers[2]; i++) {
-        *registers[0] ^= core->memory.read<uint8_t>(arm7, *registers[1] + i);
+    for (size_t i = 0; i < registers[2]; i++) {
+        registers[0] ^= core->memory.read<uint8_t>(arm7, registers[1] + i);
         for (size_t j = 0; j < 8; j++)
-            *registers[0] = (*registers[0] >> 1) ^ ((*registers[0] & 1) ? (table[j] << (7 - j)) : 0);
+            registers[0] = (registers[0] >> 1) ^ ((registers[0] & 1) ? (table[j] << (7 - j)) : 0);
     }
     return 3;
 }
 
-int HleBios::swiIsDebugger(uint32_t **registers) {
+int HleBios::swiIsDebugger(uint32_t *registers) {
     // Report that this isn't a debugger
-    *registers[0] = 0;
+    registers[0] = 0;
     return 3;
 }
 
@@ -350,17 +350,17 @@ const uint16_t HleBios::affineTable[0x100] = {
     0xF384, 0xF50F, 0xF69C, 0xF82B, 0xF9BB, 0xFB4B, 0xFCDD, 0xFE6E
 };
 
-int HleBios::swiBgAffineSet(uint32_t **registers) {
+int HleBios::swiBgAffineSet(uint32_t *registers) {
     // Process the specified number of background affine parameters
-    for (int i = 0; i < *registers[2]; i++) {
+    for (int i = 0; i < registers[2]; i++) {
         // Read the input parameters
-        int32_t origX = core->memory.read<uint32_t>(arm7, *registers[0] + i * 18 + 0);
-        int32_t origY = core->memory.read<uint32_t>(arm7, *registers[0] + i * 18 + 4);
-        int16_t dispX = core->memory.read<uint16_t>(arm7, *registers[0] + i * 18 + 8);
-        int16_t dispY = core->memory.read<uint16_t>(arm7, *registers[0] + i * 18 + 10);
-        int16_t scaleX = core->memory.read<uint16_t>(arm7, *registers[0] + i * 18 + 12);
-        int16_t scaleY = core->memory.read<uint16_t>(arm7, *registers[0] + i * 18 + 14);
-        uint16_t angle = core->memory.read<uint16_t>(arm7, *registers[0] + i * 18 + 16);
+        int32_t origX = core->memory.read<uint32_t>(arm7, registers[0] + i * 18 + 0);
+        int32_t origY = core->memory.read<uint32_t>(arm7, registers[0] + i * 18 + 4);
+        int16_t dispX = core->memory.read<uint16_t>(arm7, registers[0] + i * 18 + 8);
+        int16_t dispY = core->memory.read<uint16_t>(arm7, registers[0] + i * 18 + 10);
+        int16_t scaleX = core->memory.read<uint16_t>(arm7, registers[0] + i * 18 + 12);
+        int16_t scaleY = core->memory.read<uint16_t>(arm7, registers[0] + i * 18 + 14);
+        uint16_t angle = core->memory.read<uint16_t>(arm7, registers[0] + i * 18 + 16);
 
         // Look up sin and cos values for the given angle
         int16_t sin = affineTable[angle >>= 8];
@@ -368,43 +368,43 @@ int HleBios::swiBgAffineSet(uint32_t **registers) {
         int16_t a, b, c, d;
 
         // Calculate and write the output parameters
-        core->memory.write<uint16_t>(arm7, *registers[1] + i * 16 + 0, a = (cos * scaleX) >> 14);
-        core->memory.write<uint16_t>(arm7, *registers[1] + i * 16 + 2, b = -(sin * scaleX) >> 14);
-        core->memory.write<uint16_t>(arm7, *registers[1] + i * 16 + 4, c = (sin * scaleY) >> 14);
-        core->memory.write<uint16_t>(arm7, *registers[1] + i * 16 + 6, d = (cos * scaleY) >> 14);
-        core->memory.write<uint32_t>(arm7, *registers[1] + i * 16 + 8, origX - dispX * a - dispY * b);
-        core->memory.write<uint32_t>(arm7, *registers[1] + i * 16 + 12, origY - dispX * c - dispY * d);
+        core->memory.write<uint16_t>(arm7, registers[1] + i * 16 + 0, a = (cos * scaleX) >> 14);
+        core->memory.write<uint16_t>(arm7, registers[1] + i * 16 + 2, b = -(sin * scaleX) >> 14);
+        core->memory.write<uint16_t>(arm7, registers[1] + i * 16 + 4, c = (sin * scaleY) >> 14);
+        core->memory.write<uint16_t>(arm7, registers[1] + i * 16 + 6, d = (cos * scaleY) >> 14);
+        core->memory.write<uint32_t>(arm7, registers[1] + i * 16 + 8, origX - dispX * a - dispY * b);
+        core->memory.write<uint32_t>(arm7, registers[1] + i * 16 + 12, origY - dispX * c - dispY * d);
     }
     return 3;
 }
 
-int HleBios::swiObjAffineSet(uint32_t **registers) {
+int HleBios::swiObjAffineSet(uint32_t *registers) {
     // Process the specified number of object affine parameters
-    for (int i = 0; i < *registers[2]; i++) {
+    for (int i = 0; i < registers[2]; i++) {
         // Read the input parameters
-        int16_t scaleX = core->memory.read<uint16_t>(arm7, *registers[0] + i * 6 + 0);
-        int16_t scaleY = core->memory.read<uint16_t>(arm7, *registers[0] + i * 6 + 2);
-        uint16_t angle = core->memory.read<uint16_t>(arm7, *registers[0] + i * 6 + 4);
+        int16_t scaleX = core->memory.read<uint16_t>(arm7, registers[0] + i * 6 + 0);
+        int16_t scaleY = core->memory.read<uint16_t>(arm7, registers[0] + i * 6 + 2);
+        uint16_t angle = core->memory.read<uint16_t>(arm7, registers[0] + i * 6 + 4);
 
         // Look up sin and cos values for the given angle
         int16_t sin = affineTable[angle >>= 8];
         int16_t cos = affineTable[(angle + 0x40) & 0xFF];
 
         // Calculate and write the output parameters
-        core->memory.write<uint16_t>(arm7, *registers[1] + *registers[3] * (i * 4 + 0), (cos * scaleX) >> 14);
-        core->memory.write<uint16_t>(arm7, *registers[1] + *registers[3] * (i * 4 + 1), -(sin * scaleX) >> 14);
-        core->memory.write<uint16_t>(arm7, *registers[1] + *registers[3] * (i * 4 + 2), (sin * scaleY) >> 14);
-        core->memory.write<uint16_t>(arm7, *registers[1] + *registers[3] * (i * 4 + 3), (cos * scaleY) >> 14);
+        core->memory.write<uint16_t>(arm7, registers[1] + registers[3] * (i * 4 + 0), (cos * scaleX) >> 14);
+        core->memory.write<uint16_t>(arm7, registers[1] + registers[3] * (i * 4 + 1), -(sin * scaleX) >> 14);
+        core->memory.write<uint16_t>(arm7, registers[1] + registers[3] * (i * 4 + 2), (sin * scaleY) >> 14);
+        core->memory.write<uint16_t>(arm7, registers[1] + registers[3] * (i * 4 + 3), (cos * scaleY) >> 14);
     }
     return 3;
 }
 
-int HleBios::swiBitUnpack(uint32_t **registers) {
+int HleBios::swiBitUnpack(uint32_t *registers) {
     // Read the parameters from memory
-    uint16_t size = core->memory.read<uint16_t>(arm7, *registers[2]);
-    uint8_t srcWidth = core->memory.read<uint8_t>(arm7, *registers[2] + 2);
-    uint8_t dstWidth = core->memory.read<uint8_t>(arm7, *registers[2] + 3);
-    uint32_t offset = core->memory.read<uint32_t>(arm7, *registers[2] + 4);
+    uint16_t size = core->memory.read<uint16_t>(arm7, registers[2]);
+    uint8_t srcWidth = core->memory.read<uint8_t>(arm7, registers[2] + 2);
+    uint8_t dstWidth = core->memory.read<uint8_t>(arm7, registers[2] + 3);
+    uint32_t offset = core->memory.read<uint32_t>(arm7, registers[2] + 4);
 
     uint32_t dst = 0;
     uint32_t dstValue = 0;
@@ -412,7 +412,7 @@ int HleBios::swiBitUnpack(uint32_t **registers) {
 
     for (uint32_t src = 0; src < size; src++) {
         // Read 8 bits of source data
-        uint8_t srcValue = core->memory.read<uint8_t>(arm7, *registers[0] + src);
+        uint8_t srcValue = core->memory.read<uint8_t>(arm7, registers[0] + src);
 
         for (uint8_t srcBits = 0; srcBits < 8; srcBits += srcWidth) {
             // Isolate a single value from the source
@@ -430,7 +430,7 @@ int HleBios::swiBitUnpack(uint32_t **registers) {
 
             // Flush the destination data once there are 32 bits
             if (dstBits == 32) {
-                core->memory.write<uint32_t>(arm7, *registers[1] + dst, dstValue);
+                core->memory.write<uint32_t>(arm7, registers[1] + dst, dstValue);
                 dst += 4;
                 dstValue = 0;
                 dstBits = 0;
@@ -443,15 +443,15 @@ int HleBios::swiBitUnpack(uint32_t **registers) {
     return 3;
 }
 
-int HleBios::swiLz77Uncomp(uint32_t **registers) {
+int HleBios::swiLz77Uncomp(uint32_t *registers) {
     // Get the size from the header and set the initial addresses
-    uint32_t size = core->memory.read<uint32_t>(arm7, *registers[0]) >> 8;
+    uint32_t size = core->memory.read<uint32_t>(arm7, registers[0]) >> 8;
     uint32_t src = 4;
     uint32_t dst = 0;
 
     while (true) {
         // Read the flags for the next 8 sections
-        uint16_t flags = core->memory.read<uint8_t>(arm7, *registers[0] + src++);
+        uint16_t flags = core->memory.read<uint8_t>(arm7, registers[0] + src++);
 
         for (uint32_t i = 0; i < 8; i++) {
             // Finish once the destination size is reached
@@ -460,39 +460,39 @@ int HleBios::swiLz77Uncomp(uint32_t **registers) {
 
             if ((flags <<= 1) & BIT(8)) { // Next flag
                 // Decode some parameters
-                uint8_t val1 = core->memory.read<uint8_t>(arm7, *registers[0] + src++);
-                uint8_t val2 = core->memory.read<uint8_t>(arm7, *registers[0] + src++);
+                uint8_t val1 = core->memory.read<uint8_t>(arm7, registers[0] + src++);
+                uint8_t val2 = core->memory.read<uint8_t>(arm7, registers[0] + src++);
                 uint8_t size = 3 + ((val1 >> 4) & 0xF);
                 uint16_t offset = 1 + ((val1 & 0xF) << 8) + val2;
 
                 // Repeat a group of bytes from a previous offset in the destination
                 for (uint32_t j = 0; j < size; j++) {
-                    uint8_t value = core->memory.read<uint8_t>(arm7, *registers[1] + dst - offset);
-                    core->memory.write<uint8_t>(arm7, *registers[1] + dst++, value);
+                    uint8_t value = core->memory.read<uint8_t>(arm7, registers[1] + dst - offset);
+                    core->memory.write<uint8_t>(arm7, registers[1] + dst++, value);
                 }
             }
             else {
                 // Copy a new byte from the source to the destination
-                uint8_t value = core->memory.read<uint8_t>(arm7, *registers[0] + src++);
-                core->memory.write<uint8_t>(arm7, *registers[1] + dst++, value);
+                uint8_t value = core->memory.read<uint8_t>(arm7, registers[0] + src++);
+                core->memory.write<uint8_t>(arm7, registers[1] + dst++, value);
             }
         }
     }
 }
 
-int HleBios::swiHuffUncomp(uint32_t **registers) {
+int HleBios::swiHuffUncomp(uint32_t *registers) {
     // Read the header and set size parameters
-    uint32_t header = core->memory.read<uint32_t>(arm7, *registers[0]);
-    uint8_t treeSize = core->memory.read<uint8_t>(arm7, *registers[0] + 4);
+    uint32_t header = core->memory.read<uint32_t>(arm7, registers[0]);
+    uint8_t treeSize = core->memory.read<uint8_t>(arm7, registers[0] + 4);
     uint8_t dataSize = header & 0xF;
     uint8_t wordCount = 32 / dataSize;
     uint8_t count = 0;
 
     // Set the initial addresses for decompression
-    uint32_t nodeAddress = *registers[0] + 5;
-    uint32_t bitsAddress = *registers[0] + (treeSize << 1) + 7;
-    uint32_t outAddress = *registers[1];
-    uint32_t endAddress = *registers[1] + (header >> 8);
+    uint32_t nodeAddress = registers[0] + 5;
+    uint32_t bitsAddress = registers[0] + (treeSize << 1) + 7;
+    uint32_t outAddress = registers[1];
+    uint32_t endAddress = registers[1] + (header >> 8);
     uint32_t buffer = 0;
 
     while (true) {
@@ -512,7 +512,7 @@ int HleBios::swiHuffUncomp(uint32_t **registers) {
             if (~node & BIT(7 - bit)) continue;
             node = core->memory.read<uint8_t>(arm7, nodeAddress);
             buffer = (buffer >> dataSize) | (node << (32 - dataSize));
-            nodeAddress = *registers[0] + 5;
+            nodeAddress = registers[0] + 5;
 
             // Write the buffer to memory when it's full and stop when finished
             if (++count != wordCount) continue;
@@ -523,62 +523,62 @@ int HleBios::swiHuffUncomp(uint32_t **registers) {
     }
 }
 
-int HleBios::swiRunlenUncomp(uint32_t **registers) {
+int HleBios::swiRunlenUncomp(uint32_t *registers) {
     // Get the size from the header and set the initial addresses
-    uint32_t size = core->memory.read<uint32_t>(arm7, *registers[0]) >> 8;
+    uint32_t size = core->memory.read<uint32_t>(arm7, registers[0]) >> 8;
     uint32_t src = 4;
     uint32_t dst = 0;
 
     while (dst < size) {
         // Read the flags for the next section
-        uint8_t flags = core->memory.read<uint8_t>(arm7, *registers[0] + src++);
+        uint8_t flags = core->memory.read<uint8_t>(arm7, registers[0] + src++);
 
         if (flags & BIT(7)) { // Compressed
             // Fill a length of destination data with the same source value
-            uint8_t value = core->memory.read<uint8_t>(arm7, *registers[0] + src++);
+            uint8_t value = core->memory.read<uint8_t>(arm7, registers[0] + src++);
             for (uint32_t j = 0; j < (flags & 0x7F) + 3; j++)
-                core->memory.write<uint8_t>(arm7, *registers[1] + dst++, value);
+                core->memory.write<uint8_t>(arm7, registers[1] + dst++, value);
         }
         else {
             // Copy a length of uncompressed data from the source to the destination
             for (uint32_t j = 0; j < (flags & 0x7F) + 1; j++) {
-                uint8_t value = core->memory.read<uint8_t>(arm7, *registers[0] + src++);
-                core->memory.write<uint8_t>(arm7, *registers[1] + dst++, value);
+                uint8_t value = core->memory.read<uint8_t>(arm7, registers[0] + src++);
+                core->memory.write<uint8_t>(arm7, registers[1] + dst++, value);
             }
         }
     }
     return 3;
 }
 
-int HleBios::swiDiffUnfilt8(uint32_t **registers) {
+int HleBios::swiDiffUnfilt8(uint32_t *registers) {
     // Get the size from the header and set the initial value
-    uint32_t size = core->memory.read<uint32_t>(0, *registers[0]) >> 8;
+    uint32_t size = core->memory.read<uint32_t>(0, registers[0]) >> 8;
     uint8_t value = 0;
 
     // Accumulate the source values and write them to the destination (8-bit)
     for (uint32_t i = 0; i < size; i++) {
-        uint32_t address = *registers[0] + 4 + i;
+        uint32_t address = registers[0] + 4 + i;
         value += core->memory.read<uint8_t>(0, address);
-        core->memory.write<uint8_t>(0, *registers[1] + i, value);
+        core->memory.write<uint8_t>(0, registers[1] + i, value);
     }
     return 3;
 }
 
-int HleBios::swiDiffUnfilt16(uint32_t **registers) {
+int HleBios::swiDiffUnfilt16(uint32_t *registers) {
     // Get the size from the header and set the initial value
-    uint32_t size = core->memory.read<uint32_t>(0, *registers[0]) >> 8;
+    uint32_t size = core->memory.read<uint32_t>(0, registers[0]) >> 8;
     uint16_t value = 0;
 
     // Accumulate the source values and write them to the destination (16-bit)
     for (uint32_t i = 0; i < size; i += 2) {
-        uint32_t address = *registers[0] + 4 + i;
+        uint32_t address = registers[0] + 4 + i;
         value += core->memory.read<uint16_t>(0, address);
-        core->memory.write<uint16_t>(0, *registers[1] + i, value);
+        core->memory.write<uint16_t>(0, registers[1] + i, value);
     }
     return 3;
 }
 
-int HleBios::swiGetSineTable(uint32_t **registers) {
+int HleBios::swiGetSineTable(uint32_t *registers) {
     // Sine table taken from the open-source DraStic BIOS
     static const uint16_t sineTable[] = {
         0x0000, 0x0324, 0x0648, 0x096A, 0x0C8C, 0x0FAB, 0x12C8, 0x15E2,
@@ -592,11 +592,11 @@ int HleBios::swiGetSineTable(uint32_t **registers) {
     };
 
     // Read a value from the sine table
-    *registers[0] = sineTable[std::min(*registers[0], (uint32_t)0x40)];
+    registers[0] = sineTable[std::min(registers[0], (uint32_t)0x40)];
     return 3;
 }
 
-int HleBios::swiGetPitchTable(uint32_t **registers) {
+int HleBios::swiGetPitchTable(uint32_t *registers) {
     // Pitch table taken from the open-source DraStic BIOS
     static const uint16_t pitchTable[] = {
         0x0000, 0x003B, 0x0076, 0x00B2, 0x00ED, 0x0128, 0x0164, 0x019F,
@@ -698,11 +698,11 @@ int HleBios::swiGetPitchTable(uint32_t **registers) {
     };
 
     // Read a value from the pitch table
-    *registers[0] = pitchTable[std::min(*registers[0], (uint32_t)0x300)];
+    registers[0] = pitchTable[std::min(registers[0], (uint32_t)0x300)];
     return 3;
 }
 
-int HleBios::swiGetVolumeTable(uint32_t **registers) {
+int HleBios::swiGetVolumeTable(uint32_t *registers) {
     // Volume table taken from the open-source DraStic BIOS
     static const uint8_t volumeTable[] = {
         0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
@@ -799,13 +799,13 @@ int HleBios::swiGetVolumeTable(uint32_t **registers) {
     };
 
     // Read a value from the volume table
-    *registers[0] = volumeTable[std::min(*registers[0], (uint32_t)0x2D4)];
+    registers[0] = volumeTable[std::min(registers[0], (uint32_t)0x2D4)];
     return 3;
 }
 
-int HleBios::swiUnknown(uint32_t **registers) {
+int HleBios::swiUnknown(uint32_t *registers) {
     // Handle an unknown SWI comment
-    uint32_t address = *registers[15] - (core->interpreter[arm7].isThumb() ? 4 : 6);
+    uint32_t address = registers[15] - (core->interpreter[arm7].isThumb() ? 4 : 6);
     uint8_t comment = core->memory.read<uint8_t>(arm7, address);
     if (swiTable == swiTableGba)
         LOG_CRIT("Unknown GBA BIOS SWI: 0x%02X\n", comment);
