@@ -579,6 +579,75 @@ Status of 12e (2026-12-02): implemented as designed (`Cartridge::readRomFile`, `
   speculation off), 13.82 (cache on), 13.80 loops/s (both on; 14 of 14 3D frames committed per second, its 3D needs about 4 ms of GPU
   time, so speculation hides little; the state is CPU-bound).
 
+## 12f. Speed: ROM read-ahead (2026-12-02, design revision 2, notes applied)
+Problem: with the 12e cache the SM64DS transition takes 8.5 s on the console, 7.4 s with the whole ROM in memory. The difference is the
+SD reading of the missing chunks themselves (about 40 chunks of 64 KB in that scene), done on the emulation thread at the moment a ROM
+command needs them. Games read ROM files mostly in sequence. References: pcsx_rearmed's `libpcsxcore/cdrom-async.c` (a prefetch thread
+reads the sectors after the requested one into a ring cache; on the 3DS on by default, thread on core 1 or core 2) and the asynchronous
+prefetch of nds-bootstrap's card engine.
+
+Reference behaviour that must not change: everything 12e defines. The cache's contents, its order of misses and evictions and its
+counters stay exactly as with 12e; only who reads a missing chunk's bytes from the file changes.
+
+Design:
+- A1 Staging buffers: each cartridge with a cache has K = 2 staging buffers of 64 KB, each FREE, REQUESTED or DONE. A request holds the
+  chunk index, its file offset, its expected length and a sequence number, all written by the emulation thread under the mutex; DONE adds
+  the read count. One mutex and one condition variable protect the states and the stop flag (set and signalled under the mutex). A
+  buffer's bytes are written only by the thread, while the buffer is REQUESTED, and read only by the emulation thread, after it saw DONE.
+  The thread touches no other `Cartridge` member (not `romSize`, `romFile`, `romPos`, the cache).
+- A2 Read-ahead thread: only for a ROM opened by path (`romFd == -1`; with a descriptor, a `dup` would share the file offset with
+  `romFile`, so there is no read-ahead: 12e alone). Created with the cache (12e E2) together with its own `FILE` (`fopen` of the path) and
+  the staging buffers; if any of the three fails, there is no read-ahead. It takes the REQUESTED buffers in sequence order, reads the
+  request's expected length at its offset (`fseek` + `fread` on its own `FILE`; a failed `fseek` gives count 0) and sets DONE. `freeRomCache`
+  sets the stop flag under the mutex, signals, joins the thread, closes its `FILE` and then frees the buffers (a pending request is abandoned;
+  buffers dropped there count as unused); the next cache creation starts a new thread and reopens the file. `trimRom` stops and joins the
+  read-ahead (via `freeRomCache`) before it changes `romSize` or opens the file for writing.
+- A3 Use: on a chunk miss (12e E3) the emulation thread first looks for a staging buffer with that index. DONE: if its count is the
+  expected length, the bytes are copied into the cache slot exactly as a direct chunk read would have filled it (same slot choice, same
+  miss and eviction counts), and the buffer becomes FREE; otherwise the buffer becomes FREE (counted as failed) and the chunk is read on the
+  emulation thread as in 12e (its exact-length rule and fallback unchanged). REQUESTED: the emulation thread waits for DONE, then as above.
+  No buffer: 12e.
+- A4 Requests: after each cached window the emulation thread requests the chunks following the window's last chunk, up to K ahead, that
+  are inside the file, not in the cache and not in a staging buffer: in a FREE buffer, else in the DONE buffer with the lowest sequence
+  number (counted as unused). REQUESTED buffers are never replaced.
+- A5 3DS thread: `threadCreate` on core 0 with the priority of the emulation thread minus one (queried with
+  `svcGetThreadPriority(CUR_THREAD_HANDLE)` as pcsx_rearmed's `pcsxr-threads.c` does; the minus one is this design's choice for a thread on
+  the same core; at least 0x19, below the watchdog's 0x18). It blocks on the condition variable or in the file
+  service (an IPC call; the SD transfer runs in the system's FS process), so it takes little of core 0 and needs neither core 1 nor core 2 (the
+  2D thread). Two `FILE`s on one SD file from two threads are safe: each `fopen` gets its own FS file handle and its own offset in libctru's
+  sdmc devoptab, reads are positional `FSFILE_Read` calls, and the IPC command buffer and newlib's `_reent` are per thread. PC: `std::thread`.
+- A6 Switch: `Settings::romPrefetch` (default 1; 0: 12e alone). PC bench env `ROMPREFETCH`; 3DS options.txt `romprefetch=0|1`. The log
+  says once whether the thread and its `FILE` were created.
+- A7 Counters (12e statistics): requests, used (DONE with the expected count copied into the cache), waits (the emulation thread waited
+  for a REQUESTED buffer), failed (DONE with another count), unused (dropped without use: replaced by A4 or freed by `freeRomCache`).
+
+Verification:
+- P1 PC: frame traces equal with read-ahead off and on for the 12e R1 runs (check mode on: mismatches 0, fallbacks 0); with read-ahead on,
+  the 12e counters (windows, cached, misses, evictions) equal to the off run in every run; used > 0 in SM64DS, NSMB, B2 from boot and the
+  transition state.
+- P2 Deterministic self-test (bench env `ROMPREFETCHTEST`, check mode, slot limit 32, a bench-only drain step after each window that
+  waits until no buffer is REQUESTED; expected values exact):
+  File A `gx3dtests.nds` (chunks 0, 1 of 64 KB, chunk 2 of 2 KB): T1 0x10, 4: miss chunk 0 (no buffer: read directly), requests chunks 1
+  and 2. T2 0x10000, 4: miss chunk 1, used. T3 0x20700, 0x100: miss chunk 2, used. T4 0x10, 4: hit. Counters: requests 2, used 2, waits 0,
+  failed 0, unused 0; 12e: windows 4, cached 4, misses 3, evictions 0, mismatches 0.
+  File B SM64DS with `PREFETCHSHORT=1` (the thread's read of chunk 1 returns half the expected length and inverts the bytes after it in the
+  buffer): B1 0, 0x200: miss chunk 0, requests 1 and 2. B2 0x10000, 0x10000 (all of chunk 1): miss chunk 1, failed, read on the emulation
+  thread; requests chunk 3. B3 0x20000, 4: miss chunk 2, used; requests chunk 4. B4 `freeRomCache` with chunks 3 and 4 DONE: unused 2.
+  Counters: requests 4, used 1, failed 1, waits 0, unused 2, mismatches 0.
+  File B again with `PREFETCHDELAY=200000` (the thread sleeps 200 ms before each read) and no drain: W1 0, 0x200; W2 0x10000, 4 at once:
+  waits 1, used 1, mismatches 0.
+- P3 Lifecycle self-test (bench env `ROMPREFETCHLIFE`, `PREFETCHDELAY`, a plain sleep in the thread before each read): 50 rounds of a
+  fresh cache, windows that leave a buffer REQUESTED, `freeRomCache` (busy stop), the windows again (bytes equal to the direct read), a drain
+  and `freeRomCache` again (idle stop); then the `Core` deleted. P1 (one run), P2 and P3 also
+  run with the bench and core built with `-fsanitize=thread` and with `-fsanitize=address`: no report, no hang (a 120 s timeout).
+- P4 Mutations, each must fail P2 or P3: a DONE buffer installed for the next chunk index (T2 mismatch); a REQUESTED buffer used without
+  waiting for DONE (W2 mismatch); the count of a DONE buffer not checked (B2 mismatch: the inverted half); a prefetched chunk inserted into
+  the cache at request time instead of at the miss (T2: the 12e misses differ); the buffers freed before the join (P3: AddressSanitizer
+  report); the stop flag set without signalling (P3: hang, caught by the timeout).
+- P5 Console: the transition state with `romprefetch=0` and `1`, trace mode, `rtc=1`: traces equal off/on; the log of the on run says the
+  thread and its `FILE` were created, and counts used > 0, failed 0, fallbacks 0; dark part measured as in 12e R4 (target near 7.4 s);
+  SM64DS and Pokemon B2 state speed unchanged or better.
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
