@@ -42,6 +42,8 @@ struct JitStats {
     uint32_t units = 0;      // cycle units executed in translated code
     uint32_t noBudget = 0;   // translated blocks skipped because the slice budget was below their maximum cost
     uint32_t interp = 0;     // dispatches to an address whose first instruction is not translatable
+    uint32_t negHits = 0;    // of these, answered by the negative table (M2 D1)
+    uint32_t interpShort = 0;// dispatches to a block below minCost (an entry without code), interpreted
     uint32_t slowExits = 0;  // blocks left before a load or store that needs the interpreter (I/O, protected or unmapped page)
     uint32_t interpArm[2] = {}, interpThumb[2] = {};   // instructions interpreted in runSlice per CPU (J(Q) only)
     uint32_t interpOnlyPages = 0; // pages switched to interpretation (code and data mixed: 8 invalidations)
@@ -105,5 +107,9 @@ private:
     static void translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *e);
     static bool execute(Interpreter *cpu, Entry *e, uint32_t budget);   // true when the block left before a slow access
     uint8_t invalCount[4128] = {}, interpOnly[4128] = {};   // per protectable page (Memory::jitPageIndex)
+    // M2 D1: addresses whose first instruction is untranslatable (or whose page is not translated), valid while the address maps
+    // the same page and holds the same word; separate from the block table so it cannot evict blocks
+    struct NegEntry { uint32_t addr = 0xFFFFFFFF; uint8_t *page = nullptr; uint32_t word = 0; };
+    NegEntry neg[4096];
     static bool endsBlock(uint32_t op);
 };

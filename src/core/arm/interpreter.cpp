@@ -255,22 +255,22 @@ void Interpreter::runSlice(uint32_t base, uint32_t target, int shift) {
         // per basic block); 2: interpret the rest of the slice (the budget is below the next block's maximum cost and only
         // shrinks). Interpreting is B(Q)'s own loop body, so every mode gives B(Q)'s result.
         int mode = 0;
+        uint32_t nArm = 0, nThumb = 0;   // M2 D3: interpreted instructions, counted once per slice
         do {
             if (mode == 0 && !(cpsr & BIT(5))) {
                 int r = jit.run(this, regs[15] - 4);   // R15 is the next instruction + 4 between instructions
                 if (r == Jit::RUN_DONE) continue;
-                mode = (r == Jit::RUN_REST) ? 2 : (r == Jit::RUN_UNTRANSLATABLE) ? 3 : 1;
+                mode = (r == Jit::RUN_REST) ? 2 : 1;   // M2 D2: after an untranslatable address as after a short block
             }
             uint32_t expect = regs[15] + 4;
-            if (cpsr & BIT(5)) Jit::stats.interpThumb[arm7]++; else Jit::stats.interpArm[arm7]++;
+            if (cpsr & BIT(5)) nThumb++; else nArm++;
             uint32_t start = cycles;
             core->globalCycles = start;
             cycles = start + (runOpcode() << shift);
             if (mode == 1 && (regs[15] != expect || (cpsr & BIT(5)))) mode = 0;
-            // mode 3 (after an untranslatable instruction): dispatch again at a change of the control flow or as soon as the
-            // next instruction is translatable
-            else if (mode == 3) { int c; if (regs[15] != expect || (cpsr & BIT(5)) || Jit::classify(pipeline[0], c)) mode = 0; }
         } while (cycles < target && cycles < core->events[0].cycles);
+        Jit::stats.interpArm[arm7] += nArm;
+        Jit::stats.interpThumb[arm7] += nThumb;
         if (Prof::sliceTimer) { Prof::ticks[arm7 ? P_SLICE7 : P_SLICE9] += Prof::now() - t0; Prof::counts[arm7 ? P_SLICE7 : P_SLICE9]++; }
         return;
     }

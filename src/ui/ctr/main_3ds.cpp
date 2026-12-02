@@ -691,10 +691,10 @@ int main() {
                      (unsigned long)js.compiled, (unsigned long)js.replaced, (unsigned long)js.runs, (unsigned long)js.units, (unsigned long)js.noBudget,
                      (unsigned long)js.interp, (unsigned long)js.slowExits, (unsigned long)js.invalidated, (unsigned long)js.flushes, (unsigned long)js.failed,
                      (unsigned long)js.interpOnlyPages, (unsigned long)core->memory.jitUnprotects, (unsigned long)core->memory.jitProtCount);
-                logf("interpreted per second: arm9 ARM %lu THUMB %lu | arm7 ARM %lu THUMB %lu\n", (unsigned long)js.interpArm[0], (unsigned long)js.interpThumb[0],
+                logf("interpreted per second: negative-table hits %lu short blocks %lu | arm9 ARM %lu THUMB %lu | arm7 ARM %lu THUMB %lu\n", (unsigned long)js.negHits, (unsigned long)js.interpShort, (unsigned long)js.interpArm[0], (unsigned long)js.interpThumb[0],
                      (unsigned long)js.interpArm[1], (unsigned long)js.interpThumb[1]);
                 js.interpArm[0] = js.interpArm[1] = js.interpThumb[0] = js.interpThumb[1] = 0;
-                js.compiled = js.replaced = js.runs = js.steps = js.exits = js.units = js.noBudget = js.interp = js.slowExits = js.invalidated = 0;
+                js.compiled = js.replaced = js.runs = js.steps = js.exits = js.units = js.noBudget = js.interp = js.negHits = js.interpShort = js.slowExits = js.invalidated = 0;
             }
             for (int pi = 0; pi < P_MAX; pi++) { Prof::ticks[pi] = 0; Prof::counts[pi] = 0; }
             logf("display ms per loop: overlay %.2f frame end %.2f\n", overlayTicks * msPerTick / frames, endTicks * msPerTick / frames);

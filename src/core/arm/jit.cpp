@@ -702,8 +702,20 @@ bool Jit::execute(Interpreter *cpu, Entry *e, uint32_t budget) {
 int Jit::run(Interpreter *cpu, uint32_t addr) {
     if (!init()) return RUN_STEP;
     if (native() && cpu->arm7) return RUN_REST;   // ARM7 translation is M1e
+    // M2 D1: a known untranslatable address with the same page and word needs no probe of the block table
+    NegEntry &ng = neg[(addr >> 2) & 0xFFF];
+    uint8_t *page = native() ? cpu->core->memory.readMap9A[addr >> 12] : nullptr;
+    if (page && ng.addr == addr && ng.page == page && ng.word == U8TO32(page, addr & 0xFFC)) {
+        stats.interp++;
+        stats.negHits++;
+        return RUN_UNTRANSLATABLE;
+    }
     Entry *e = lookup(cpu, addr);
-    if (!e) { stats.interp++; return RUN_UNTRANSLATABLE; }
+    if (!e) {
+        stats.interp++;
+        if (page && !cpu->core->dsiMode) { ng.addr = addr; ng.page = page; ng.word = U8TO32(page, addr & 0xFFC); }
+        return RUN_UNTRANSLATABLE;
+    }
 
     if (!native()) {
         stats.runs++;
@@ -713,7 +725,7 @@ int Jit::run(Interpreter *cpu, uint32_t addr) {
         return RUN_DONE;
     }
 
-    if (!e->count) { stats.interp++; return RUN_STEP; }
+    if (!e->count) { stats.interpShort++; return RUN_STEP; }
     // B(Q) stops after the instruction at which cycles reaches min(target, next task); with a budget of at least the
     // block's maximum cost it cannot stop before the block's last instruction
     uint32_t limit = std::min<uint32_t>(cpu->sliceTarget, cpu->core->events[0].cycles);

@@ -125,7 +125,8 @@ addresses; the translated fraction one by one (92 %) is not the limit.
   protection restore, any `updateMap9`, a flush. `flushAll` unlinks and empties the lists before it sets `used = 0`, so no list entry
   can point into reused buffer space. Each list entry keeps the slot's address and its exit value (the slot itself holds only the
   jump word and the guest target). The unlink on every `updateMap9` is coarse (VRAM-range updates cannot hold blocks); V3's linked
-  share shows whether a range filter is needed later. Capacity: 16,384 slots per CPU (CHOICE); a link that would exceed it first unlinks everything
+  share shows whether a range filter is needed later. Capacity: 16,384 slots per CPU (CHOICE); a link that would exceed it first
+unlinks everything
   and empties the list (blocks that are evicted from the table keep their code and slots, so the buffer, not the table, bounds the
   number of slots).
 - L6 Stop conditions: translated instructions touch no device (a device access is a slow exit, which leaves the chain with
@@ -152,6 +153,26 @@ addresses; the translated fraction one by one (92 %) is not the limit.
   compiles and table conflicts per second (not above today's 102 and 179 after M2a), and the linked share of static exits (M2c).
 - V4 Mutations of L5, each must fail V2: no unlink on a version bump (fails jittests (a)); no unlink on `updateMap9` (fails jittests
   (b)); `flushAll` without unlink (fails the 256 KB buffer run).
+
+Status of M2a (FACT, 2026-12-03, console): implemented as designed (`jit.h`, `jit.cpp`, `Interpreter::runSlice`, the counters in
+`main_3ds.cpp`). V2: the console trace of `jit=2` matches the PC trace of `jit=1` (Q = 256) by CPU state (CPU hashes and cycles of
+both CPUs) on every console line for SM64DS from boot (600 frames), NSMB from boot (600), `tools/banktests` (491 lines),
+`tools/jittests` (321 lines, the M1c version without the M2 cases), the SM64DS state (302) and the Pokemon B2 state (290); the screen
+CRCs differ as on every console run (PICA 3D and the threaded 2D against the PC). The transition state with its key script cannot be
+compared with the PC (the console `jit=1` trace differs from the PC in the same way: the key input reaches the core at host-loop
+boundaries); there the console traces of `jit=1` (323 lines) and `jit=2` (298 lines) are equal on the 298 common lines. V3 (SM64DS
+state, seconds 10-38): compiles 101 and table conflicts 161 per
+second against 112 and 193 of the previous build (two runs each); negative-table hits 29,336, short-block dispatches 76,030 per
+second; `jit=2` 12.46 -> 13.02 loops/s, transition 126.2 -> 117.9 ms (q=4096: 110.5 ms); `jit=1` 16.14 loops/s, 102.1 ms. The M2a
+target (`jit=2` at least as fast as `jit=1`) is not met. PMU per loop on the SM64DS state, `jit=1` against `jit=2`: cycles 42.9 M
+-> 50.6 M, instructions 19.9 M -> 22.6 M, instruction-cache misses 0.175 M -> 0.238 M, mispredicted branches 0.129 M -> 0.155 M.
+In seconds of equal frame count, block runs fell from about 49,400 to 42,300 and translated units from about 547,000 to 501,000 per
+second against the previous build: the designed effect of D2 (no new dispatch inside a straight run after an untranslatable
+instruction). INFERENCE (not measured by kind): with about 11,000 dispatches per loop the net difference is about 250 host
+instructions per dispatch of all kinds; it also holds the per-instruction overhead of the J(Q) loop in `runSlice`, the `execute`
+round trips of the block runs and the instructions that translated code saves. The hypothesis for M2c is that the round trips and
+the dispatches that run nothing (short blocks, negative hits) dominate, which linking (L1-L4) removes inside chains; M2c's V3 tests
+it.
 
 ## 5. Later milestones (outline)
 - M2d Superblocks: a conditional branch does not end the block; its taken side is a side exit (a slot as in L1).
