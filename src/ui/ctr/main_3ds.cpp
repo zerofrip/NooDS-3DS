@@ -85,6 +85,7 @@ static int g_skip2D = 1;    // options.txt skip2d=0: draw every engine B scanlin
 static int g_spec3D = 1;    // options.txt spec3d=0: no speculative 3D submission (design 12c)
 static int g_spec3DBackoff = 1;   // options.txt spec3dbackoff=0: no pause after two cancels (verification runs)
 static int g_loadAt = 0;    // options.txt loadat=N: load the state as ZR does at displayed frame N (automated tests)
+static char g_keys[128] = "";   // options.txt keys=f0-f1:k,...: hold DS key k (0 A 1 B 2 select 3 start 4 right 5 left 6 up 7 down 8 R 9 L 10 X 11 Y) in loops f0..f1 (automated tests)
 static char g_note[32] = "";
 static uint64_t g_noteUntil = 0;
 static const char *const kViewName[5] = { "", "  [1 vsync]", "  [2 cpu merge]", "  [3 native 3D]", "  [4 nearest]" };
@@ -120,6 +121,8 @@ static void readOptions() {
         else if (sscanf(line, "dumptex=%x", &v) == 1) Settings::dumpTexAddr = v;
         else if (sscanf(line, "dump3dcount=%d", &v) == 1) Settings::dump3DCount = v;
         else if (sscanf(line, "rom=%255s", g_rom) == 1) {}
+        else if (sscanf(line, "keys=%127s", g_keys) == 1) {}
+        else if (sscanf(line, "rominram=%d", &v) == 1) Settings::romInRam = v;   // the whole ROM in memory (no SD read per ROM command)
         else if (sscanf(line, "exitafter=%d", &v) == 1) g_exitAfter = v;
         else if (sscanf(line, "mut=%d", &v) == 1) Jit::mutation = v;
         else if (sscanf(line, "mincost=%d", &v) == 1) Jit::minCost = v;
@@ -492,6 +495,13 @@ int main() {
             if (!g_input) { core->input.releaseKey(i); continue; }
             if (held & keyMap[i]) core->input.pressKey(i);
             else core->input.releaseKey(i);
+        }
+        for (const char *p = g_keys; *p; ) {   // scripted keys (keys=): pressed in addition to the pad (also with input=0)
+            int a = 0, b = 0, k = 0;
+            if (sscanf(p, "%d-%d:%d", &a, &b, &k) == 3 && totalFrames + 1 >= a && totalFrames + 1 <= b && k >= 0 && k < 12) core->input.pressKey(k);
+            p = strchr(p, ',');
+            if (!p) break;
+            p++;
         }
         if (held & KEY_TOUCH) {
             touchPosition t;
