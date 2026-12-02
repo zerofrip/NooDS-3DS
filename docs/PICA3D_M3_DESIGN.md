@@ -852,6 +852,75 @@ loaded differs from the continuation) are detected. V4 (console): traces equal t
 SM64DS state and the transition state, `jit=0` and `jit=2`; `jittest=50000` PASS with both mutations detected; SM64DS state 14.43 ->
 15.18 loops/s, dark part of the transition 123.2 -> 113.3 ms core time per loop.
 
+## 12i. Speed: handler dispatch through plain function pointers (2026-12-02, design revision 3)
+Problem: after 12h the interpreter still spends about 125 host instructions per guest instruction in the dark part of the SM64DS
+transition (`pmu=2`: 44.1 M instructions, 88.1 M cycles per loop). Every guest instruction is dispatched in `Interpreter::runOpcode`
+through a pointer to member function: `(this->*armInstrs[i])(opcode)` / `(this->*thumbInstrs[i])(opcode)`. Under the ABI of every
+target (Itanium C++ ABI; its ARM variant keeps the virtual flag in the adjustment word) such a call loads the two-word table entry, tests
+the virtual flag, adds the `this` adjustment and only then branches: a dependent load, a test and a branch more than a call through a
+plain function pointer.
+
+Reference behaviour that must not change: every guest instruction runs the same handler with the same `this` and opcode as now; nothing
+else changes (handlers, `armInstrs`/`thumbInstrs`, `condition`, JIT, save states).
+
+Facts (`interpreter.h/.cpp`, `interpreter_lookup.cpp`): `armInstrs[0x1000]` and `thumbInstrs[0x400]` are static tables of
+`int (Interpreter::*)(uint32_t / uint16_t)`, constant-initialised in `interpreter_lookup.cpp` with `&Interpreter::name` entries; their
+only use is `runOpcode` (one ARM and one Thumb call site). `Interpreter` has no virtual functions and no base class. Interpreters are
+built only as `Core::interpreter[2]`. Compilers: devkitPro GCC (3DS, Switch, Wii U), the Vita SDK GCC, the host compiler for the
+desktop and console `Makefile` (GCC on Linux and MinGW, clang on macOS), clang in Xcode (macOS/iOS) and the Android NDK. GCC supports extracting a plain function pointer from a bound pointer to member function
+(`(Fn)(obj->*pmf)`, warning `-Wpmf-conversions`; no build passes `-pedantic` or `-fno-threadsafe-statics`); the result is the member
+function's address, called with the object as its first argument. Two premises make that call equal to the member call: (P1) the
+member function's calling convention passes `this` as the first argument (true for the Itanium C++ ABI and its ARM variant on every
+GCC target here except 32-bit x86 Windows, where GCC gives member functions `thiscall`: `this` in ECX); (P2) the member pointer's
+`this` adjustment is zero, which the conversion drops (the two-word entry: function address and adjustment; under the ARM ABI the
+adjustment word is twice the offset plus the virtual flag, under x86-64 the virtual flag is bit 0 of the address word). Clang does not
+support this extension.
+
+Design:
+- G1 Under `NOODS_FN_DISPATCH` (defined in `interpreter.h` when `__GNUC__`, not `__clang__` and not `_WIN32` with `__i386__`, for P1): `static ArmFn armFns[0x1000]` and
+  `static ThumbFn thumbFns[0x400]` (`int (*)(Interpreter*, uint32_t / uint16_t)`), filled once by `initFns(any)`:
+  `armFns[i] = (ArmFn)(any->*armInstrs[i])`, `thumbFns[i] = (ThumbFn)(any->*thumbInstrs[i])` inside the initialiser of a
+  function-local static (thread-safe one-time initialisation; the values do not depend on `any`), with `-Wpmf-conversions` suppressed
+  locally; the constructor calls `initFns(this)`. P2 is checked for every entry during the fill: the entry is copied into two
+  `ptrdiff_t` words (a `static_assert` checks that size) and a non-zero adjustment word prints the handler index to `stderr` with
+  `fprintf` (independent of `LOG_LEVEL`, which is 0 in every repository build; visible on the desktop only, no console frontend
+  attaches `stderr`) and aborts;
+  `static_assert(!std::is_polymorphic<Interpreter>::value)` also rejects virtual handlers at compile time (the x86-64 virtual flag is
+  not in the adjustment word). Targets: built and tested are x86-64 Linux GCC (bench, W1/W2) and the 3DS (W3); the Switch (AArch64),
+  Wii U (PowerPC) and Vita (ARM) builds and the other GCC hosts of the desktop `Makefile` (Windows x86-64 with MinGW-w64, Linux on
+  other architectures) also enable it and are not built here (P1 holds for their ABIs, P2 is checked at start-up).
+- G2 `runOpcode` calls `armFns[index](this, opcode)` and `thumbFns[index](this, opcode)` with the same index expressions; without
+  `NOODS_FN_DISPATCH` (clang) the member-function-pointer calls stay as they are.
+- G3 Nothing else changes.
+
+Verification:
+- W1 PC traces (screens, `debugHash`, cycles) equal to the 12h build for the 15 runs of 12h V1 (600 frames, incl. the three `JIT=2`
+  runs) and banktests (150 frames), with the GCC build; a clang build of 12i equal to a clang build of 12h for the same 16 runs (the
+  fallback path; GCC and clang builds of the same source differ from each other on several commercial ROMs already in 12h, so the
+  clang comparison is clang against clang); `nm` shows `armFns` in the GCC build and not in the clang build.
+- W2 Mutations on the PC GCC build, each must fail W1 (banktests and SM64DS boot, 300 frames): `armFns` filled from the next entry
+  (`(i + 1) & 0xFFF`); `thumbFns` filled from `i ^ 1`; one `armFns` entry (0x1A0, `MOV Rd, Rm, LSL #imm`) left empty; the P2 check of
+  the ARM loop reading the address word only for the last entry (`i == 0xFFF`) and, run separately, that of the Thumb loop only for
+  its last entry (`i == 0x3FF`): each must abort at start and print exactly that index (shows both loops reach and check their last entry).
+- W3 Console: traces (`trace=1`, `rtc=1`, id3D and image CRC) equal to the 12h build for the SM64DS state and the transition state with
+  `jit=0` and `jit=2`; `jittest=50000` PASS, including its own two translator mutations (the self-test of 12h V4); speed and
+  `pmu=2`/`pmu=3` in the dark part of the transition. The W2 mutations are not run on the console.
+
+Prototype (the source of G1-G2 applied to 12h; revision 3 for W1 GCC and the two check mutations, revision 2, which differs only in the
+abort message, for the rest; all repeated on the final source): W1 GCC 16 of 16 equal, clang-12i equal to clang-12h 16 of 16, `armFns`
+only in the GCC build; W2 all five detected (the first two change both traces, the third crashes on the empty entry; the two check
+mutations abort at start with "ARM handler 4095" and "THUMB handler 1023"); W3 0 differing lines in the four console runs, `jittest` PASS with its two mutations detected, SM64DS state 15.27 -> 15.66
+loops/s, dark part of the transition 112.9 -> 103.8 ms core time per loop, cycles 87.9 M -> 81.9 M, instructions 44.0 M -> 42.2 M,
+data-dependency stalls 25.0 M -> 23.4 M per loop.
+
+Status of 12i (2026-12-02): implemented as designed (`interpreter.h`, `interpreter.cpp`; the source equals the revision 3 prototype).
+On this source: W1 GCC 16 of 16 equal to the 12h build, clang-12i equal to clang-12h 16 of 16, `armFns` in the GCC build only; W2 all
+five detected (the two table mutations change the banktests and SM64DS traces, the empty entry crashes, the check mutations abort at
+start with "ARM handler 4095" and "THUMB handler 1023"); W3 (console) 0 differing lines for the SM64DS state and the transition state
+with `jit=0` and `jit=2`, `jittest=50000` PASS with its two mutations detected, SM64DS state 15.27 -> 15.64 loops/s, dark part of the
+transition 113.0 -> 106.5 ms core time per loop, cycles 88.3 M -> 82.8 M, instructions 44.1 M -> 42.3 M, data-dependency stalls
+25.0 M -> 23.9 M per loop.
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
@@ -898,7 +967,11 @@ MST 3), revision 2 PASS.
 Section 12h (flat register file), Fable reviews: design revision 1 FAIL (5: sync placement in the writeback `^` forms, the HALTCNT path,
 a bank test ROM, cross-build states, console JIT traces), revision 2 FAIL (5: six `^` functions never run by banktests, 16-word scratch
 dump, Rn and r2-r6 lost before the dump, `init`/`directBoot` contradiction, `strdPt`/`strdPr`), revision 3 FAIL (2: the `stmdbU` form
-could not show a missing sync), revision 4 FAIL (1: a false reason for the LDM `db` form), revision 5 PASS.
+could not show a missing sync), revision 4 FAIL (1: a false reason for the LDM `db` form), revision 5 PASS; implementation revision 1
+PASS.
+Section 12i (function-pointer dispatch), Fable reviews: design revision 1 FAIL (4: 32-bit Windows thiscall, the zero-adjustment premise,
+the clang run count, the jittest mutations), revision 2 FAIL (2: the abort message disabled by `LOG_LEVEL`, a check mutation that
+stopped at the first entry), revision 3 PASS; implementation revision 1 PASS.
 
 ## 14. M3c addendum A: shadow polygons (2026-12-01)
 Reference semantics (the software renderer, `gpu_3d_renderer.cpp`, mask group tracking and the shadow pixel tests in `drawPolygon`):

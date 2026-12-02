@@ -17,10 +17,18 @@
     along with NooDS. If not, see <https://www.gnu.org/licenses/>.
 */
 
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <type_traits>
 #include "../core.h"
 #include "../profile.h"
 
 Interpreter::Interpreter(Core *core, bool arm7): core(core), arm7(arm7) {
+#ifdef NOODS_FN_DISPATCH
+    initFns(this);
+#endif
     // The registers start in user mode (regs and the banks are zero)
 }
 
@@ -356,6 +364,36 @@ void Interpreter::runCoreDsi(Core &core) {
     }
 }
 
+#ifdef NOODS_FN_DISPATCH
+static_assert(!std::is_polymorphic<Interpreter>::value, "the function-pointer dispatch needs non-virtual handlers");
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpmf-conversions"
+Interpreter::ArmFn Interpreter::armFns[0x1000];
+Interpreter::ThumbFn Interpreter::thumbFns[0x400];
+
+void Interpreter::initFns(Interpreter *any) {
+    // Fill the tables once (thread-safe initialisation of a function-local static). The conversion drops the `this` adjustment of
+    // a member pointer, so every entry must have a zero adjustment word (no base-class offset; under the ARM ABI also the virtual flag); the message does not depend on LOG_LEVEL
+    static const bool filled = [any]() {
+        static_assert(sizeof(armInstrs[0]) == 2 * sizeof(ptrdiff_t) && sizeof(thumbInstrs[0]) == 2 * sizeof(ptrdiff_t), "member pointer layout");
+        ptrdiff_t words[2];
+        for (int i = 0; i < 0x1000; i++) {
+            memcpy(words, &armInstrs[i], sizeof(words));
+            if (words[1] != 0) { fprintf(stderr, "ARM handler %d: member pointer adjustment %d\n", i, (int)words[1]); abort(); }
+            armFns[i] = (ArmFn)(any->*armInstrs[i]);
+        }
+        for (int i = 0; i < 0x400; i++) {
+            memcpy(words, &thumbInstrs[i], sizeof(words));
+            if (words[1] != 0) { fprintf(stderr, "THUMB handler %d: member pointer adjustment %d\n", i, (int)words[1]); abort(); }
+            thumbFns[i] = (ThumbFn)(any->*thumbInstrs[i]);
+        }
+        return true;
+    }();
+    (void)filled;
+}
+#pragma GCC diagnostic pop
+#endif
+
 FORCE_INLINE int Interpreter::runOpcode() {
     // Push the next opcode through the pipeline
     uint32_t opcode = pipeline[0];
@@ -367,7 +405,11 @@ FORCE_INLINE int Interpreter::runOpcode() {
         pipeline[1] = (((regs[15] += 2) & 0xFFE) && pcData) ? U8TO16(pcData += 2, 0) : getOpcode16();
 
         // Execute a THUMB instruction
+#ifdef NOODS_FN_DISPATCH
+        return thumbFns[(opcode >> 6) & 0x3FF](this, opcode);
+#else
         return (this->*thumbInstrs[(opcode >> 6) & 0x3FF])(opcode);
+#endif
     }
     else { // ARM mode
         // Increment the program counter and fill the pipeline from pointer or fallback
@@ -377,7 +419,11 @@ FORCE_INLINE int Interpreter::runOpcode() {
         switch (condition[((opcode >> 24) & 0xF0) | (cpsr >> 28)]) {
             case 0: return 1; // False
             case 2: return handleReserved(opcode); // Reserved
+#ifdef NOODS_FN_DISPATCH
+            default: return armFns[((opcode >> 16) & 0xFF0) | ((opcode >> 4) & 0xF)](this, opcode);
+#else
             default: return (this->*armInstrs[((opcode >> 16) & 0xFF0) | ((opcode >> 4) & 0xF)])(opcode);
+#endif
         }
     }
 }

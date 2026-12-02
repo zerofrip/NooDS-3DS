@@ -26,6 +26,13 @@
 class Core;
 class HleBios;
 
+// Dispatch through plain function pointers (design 12i): GCC only (bound member-function pointer extension), and not on 32-bit
+// Windows (member functions use thiscall there, so a plain function pointer would pass `this` wrongly); other compilers and targets
+// call the member-function tables directly
+#if defined(__GNUC__) && !defined(__clang__) && !(defined(_WIN32) && defined(__i386__))
+#define NOODS_FN_DISPATCH 1
+#endif
+
 class Interpreter {
     friend class Jit;
 public:
@@ -116,6 +123,16 @@ private:
     static int (Interpreter::*thumbInstrs[0x400])(uint16_t);
 
     static const uint8_t condition[0x100];
+
+#ifdef NOODS_FN_DISPATCH
+    // Plain function pointers of the handler tables, filled once from armInstrs/thumbInstrs (the handlers are non-virtual members
+    // of a class without bases, so the function does not depend on the object)
+    typedef int (*ArmFn)(Interpreter*, uint32_t);
+    typedef int (*ThumbFn)(Interpreter*, uint16_t);
+    static ArmFn armFns[0x1000];
+    static ThumbFn thumbFns[0x400];
+    static void initFns(Interpreter *any);
+#endif
     static const uint8_t bitCount[0x100];
 
     int runOpcode();
