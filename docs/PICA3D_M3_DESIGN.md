@@ -417,6 +417,59 @@ the back-off). Bench (outside the repository): stub backend, `SPEC3D`, `SPECBACK
   fog state 11.48 -> 12.63 loops/s (wait 22.3 -> 2.2 ms, 3D frames 4 -> 7 per second).
 - Open: halts at line 160 or later get no speculation; speculating them after `finishFrame` (line 0) would need a design of its own.
 
+## 12d. Speed: speculation for late SWAP_BUFFERS (2026-12-02, design revision 2)
+Problem: 12c speculates only halts before VCOUNT 160. Halts at 160 or later ("late", 12c counter), stub backend, 600 or 1200 frames:
+SM64DS from boot (title, menus) 1123 of 1200 frames, NSMB from boot 573 of 1200, gx3dtests and the textured cube every frame, the SM64DS
+transition state (owner, 2026-12-02, UP held) 52 of 600; the SM64DS gameplay states 0-2. Programs that call glFlush after
+swiWaitForVBlank halt the geometry engine at VCOUNT 192..200: that frame is swapped at the next 192 and rendered at the 215 after it.
+
+Timeline of a halt at VCOUNT H >= 192 in frame k: the Out lists swapped at 192 of frame k are rendered at 215 of frame k and finished at the
+end of scanline 262 (`backendPending` until then); the halted In lists become Out at 192 of frame k+1 and are rendered at 215 of frame k+1.
+
+Design (12c's P0, P2, P3, P4, P5, P6, P7 unchanged; P1 extended):
+- Q1 Halts at VCOUNT 160..191 are speculated at the batch end as in P1 (P1's limit becomes 192). No frame is pending then (the last one
+  finished at the end of 262), and the frame is validated at the coming 215. The lead is short, the cost that of the 215 build.
+- Q2 A halt at VCOUNT 192 or later is not speculated at the halt: the frame of 215 of frame k may be rendered or pending, and a second
+  outstanding frame would break P2 (one speculative slot besides `lastId`) and P3 (the validation at 215 of frame k would compare the wrong
+  frame). The renderer marks the halt "deferred" instead. At the start of the next frame, in `Gpu::scanline355` case 263 right after its
+  `finishBackend`, `speculate` runs again for a marked halt if the geometry engine is still halted (it is: the swap is at 192), no
+  speculative frame exists and P0 holds; it takes the copies there. Validation at 215 of frame k+1 as P3. The mark is cleared by this
+  speculation, by `swapBuffers` and by a state load. Marking does not cancel an outstanding speculative frame (a halt at 192..214 can
+  follow an early halt whose speculation is validated at 215 of frame k as before).
+- Q3 Slots at line 0: `backendPending` is 0 (finished just before), `lastId` = `backendId` = the frame of 215 of frame k. The other slot
+  (`nextId`, taken by the speculation) holds the image of the frame pushed at 192 of frame k; `runCore` returns at every 192
+  (`Core::endFrame`), so the frontend fetched and drew that frame in the same loop, and the `C3D_FrameBegin` in `speculate` waits for that
+  draw. The frame pushed at 192 of frame k+1 carries `backendId` of 215 of frame k, never the speculative slot. A loop without a fetched
+  frame draws no 3D image (12c). So P2's invariant holds unchanged.
+- Q4 Inputs written between the halt and line 0 (registers, VRAM in V-blank after glFlush) are in the copies and in the 215 read alike;
+  changes after line 0 cancel as in P3.
+- Q5 Counters: `late` is replaced by `deferred` (halts marked by Q2); a deferred speculation also counts as speculated. Back-off as P6.
+
+Verification:
+- W1 PC, stub backend, V1's six ROMs and three states plus the transition state (UP held in frames 1-130), back-off 0 and 1: traces equal
+  off/on, 0 hash mismatches; gx3dtests, the cube and NSMB/SM64DS from boot now commit most 3D frames.
+- W2 spectests. c 11 (SWAP_BUFFERS at line 170) is now committed (Q1). Deferred cases c 13..c 18 run in the iteration right after the
+  `swiWaitForVBlank` whose 192 swapped the previous iteration's early SWAP_BUFFERS (a scene that differs, it moves with the frame number):
+  the case draws its scene and issues SWAP_BUFFERS at line 200 (c 13, c 15..c 18) or 240 (c 14) of that DS frame k, without the waits for
+  lines 230 and 5. So the early frame is rendered at 215 of frame k and pending until line 0, and at a halt at 200 its speculation is still
+  outstanding. c 13: nothing else; c 14: the halt at 240 (after 215, frame pending); c 15: a register write at line 250 (before line 0); c 16:
+  a register write at line 100 of frame k+1; c 17: a texture bank remap at line 100 of frame k+1; c 18: BG0 3D off at line 100 of frame k+1
+  (on again at line 230). After the case the program goes on as usual (V-blank, lines 230 and 5), so the next frame is early again. c 19
+  keeps the other arrangement: scene at line 5 and SWAP_BUFFERS at line 200 of the same frame (no swap at 192 of frame k, nothing rendered
+  at 215 of frame k). Expected (back-off 0, per case): the early frame before c 13..c 18 committed at 215 of frame k; the deferred frame
+  committed at 215 of frame k+1 in c 13, c 14, c 15, c 19, cancelled as "registers" (c 16), "VRAM" (c 17), "not rendered" (c 18); `busy` 0,
+  "replaced" 0, `deferred` one per case c 13..c 19. Bench LOADMID at line 100 of frame k+1 of a c 13 case: "state load". Off/on traces equal,
+  and one run with the back-off on.
+- W3 Mutations (PC): (a) speculating a halt at VCOUNT 192 or later at the halt instead of deferring it (P1's pending test kept): c 13 and
+  c 15..c 18 count "replaced" (the early frame's speculation) and "lists" (the late frame validated at 215 of frame k against the early
+  frame's lists), c 14 counts `busy`, c 19 counts "not rendered" (nothing rendered at 215 of frame k); (b) the deferred speculation run
+  before the `finishBackend` of line 0: `busy` in c 13..c 18 and no commit of their deferred frames (c 19 unaffected). Each fails a W2
+  expectation. The "still halted" test and the clearing of the mark are defensive (a marked halt is always still halted at the next line 0)
+  and get no mutation.
+- W4 Console: spectests off/on traces (id3D, image CRC) equal with each new case's cause counted; gx3dtests off/on traces equal and T1-T14
+  unchanged; SM64DS from boot off/on traces equal; the SM64DS and B2 state dumps unchanged; speed before/after for gx3dtests, SM64DS from boot
+  and the transition state.
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
