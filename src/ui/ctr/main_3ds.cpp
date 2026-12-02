@@ -129,6 +129,7 @@ static void readOptions() {
         else if (sscanf(line, "pmu=%d", &v) == 1) g_pmu = v;
         else if (sscanf(line, "rominram=%d", &v) == 1) Settings::romInRam = v;   // the whole ROM in memory (no SD read per ROM command)
         else if (sscanf(line, "romcache=%d", &v) == 1) Settings::romCache = v;   // ROM read cache of 64 KB chunks (design 12e, default on)
+        else if (sscanf(line, "fastvrammap=%d", &v) == 1) Settings::fastVramMap = v;   // VRAM map updates by period (design 12g, default on)
         else if (sscanf(line, "exitafter=%d", &v) == 1) g_exitAfter = v;
         else if (sscanf(line, "mut=%d", &v) == 1) Jit::mutation = v;
         else if (sscanf(line, "mincost=%d", &v) == 1) Jit::minCost = v;
@@ -612,6 +613,7 @@ int main() {
                 double nf = newFrames ? newFrames : 1;
                 logf("2D parts per frame ms: objects %.2f backgrounds %.2f blend and output %.2f | emulation waiting for the 2D thread %.2f\n",
                      Prof::ticks[P_2D_OBJ] / tpm / nf, Prof::ticks[P_2D_BG] / tpm / nf, Prof::ticks[P_2D_BLEND] / tpm / nf, Prof::ticks[P_2D_WAIT] / tpm / nf);
+                logf("vramcnt ms per second: %.2f\n", Prof::ticks[P_VRAMCNT] / tpm);
                 logf("prof per frame ms: 2D %.2f 3D %.2f SPU %.2f GX %.2f | per second: updateMap9 %llu updateMap7 %llu VRAMCNT %llu WRAMCNT %llu\n",
                      Prof::ticks[P_2D] / tpm / nf, Prof::ticks[P_3D] / tpm / nf, Prof::ticks[P_SPU] / tpm / nf, Prof::ticks[P_GPU3DCMD] / tpm / nf,
                      (unsigned long long)Prof::counts[P_MAP9], (unsigned long long)Prof::counts[P_MAP7],

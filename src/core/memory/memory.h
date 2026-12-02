@@ -77,6 +77,15 @@ public:
     void updateMap9(uint32_t start, uint32_t end, bool tcm = false);
     void updateMap7(uint32_t start, uint32_t end);
     void updateVram();
+    // Design 12g: the page code shared by the loops and the VRAM path, the VRAM path, and the check mode (bench)
+    void mapPage9(uint64_t address, bool tcm);
+    void mapPage7(uint64_t address);
+    void fastVram9();
+    void fastVram7();
+    void checkVram9(uint32_t selected);
+    struct MapStats { uint32_t fast9 = 0, fast7 = 0, compared = 0, mismatches = 0, selected = 0, itcmPages = 0, dtcmPages = 0, masked = 0; };
+    static MapStats mapStats;
+    static bool mapCheck;
     uint32_t vramGen = 0;   // design 12c P4: incremented by every VRAM mapping update (VRAMCNT changes, state load)
 
     template <typename T> T read(bool arm7, uint32_t address, bool tcm = true);

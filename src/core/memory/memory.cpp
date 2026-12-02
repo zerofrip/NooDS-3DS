@@ -17,7 +17,9 @@
     along with NooDS. If not, see <https://www.gnu.org/licenses/>.
 */
 
+#include <algorithm>
 #include <cstring>
+#include <vector>
 #include "../core.h"
 #include "../profile.h"
 
@@ -208,110 +210,122 @@ void Memory::copyBiosLogo(uint8_t *logo) {
         memcpy(&bios9[0x20], logo, 0x9C);
 }
 
+void Memory::mapPage9(uint64_t address, bool tcm) {
+    // One 4KB page of the ARM9 read and write maps (the body of the page loop; shared with the VRAM path of design 12g)
+    // Get the current read and write pointers; there are TCM and non-TCM maps
+    uint8_t *&read = (tcm ? readMap9A : readMap9B)[address >> 12];
+    uint8_t *&write = (tcm ? writeMap9A : writeMap9B)[address >> 12];
+    read = write = nullptr;
+
+    // Map a 4KB block to the corresponding ARM9 memory, excluding special cases
+    switch (address & 0xFF000000) {
+    case 0xC000000: // Main RAM (DSi mirror)
+        if (!core->dsiMode)
+            break;
+
+    case 0x2000000: // Main RAM
+        read = write = &ram[address & (core->dsiMode ? 0xFFFFFF : 0x3FFFFF)];
+        break;
+
+    case 0x3000000: // Shared WRAM
+        if (core->dsiMode) {
+            uint32_t base = (address & 0xFFFFFF);
+            const uint8_t masks[] = { 0x0, 0x0, 0x1, 0x3, 0x7 };
+            if (base >= ((mbk6[0] << 12) & 0xFF0000) && base < ((mbk6[0] >> 4) & 0x1FF0000)) { // A
+                uint8_t slot = (base >> 16) & masks[(mbk6[0] >> 12) & 0x3];
+                for (int i = 0; i < 4; i++) {
+                    if ((mbk1[i] & 0x81) != 0x80 || ((mbk1[i] >> 2) & 0x3) != slot) continue;
+                    read = write = &nwramA[(i << 16) | (base & 0xFFFF)];
+                    break;
+                }
+            }
+            else if (base >= ((mbk7[0] << 12) & 0xFF8000) && base < ((mbk7[0] >> 4) & 0x1FF8000)) { // B
+                uint8_t slot = (base >> 15) & (masks + 1)[(mbk7[0] >> 12) & 0x3];
+                for (int i = 0; i < 8; i++) {
+                    if ((mbk23[i] & 0x83) != 0x80 || ((mbk23[i] >> 2) & 0x7) != slot) continue;
+                    read = write = &nwramB[(i << 15) | (base & 0x7FFF)];
+                    break;
+                }
+            }
+            else if (base >= ((mbk8[0] << 12) & 0xFF8000) && base < ((mbk8[0] >> 4) & 0x1FF8000)) { // C
+                uint8_t slot = (base >> 15) & (masks + 1)[(mbk8[0] >> 12) & 0x3];
+                for (int i = 0; i < 8; i++) {
+                    if ((mbk45[i] & 0x83) != 0x80 || ((mbk45[i] >> 2) & 0x7) != slot) continue;
+                    read = write = &nwramC[(i << 15) | (base & 0x7FFF)];
+                    break;
+                }
+            }
+        }
+        if (!read) {
+            switch (wramCnt) {
+                case 0: read = write = &wram[(address & 0x7FFF)]; break;
+                case 1: read = write = &wram[(address & 0x3FFF) + 0x4000]; break;
+                case 2: read = write = &wram[(address & 0x3FFF)]; break;
+            }
+        }
+        break;
+
+    case 0x6000000: { // VRAM
+        VramMapping *mapping;
+        bool engB = false;
+        switch (address & 0xFFE00000) {
+            case 0x6000000: mapping = &engABg[(address & 0x7FFFF) >> 14]; break;
+            case 0x6200000: mapping = &engBBg[(address & 0x1FFFF) >> 14]; engB = true; break;
+            case 0x6400000: mapping = &engAObj[(address & 0x3FFFF) >> 14]; break;
+            case 0x6600000: mapping = &engBObj[(address & 0x1FFFF) >> 14]; engB = true; break;
+            default: mapping = &lcdc[(address & 0xFFFFF) >> 14]; break;
+        }
+        if (mapping->count == 1) {
+            read = &mapping->mappings[0][address & 0x3FFF];
+            // Engine B skip: its VRAM is written through writeFallback, which sees every change
+            write = (engB && Settings::skipStatic2D) ? nullptr : read;
+        }
+        break;
+    }
+
+    case 0x8000000: case 0x9000000: // GBA ROM
+        read = core->cartridgeGba.getRom(address);
+        break;
+
+    case 0xFF000000: // ARM9 BIOS
+        if ((address & (core->dsiMode ? 0xFFFF0000 : 0xFFFF8000)) == 0xFFFF0000)
+            read = &bios9[address & 0xFFFF];
+        break;
+    }
+
+    // Keep pages protected for the JIT protected in the new mapping
+    if (jitProtCount && write) jitMaskWrite(write);
+
+    // Map TCM on top of the standard memory layout
+    if (!tcm) return;
+    if (address < core->cp15.itcmSize) { // Instruction TCM
+        if (core->cp15.itcmCanRead)
+            read = &instrTcm[address & 0x7FFF];
+        if (core->cp15.itcmCanWrite)
+            write = &instrTcm[address & 0x7FFF];
+    }
+    else if (address - core->cp15.dtcmAddr < core->cp15.dtcmSize) { // Data TCM
+        if (core->cp15.dtcmCanRead)
+            read = &dataTcm[(address - core->cp15.dtcmAddr) & 0x3FFF];
+        if (core->cp15.dtcmCanWrite)
+            write = &dataTcm[(address - core->cp15.dtcmAddr) & 0x3FFF];
+    }
+    if (jitProtCount && write) jitMaskWrite(write);
+}
+
 void Memory::updateMap9(uint32_t start, uint32_t end, bool tcm) {
     PROF_COUNT(P_MAP9);
-    // Update the ARM9 read and write memory maps in the given range
-    for (uint64_t address = start; address < end; address += 0x1000) {
-        // Get the current read and write pointers; there are TCM and non-TCM maps
-        uint8_t *&read = (tcm ? readMap9A : readMap9B)[address >> 12];
-        uint8_t *&write = (tcm ? writeMap9A : writeMap9B)[address >> 12];
-        read = write = nullptr;
-
-        // Map a 4KB block to the corresponding ARM9 memory, excluding special cases
-        switch (address & 0xFF000000) {
-        case 0xC000000: // Main RAM (DSi mirror)
-            if (!core->dsiMode)
-                break;
-
-        case 0x2000000: // Main RAM
-            read = write = &ram[address & (core->dsiMode ? 0xFFFFFF : 0x3FFFFF)];
-            break;
-
-        case 0x3000000: // Shared WRAM
-            if (core->dsiMode) {
-                uint32_t base = (address & 0xFFFFFF);
-                const uint8_t masks[] = { 0x0, 0x0, 0x1, 0x3, 0x7 };
-                if (base >= ((mbk6[0] << 12) & 0xFF0000) && base < ((mbk6[0] >> 4) & 0x1FF0000)) { // A
-                    uint8_t slot = (base >> 16) & masks[(mbk6[0] >> 12) & 0x3];
-                    for (int i = 0; i < 4; i++) {
-                        if ((mbk1[i] & 0x81) != 0x80 || ((mbk1[i] >> 2) & 0x3) != slot) continue;
-                        read = write = &nwramA[(i << 16) | (base & 0xFFFF)];
-                        break;
-                    }
-                }
-                else if (base >= ((mbk7[0] << 12) & 0xFF8000) && base < ((mbk7[0] >> 4) & 0x1FF8000)) { // B
-                    uint8_t slot = (base >> 15) & (masks + 1)[(mbk7[0] >> 12) & 0x3];
-                    for (int i = 0; i < 8; i++) {
-                        if ((mbk23[i] & 0x83) != 0x80 || ((mbk23[i] >> 2) & 0x7) != slot) continue;
-                        read = write = &nwramB[(i << 15) | (base & 0x7FFF)];
-                        break;
-                    }
-                }
-                else if (base >= ((mbk8[0] << 12) & 0xFF8000) && base < ((mbk8[0] >> 4) & 0x1FF8000)) { // C
-                    uint8_t slot = (base >> 15) & (masks + 1)[(mbk8[0] >> 12) & 0x3];
-                    for (int i = 0; i < 8; i++) {
-                        if ((mbk45[i] & 0x83) != 0x80 || ((mbk45[i] >> 2) & 0x7) != slot) continue;
-                        read = write = &nwramC[(i << 15) | (base & 0x7FFF)];
-                        break;
-                    }
-                }
-            }
-            if (!read) {
-                switch (wramCnt) {
-                    case 0: read = write = &wram[(address & 0x7FFF)]; break;
-                    case 1: read = write = &wram[(address & 0x3FFF) + 0x4000]; break;
-                    case 2: read = write = &wram[(address & 0x3FFF)]; break;
-                }
-            }
-            break;
-
-        case 0x6000000: { // VRAM
-            VramMapping *mapping;
-            bool engB = false;
-            switch (address & 0xFFE00000) {
-                case 0x6000000: mapping = &engABg[(address & 0x7FFFF) >> 14]; break;
-                case 0x6200000: mapping = &engBBg[(address & 0x1FFFF) >> 14]; engB = true; break;
-                case 0x6400000: mapping = &engAObj[(address & 0x3FFFF) >> 14]; break;
-                case 0x6600000: mapping = &engBObj[(address & 0x1FFFF) >> 14]; engB = true; break;
-                default: mapping = &lcdc[(address & 0xFFFFF) >> 14]; break;
-            }
-            if (mapping->count == 1) {
-                read = &mapping->mappings[0][address & 0x3FFF];
-                // Engine B skip: its VRAM is written through writeFallback, which sees every change
-                write = (engB && Settings::skipStatic2D) ? nullptr : read;
-            }
-            break;
-        }
-
-        case 0x8000000: case 0x9000000: // GBA ROM
-            read = core->cartridgeGba.getRom(address);
-            break;
-
-        case 0xFF000000: // ARM9 BIOS
-            if ((address & (core->dsiMode ? 0xFFFF0000 : 0xFFFF8000)) == 0xFFFF0000)
-                read = &bios9[address & 0xFFFF];
-            break;
-        }
-
-        // Keep pages protected for the JIT protected in the new mapping
-        if (jitProtCount && write) jitMaskWrite(write);
-
-        // Map TCM on top of the standard memory layout
-        if (!tcm) continue;
-        if (address < core->cp15.itcmSize) { // Instruction TCM
-            if (core->cp15.itcmCanRead)
-                read = &instrTcm[address & 0x7FFF];
-            if (core->cp15.itcmCanWrite)
-                write = &instrTcm[address & 0x7FFF];
-        }
-        else if (address - core->cp15.dtcmAddr < core->cp15.dtcmSize) { // Data TCM
-            if (core->cp15.dtcmCanRead)
-                read = &dataTcm[(address - core->cp15.dtcmAddr) & 0x3FFF];
-            if (core->cp15.dtcmCanWrite)
-                write = &dataTcm[(address - core->cp15.dtcmAddr) & 0x3FFF];
-        }
-        if (jitProtCount && write) jitMaskWrite(write);
+    // Design 12g: the VRAM range by period (only the outer non-TCM call; a direct TCM call, as from Cp15::write, takes the loop)
+    if (!tcm && start == 0x6000000 && end == 0x7000000 && Settings::fastVramMap) {
+        fastVram9();
+        core->interpreter[0].getOpcode16();   // as after the TCM pass
+        core->interpreter[0].getOpcode16();
+        return;
     }
+
+    // Update the ARM9 read and write memory maps in the given range
+    for (uint64_t address = start; address < end; address += 0x1000)
+        mapPage9(address, tcm);
 
     // For non-TCM updates, update the TCM map as well
     if (!tcm)
@@ -321,120 +335,223 @@ void Memory::updateMap9(uint32_t start, uint32_t end, bool tcm) {
     core->interpreter[0].getOpcode16();
 }
 
+void Memory::mapPage7(uint64_t address) {
+    // One 4KB page of the ARM7 read and write maps (the body of the page loop; shared with the VRAM path of design 12g)
+    // Get the current read and write pointers
+    uint8_t *&read = readMap7[address >> 12];
+    uint8_t *&write = writeMap7[address >> 12];
+    read = write = nullptr;
+
+    if (core->gbaMode) { // GBA
+        // Map a 4KB block to the corresponding GBA memory, excluding special cases
+        switch (address & 0xFF000000) {
+        case 0x2000000: // On-board WRAM
+            read = write = &ram[address & 0x3FFFF];
+            break;
+
+        case 0x3000000: // On-chip WRAM
+            read = write = &wram[address & 0x7FFF];
+            break;
+
+        case 0x6000000: // VRAM
+            read = write = &vramC[address & ((address & 0x10000) ? 0x17FFF : 0xFFFF)];
+            break;
+
+        case 0x8000000: case 0x9000000: case 0xA000000:
+        case 0xB000000: case 0xC000000: // ROM
+            if (address > 0x8000000 || !core->rtc.readGpControl()) // GPIO fallback
+                read = core->cartridgeGba.getRom(address);
+            break;
+        }
+    }
+    else { // ARM7
+        // Map a 4KB block to the corresponding ARM7 memory, excluding special cases
+        switch (address & 0xFF000000) {
+        case 0x0000000: // ARM7 BIOS
+            if (address < (core->dsiMode ? 0x10000 : 0x4000))
+                read = &bios7[address];
+            break;
+
+        case 0xC000000: // Main RAM (DSi mirror)
+            if (!core->dsiMode)
+                break;
+
+        case 0x2000000: // Main RAM
+            read = write = &ram[address & (core->dsiMode ? 0xFFFFFF : 0x3FFFFF)];
+            break;
+
+        case 0x3000000: // WRAM
+            if (!(address & 0x800000)) { // Shared WRAM
+                if (core->dsiMode) {
+                    uint32_t base = (address & 0xFFFFFF);
+                    const uint8_t masks[] = { 0x0, 0x0, 0x1, 0x3, 0x7 };
+                    if (base >= ((mbk6[1] << 12) & 0xFF0000) && base < ((mbk6[1] >> 4) & 0x1FF0000)) { // A
+                        uint8_t slot = (base >> 16) & masks[(mbk6[1] >> 12) & 0x3];
+                        for (int i = 0; i < 4; i++) {
+                            if ((mbk1[i] & 0x81) != 0x81 || ((mbk1[i] >> 2) & 0x3) != slot) continue;
+                            read = write = &nwramA[(i << 16) | (base & 0xFFFF)];
+                            break;
+                        }
+                    }
+                    else if (base >= ((mbk7[1] << 12) & 0xFF8000) && base < ((mbk7[1] >> 4) & 0x1FF8000)) { // B
+                        uint8_t slot = (base >> 15) & (masks + 1)[(mbk7[1] >> 12) & 0x3];
+                        for (int i = 0; i < 8; i++) {
+                            if ((mbk23[i] & 0x83) != 0x81 || ((mbk23[i] >> 2) & 0x7) != slot) continue;
+                            read = write = &nwramB[(i << 15) | (base & 0x7FFF)];
+                            break;
+                        }
+                    }
+                    else if (base >= ((mbk8[1] << 12) & 0xFF8000) && base < ((mbk8[1] >> 4) & 0x1FF8000)) { // C
+                        uint8_t slot = (base >> 15) & (masks + 1)[(mbk8[1] >> 12) & 0x3];
+                        for (int i = 0; i < 8; i++) {
+                            if ((mbk45[i] & 0x83) != 0x81 || ((mbk45[i] >> 2) & 0x7) != slot) continue;
+                            read = write = &nwramC[(i << 15) | (base & 0x7FFF)];
+                            break;
+                        }
+                    }
+                }
+                if (!read) {
+                    switch (wramCnt) {
+                        case 1: read = write = &wram[(address & 0x3FFF)]; break;
+                        case 2: read = write = &wram[(address & 0x3FFF) + 0x4000]; break;
+                        case 3: read = write = &wram[(address & 0x7FFF)]; break;
+                    }
+                }
+            }
+            if (!read)
+                read = write = &wram7[address & 0xFFFF]; // ARM7 WRAM
+            break;
+
+        case 0x4000000: // I/O registers
+            if (address & 0x800000) { // WiFi regions
+                uint32_t addr = address & ~0x8000; // Mirror
+                if (addr >= 0x4804000 && addr < 0x4806000) // WiFi RAM
+                    read = write = &wifiRam[addr & 0x1FFF];
+            }
+            break;
+
+        case 0x6000000: { // VRAM
+            VramMapping *mapping = &vram7[(address & 0x3FFFF) >> 17];
+            if (mapping->count == 1)
+                read = write = &mapping->mappings[0][address & 0x1FFFF];
+            break;
+        }
+
+        case 0x8000000: case 0x9000000: // GBA ROM
+            read = core->cartridgeGba.getRom(address);
+            break;
+        }
+    }
+    if (jitProtCount && write) jitMaskWrite(write);   // pages protected for the JIT stay protected
+}
+
 void Memory::updateMap7(uint32_t start, uint32_t end) {
     PROF_COUNT(P_MAP7);
-    // Update the ARM7 read and write memory maps in the given range
-    for (uint64_t address = start; address < end; address += 0x1000) {
-        // Get the current read and write pointers
-        uint8_t *&read = readMap7[address >> 12];
-        uint8_t *&write = writeMap7[address >> 12];
-        read = write = nullptr;
-
-        if (core->gbaMode) { // GBA
-            // Map a 4KB block to the corresponding GBA memory, excluding special cases
-            switch (address & 0xFF000000) {
-            case 0x2000000: // On-board WRAM
-                read = write = &ram[address & 0x3FFFF];
-                break;
-
-            case 0x3000000: // On-chip WRAM
-                read = write = &wram[address & 0x7FFF];
-                break;
-
-            case 0x6000000: // VRAM
-                read = write = &vramC[address & ((address & 0x10000) ? 0x17FFF : 0xFFFF)];
-                break;
-
-            case 0x8000000: case 0x9000000: case 0xA000000:
-            case 0xB000000: case 0xC000000: // ROM
-                if (address > 0x8000000 || !core->rtc.readGpControl()) // GPIO fallback
-                    read = core->cartridgeGba.getRom(address);
-                break;
-            }
-        }
-        else { // ARM7
-            // Map a 4KB block to the corresponding ARM7 memory, excluding special cases
-            switch (address & 0xFF000000) {
-            case 0x0000000: // ARM7 BIOS
-                if (address < (core->dsiMode ? 0x10000 : 0x4000))
-                    read = &bios7[address];
-                break;
-
-            case 0xC000000: // Main RAM (DSi mirror)
-                if (!core->dsiMode)
-                    break;
-
-            case 0x2000000: // Main RAM
-                read = write = &ram[address & (core->dsiMode ? 0xFFFFFF : 0x3FFFFF)];
-                break;
-
-            case 0x3000000: // WRAM
-                if (!(address & 0x800000)) { // Shared WRAM
-                    if (core->dsiMode) {
-                        uint32_t base = (address & 0xFFFFFF);
-                        const uint8_t masks[] = { 0x0, 0x0, 0x1, 0x3, 0x7 };
-                        if (base >= ((mbk6[1] << 12) & 0xFF0000) && base < ((mbk6[1] >> 4) & 0x1FF0000)) { // A
-                            uint8_t slot = (base >> 16) & masks[(mbk6[1] >> 12) & 0x3];
-                            for (int i = 0; i < 4; i++) {
-                                if ((mbk1[i] & 0x81) != 0x81 || ((mbk1[i] >> 2) & 0x3) != slot) continue;
-                                read = write = &nwramA[(i << 16) | (base & 0xFFFF)];
-                                break;
-                            }
-                        }
-                        else if (base >= ((mbk7[1] << 12) & 0xFF8000) && base < ((mbk7[1] >> 4) & 0x1FF8000)) { // B
-                            uint8_t slot = (base >> 15) & (masks + 1)[(mbk7[1] >> 12) & 0x3];
-                            for (int i = 0; i < 8; i++) {
-                                if ((mbk23[i] & 0x83) != 0x81 || ((mbk23[i] >> 2) & 0x7) != slot) continue;
-                                read = write = &nwramB[(i << 15) | (base & 0x7FFF)];
-                                break;
-                            }
-                        }
-                        else if (base >= ((mbk8[1] << 12) & 0xFF8000) && base < ((mbk8[1] >> 4) & 0x1FF8000)) { // C
-                            uint8_t slot = (base >> 15) & (masks + 1)[(mbk8[1] >> 12) & 0x3];
-                            for (int i = 0; i < 8; i++) {
-                                if ((mbk45[i] & 0x83) != 0x81 || ((mbk45[i] >> 2) & 0x7) != slot) continue;
-                                read = write = &nwramC[(i << 15) | (base & 0x7FFF)];
-                                break;
-                            }
-                        }
-                    }
-                    if (!read) {
-                        switch (wramCnt) {
-                            case 1: read = write = &wram[(address & 0x3FFF)]; break;
-                            case 2: read = write = &wram[(address & 0x3FFF) + 0x4000]; break;
-                            case 3: read = write = &wram[(address & 0x7FFF)]; break;
-                        }
-                    }
-                }
-                if (!read)
-                    read = write = &wram7[address & 0xFFFF]; // ARM7 WRAM
-                break;
-
-            case 0x4000000: // I/O registers
-                if (address & 0x800000) { // WiFi regions
-                    uint32_t addr = address & ~0x8000; // Mirror
-                    if (addr >= 0x4804000 && addr < 0x4806000) // WiFi RAM
-                        read = write = &wifiRam[addr & 0x1FFF];
-                }
-                break;
-
-            case 0x6000000: { // VRAM
-                VramMapping *mapping = &vram7[(address & 0x3FFFF) >> 17];
-                if (mapping->count == 1)
-                    read = write = &mapping->mappings[0][address & 0x1FFFF];
-                break;
-            }
-
-            case 0x8000000: case 0x9000000: // GBA ROM
-                read = core->cartridgeGba.getRom(address);
-                break;
-            }
-        }
-        if (jitProtCount && write) jitMaskWrite(write);   // pages protected for the JIT stay protected
+    // Design 12g: the VRAM range by period outside GBA mode
+    if (start == 0x6000000 && end == 0x7000000 && !core->gbaMode && Settings::fastVramMap) {
+        fastVram7();
+        core->interpreter[1].getOpcode16();
+        return;
     }
+
+    // Update the ARM7 read and write memory maps in the given range
+    for (uint64_t address = start; address < end; address += 0x1000)
+        mapPage7(address);
 
     // Update the ARM7 opcode pointer in case it was remapped
     core->interpreter[1].getOpcode16();
+}
+
+Memory::MapStats Memory::mapStats;
+bool Memory::mapCheck = false;
+
+void Memory::fastVram9() {
+    // Design 12g G1: per 2 MB block, the first period by the page code, then copies (engine A BG 128 pages, engine B BG 32, engine A OBJ 64,
+    // engine B OBJ 32, LCDC 256 for 0x06800000 .. 0x06FFFFFF)
+    static const uint32_t periods[] = { 128, 32, 64, 32 };
+    for (int block = 0; block < 4; block++) {
+        uint32_t first = (0x6000000 >> 12) + block * 512, period = periods[block];
+        for (uint32_t i = 0; i < period; i++) mapPage9((uint64_t)(first + i) << 12, false);
+        for (uint32_t i = period; i < 512; i += period) {
+            memcpy(&readMap9B[first + i], &readMap9B[first], period * sizeof(uint8_t*));
+            memcpy(&writeMap9B[first + i], &writeMap9B[first], period * sizeof(uint8_t*));
+        }
+    }
+    uint32_t lcdc = (0x6800000 >> 12);
+    for (uint32_t i = 0; i < 256; i++) mapPage9((uint64_t)(lcdc + i) << 12, false);
+    for (uint32_t i = 256; i < 2048; i += 256) {
+        memcpy(&readMap9B[lcdc + i], &readMap9B[lcdc], 256 * sizeof(uint8_t*));
+        memcpy(&writeMap9B[lcdc + i], &writeMap9B[lcdc], 256 * sizeof(uint8_t*));
+    }
+
+    // G2: the TCM maps take the non-TCM entries, then the page code reruns for the pages ITCM or DTCM cover (64-bit, no wrap-around)
+    uint32_t base = 0x6000000 >> 12;
+    memcpy(&readMap9A[base], &readMap9B[base], 4096 * sizeof(uint8_t*));
+    memcpy(&writeMap9A[base], &writeMap9B[base], 4096 * sizeof(uint8_t*));
+    uint64_t lo = 0x6000000, hi = 0x7000000;
+    uint64_t itcmEnd = std::min<uint64_t>(hi, core->cp15.itcmSize);
+    uint64_t dtcmLo = std::max<uint64_t>(lo, core->cp15.dtcmAddr);
+    uint64_t dtcmHi = std::min<uint64_t>(hi, (uint64_t)core->cp15.dtcmAddr + core->cp15.dtcmSize);
+    uint32_t selected = 0;
+    for (uint64_t address = lo; address < hi; address += 0x1000) {
+        if (address < itcmEnd || (address >= dtcmLo && address < dtcmHi)) {
+            mapPage9(address, true);
+            selected++;
+        }
+    }
+    mapStats.fast9++;
+    if (mapCheck) checkVram9(selected);
+}
+
+void Memory::fastVram7() {
+    // Design 12g G3: the first 64 pages (256 KB) by the page code, then copies
+    uint32_t first = 0x6000000 >> 12;
+    for (uint32_t i = 0; i < 64; i++) mapPage7((uint64_t)(first + i) << 12);
+    for (uint32_t i = 64; i < 4096; i += 64) {
+        memcpy(&readMap7[first + i], &readMap7[first], 64 * sizeof(uint8_t*));
+        memcpy(&writeMap7[first + i], &writeMap7[first], 64 * sizeof(uint8_t*));
+    }
+    mapStats.fast7++;
+    if (mapCheck) {
+        // V1: the loop into the real maps (the reference), compared with the fast result, which is kept
+        std::vector<uint8_t*> r(&readMap7[first], &readMap7[first] + 4096), w(&writeMap7[first], &writeMap7[first] + 4096);
+        for (uint64_t address = 0x6000000; address < 0x7000000; address += 0x1000) mapPage7(address);
+        for (int i = 0; i < 4096; i++) {
+            mapStats.compared++;
+            if (readMap7[first + i] != r[i] || writeMap7[first + i] != w[i]) mapStats.mismatches++;
+        }
+        memcpy(&readMap7[first], r.data(), 4096 * sizeof(uint8_t*));
+        memcpy(&writeMap7[first], w.data(), 4096 * sizeof(uint8_t*));
+    }
+}
+
+void Memory::checkVram9(uint32_t selected) {
+    // V1: the loops into the real maps (the reference, with the loop-side overlay counters), compared with the fast result, which is kept
+    uint32_t base = 0x6000000 >> 12;
+    std::vector<uint8_t*> rb(&readMap9B[base], &readMap9B[base] + 4096), wb(&writeMap9B[base], &writeMap9B[base] + 4096);
+    std::vector<uint8_t*> ra(&readMap9A[base], &readMap9A[base] + 4096), wa(&writeMap9A[base], &writeMap9A[base] + 4096);
+    uint32_t itcmPages = 0, dtcmPages = 0, masked = 0;
+    for (uint64_t address = 0x6000000; address < 0x7000000; address += 0x1000) mapPage9(address, false);
+    for (uint64_t address = 0x6000000; address < 0x7000000; address += 0x1000) {
+        mapPage9(address, true);
+        if (address < core->cp15.itcmSize) itcmPages++;
+        else if (address - core->cp15.dtcmAddr < core->cp15.dtcmSize) dtcmPages++;
+        if (address < core->cp15.itcmSize && core->cp15.itcmCanWrite && !writeMap9A[address >> 12]) masked++;
+    }
+    for (int i = 0; i < 4096; i++) {
+        mapStats.compared++;
+        if (readMap9B[base + i] != rb[i] || writeMap9B[base + i] != wb[i] || readMap9A[base + i] != ra[i] || writeMap9A[base + i] != wa[i])
+            mapStats.mismatches++;
+    }
+    if (selected != itcmPages + dtcmPages) mapStats.mismatches++;   // the selected-pages rule
+    mapStats.selected += selected;
+    mapStats.itcmPages += itcmPages;
+    mapStats.dtcmPages += dtcmPages;
+    mapStats.masked += masked;
+    memcpy(&readMap9B[base], rb.data(), 4096 * sizeof(uint8_t*));
+    memcpy(&writeMap9B[base], wb.data(), 4096 * sizeof(uint8_t*));
+    memcpy(&readMap9A[base], ra.data(), 4096 * sizeof(uint8_t*));
+    memcpy(&writeMap9A[base], wa.data(), 4096 * sizeof(uint8_t*));
 }
 
 void Memory::updateVram() {
@@ -2289,7 +2406,7 @@ void Memory::writeDmaFill(int channel, uint32_t mask, uint32_t value) {
 }
 
 void Memory::writeVramCnt(int index, uint8_t value) {
-    PROF_COUNT(P_VRAMCNT);
+    PROF_SCOPE(P_VRAMCNT);
     // Write to one of the VRAMCNT registers and update VRAM mappings
     const uint8_t masks[] = { 0x9B, 0x9B, 0x9F, 0x9F, 0x87, 0x9F, 0x9F, 0x83, 0x83 };
     if ((value & masks[index]) == (vramCnt[index] & masks[index])) return;

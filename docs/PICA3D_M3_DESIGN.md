@@ -731,6 +731,24 @@ Verification:
 - V5 Console: the transition state with `fastvrammap=0` and `1` (dark part as in 12e R4; VRAMCNT time per second, measured before at
   33-180 ms per second, 0.79 ms per update), SM64DS state traces equal off/on, SM64DS and Pokemon B2 state speed unchanged or better.
 
+Status of 12g (2026-12-02): implemented as designed (`Memory::mapPage9`/`mapPage7`, the page code moved unchanged out of the loops;
+`fastVram9`/`fastVram7`; check mode `checkVram9` and in `fastVram7`; `Settings::fastVramMap`, options.txt `fastvrammap=`; with `prof=1`
+the log gives the VRAMCNT update time per second; the "updateMap9 per second" count reads one call per VRAM update with the fast path
+instead of two). The check mode runs the loops on the real maps and restores the saved fast result afterwards (the same comparison as
+scratch arrays).
+- V3 (`MAPTEST`, SM64DS core): 4530 ARM9 and 4530 ARM7 fast updates over all banks, MST (bank E up to 4) and OFS values and the
+  combinations, under every listed TCM state and `SKIP2D` 0 and 1: 37.11 M entries compared, mismatches 0; selected 9.98 M = ITCM 6.18 M
+  + DTCM 3.79 M overlay pages; masked entries 154,624 with the protected ITCM page; the CP15 write with DTCM 0x06000000, 16 MB took the
+  loop (no fast update); the 0xC7000000 state selected 0 pages.
+- V4: all eleven mutations detected: the six periods (map mismatches already with TCM off), no overlay pages (mismatches with DTCM),
+  the engine B write rule bypassed (mismatches under `SKIP2D=1`), DTCM only inside the range (mismatches at 0x05800000), the 32-bit
+  selection (selected-pages rule at 0xC7000000), the direct TCM call on the fast path (fast updates 4536 instead of 4530).
+- V2: traces equal off/on for the six ROMs, the three states, the transition state, spectests and skiptests, each with `SKIP2D` 0 and
+  1; mismatches 0 (fast updates: transition state 873, SM64DS from boot 207, NSMB 191, spectests 58).
+- V5 (console): transition state VRAMCNT time per dark second 138.7 ms -> 40.4 ms, core time per loop in the dark part 137.9 -> 117.5 ms
+  (-15 %); traces equal off/on for the SM64DS state (327 frames) and the transition state (302 frames), id3D and image CRC included;
+  SM64DS state 14.42, Pokemon B2 state 13.63 loops/s (as before).
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
@@ -768,6 +786,12 @@ Section 12e (ROM read cache), Fable reviews: design revision 1 FAIL (5: cache sc
 eviction and boundaries, defensive clears, the console switch), revision 2 FAIL (5: partly read chunks, the R2 list, R1 pass rule,
 whole-ROM loads), revision 3 FAIL (2: which R2 windows kill two mutations), revision 4 PASS; implementation revision 1 FAIL (2: a stale
 B2 sentence in 12c, the stream position after a failed fseek), revision 2 PASS (note applied: a chunk read whose fseek fails returns 0).
+Section 12f (ROM read-ahead), Fable reviews: design revision 1 FAIL (5: descriptor-opened ROMs, request fields and trimRom, lifecycle test,
+deterministic self-test, console criteria), revision 2 PASS; implemented and verified, not adopted (no measurable gain).
+Section 12g (VRAM map updates by period), Fable reviews: design revision 1 FAIL (5: mutations that could not fail, the ITCM test ROM, the
+direct TCM call, the JIT claim), revision 2 FAIL (3: DTCM extent, engine B OBJ mutation, ITCM facts), revision 3 FAIL (1: the 32-bit
+selection mutation needed the selected-pages rule), revision 4 PASS; implementation revision 1 FAIL (1: the self-test stopped bank E at
+MST 3), revision 2 PASS.
 
 ## 14. M3c addendum A: shadow polygons (2026-12-01)
 Reference semantics (the software renderer, `gpu_3d_renderer.cpp`, mask group tracking and the shadow pixel tests in `drawPolygon`):

@@ -63,6 +63,7 @@ public:
     static int jitQuantum;     // slice length in global cycle units
     static int spec3D;         // 1: speculative 3D submission at SWAP_BUFFERS with a backend (design 12c)
     static int spec3DBackoff;  // 1: two consecutive speculation cancels pause speculation for 16 swaps (0: verification runs)
+    static int fastVramMap;    // 1: the VRAM range of the memory maps updated by period (design 12g); 0: the page loops
     static int romCache;       // 1: ROM windows read from a cache of 64 KB file chunks (design 12e); 0: fseek + fread per window
     static int skipStatic2D;   // 1: engine B scanlines whose inputs did not change since their last drawing are not drawn again (3DS)
     static int rtcFixed;       // 0: host clock; else the RTC always reads this Unix time (UTC), for reproducible traces
