@@ -105,6 +105,7 @@ public:
 
     void runCommands();
     void swapBuffers();
+    void copySwapped(_Polygon *polygons, uint16_t *polygonCount, Vertex *vertices, uint16_t *vertexCount);   // design 12c
     bool shouldSwap() { return state == GX_HALTED; }
 
     uint32_t readGxStat() { return gxStat; }
@@ -219,6 +220,8 @@ private:
     static bool clipPolygon(Vertex *unclipped, Vertex *clipped, uint8_t *size);
 
     void processVertices();
+    void transformVertices(Vertex *vertices, int first, int end);
+    static void computeWShifts(_Polygon *polygons, int count, const Vertex *vertices);
     void addVertex();
     void addPolygon();
 

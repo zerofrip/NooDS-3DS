@@ -82,6 +82,8 @@ static int g_loadState = 0;
 static char g_statePath[320] = "/noods/states/unknown.state";   // FS:USER path of the running game's state
 static int g_stateAt = 0;   // options.txt stateat=N: save the state as ZL does at displayed frame N (automated tests)
 static int g_skip2D = 1;    // options.txt skip2d=0: draw every engine B scanline (Settings::skipStatic2D)
+static int g_spec3D = 1;    // options.txt spec3d=0: no speculative 3D submission (design 12c)
+static int g_spec3DBackoff = 1;   // options.txt spec3dbackoff=0: no pause after two cancels (verification runs)
 static int g_loadAt = 0;    // options.txt loadat=N: load the state as ZR does at displayed frame N (automated tests)
 static char g_note[32] = "";
 static uint64_t g_noteUntil = 0;
@@ -125,6 +127,8 @@ static void readOptions() {
         else if (sscanf(line, "taskprof=%d", &v) == 1) { Prof::taskTimer = v; if (v) Prof::enabled = true; }
         else if (sscanf(line, "prof=%d", &v) == 1) Prof::enabled = v;   // the 2D/3D/SPU/GX times of the per-second log
         else if (sscanf(line, "skip2d=%d", &v) == 1) g_skip2D = v;   // engine B scanlines with unchanged inputs not redrawn (default on)
+        else if (sscanf(line, "spec3dbackoff=%d", &v) == 1) g_spec3DBackoff = v;
+        else if (sscanf(line, "spec3d=%d", &v) == 1) g_spec3D = v;   // speculative 3D submission at SWAP_BUFFERS (default on)
     }
     fclose(f);
 }
@@ -321,6 +325,8 @@ int main() {
     Settings::threaded3D = 0;
     Settings::emulateAudio = 0;
     Settings::skipStatic2D = g_skip2D;
+    Settings::spec3D = g_spec3D;
+    Settings::spec3DBackoff = g_spec3DBackoff;
     Settings::highRes3D = 0;
     Settings::renderer3D = 0;
     if (g_renderer3d) {
@@ -540,6 +546,8 @@ int main() {
             logf("t %d top %08x bot %08x arm9 %08x arm7 %08x c9 %u c7 %u global %u\n", totalFrames, crc32((const uint8_t *)&frame[0], 256 * 192 * 4),
                  crc32((const uint8_t *)&frame[256 * 192], 256 * 192 * 4), core->interpreter[0].debugHash(), core->interpreter[1].debugHash(),
                  core->interpreter[0].getCycles(), core->interpreter[1].getCycles(), core->globalCycles);
+        if (g_trace && totalFrames <= 600 && gotFrame && Settings::renderer3D)   // design 12c V4: the 3D image of the frame and its CRC
+            logf("t3d %d id %lu crc %08lx\n", totalFrames, (unsigned long)id3D, (unsigned long)(id3D ? Pica3D::imageCrc(id3D) : 0));
         if (totalFrames == 1 || totalFrames == 2 || totalFrames == 5 || totalFrames == 10 || totalFrames == 30 || totalFrames == 60 ||
             totalFrames == 120 || totalFrames == 240 || totalFrames == 600)
             logf("frame %d: top crc %08x bottom crc %08x\n", totalFrames, crc32((const uint8_t *)&frame[0], 256 * 192 * 4),
@@ -581,7 +589,15 @@ int main() {
                     logf("pica3d edge per second: frames %lu | deviations DE1 %lu DE2 %lu DE3 %lu DE4 %lu DE9 %lu DE10 %lu DE11 %lu\n",
                          (unsigned long)ps.edgeFrames, (unsigned long)ps.edgeDE1, (unsigned long)ps.edgeDE2, (unsigned long)ps.edgeDE3,
                          (unsigned long)ps.edgeDE4, (unsigned long)ps.edgeDE9, (unsigned long)ps.edgeDE10, (unsigned long)ps.edgeDE11);
-                logf("pica3d gpu ms per frame: %.2f\n", ps.gpuDrawMs / nf3);
+                logf("pica3d gpu ms per frame: %.2f (%lu frames rendered at 215)\n", ps.gpuDrawFrames ? ps.gpuDrawMs / ps.gpuDrawFrames : 0.0,
+                     (unsigned long)ps.gpuDrawFrames);
+                SpecCounters &sc = Gpu3DRenderer::spec;
+                logf("spec3d per second: speculated %lu committed %lu | cancelled lists %lu registers %lu vram %lu resolution %lu not rendered %lu state load %lu replaced %lu other %lu | paused %lu late %lu busy %lu after swap %lu\n",
+                     (unsigned long)sc.speculated, (unsigned long)sc.committed, (unsigned long)sc.cancelled[SPEC_LISTS], (unsigned long)sc.cancelled[SPEC_REGISTERS],
+                     (unsigned long)sc.cancelled[SPEC_VRAM], (unsigned long)sc.cancelled[SPEC_RESOLUTION], (unsigned long)sc.cancelled[SPEC_NOT_RENDERED],
+                     (unsigned long)sc.cancelled[SPEC_STATE_LOAD], (unsigned long)sc.cancelled[SPEC_REPLACED], (unsigned long)sc.cancelled[SPEC_OTHER],
+                     (unsigned long)sc.paused, (unsigned long)sc.late, (unsigned long)sc.busy, (unsigned long)sc.afterSwap);
+                sc = SpecCounters();
                 logf("engine B lines skipped per loop: %.1f\n", Gpu2D::skippedLines / (double)frames);
                 Gpu2D::skippedLines = 0;
                 logf("pica3d textures per second: decoded %lu cached %lu | ms per frame: hash %.2f decode %.2f | cache %lu KB\n", (unsigned long)ps.texDecoded,
@@ -647,8 +663,10 @@ int main() {
         uint64_t to0 = svcGetSystemTick();
         bool noHi = (Pica3D::debug & 8) || g_view == 3, mergeOn = g_gpuMerge && g_view != 2;
         if (g_view == 4) Pica3D::debug |= 64; else Pica3D::debug &= ~64;
-        bool haveHi3D = !mergeOn && Settings::renderer3D && id3D && !noHi && Pica3D::overlay(id3D, top3D ? mask3D : mask3D + 256 * 192, &hi3D);
-        bool gpuMerge = mergeOn && Settings::renderer3D && id3D && !noHi;
+        // A loop without a fetched frame draws no 3D image (design 12c P2): the slot of the last fetched frame's image can already
+        // hold a speculative frame
+        bool haveHi3D = gotFrame && !mergeOn && Settings::renderer3D && id3D && !noHi && Pica3D::overlay(id3D, top3D ? mask3D : mask3D + 256 * 192, &hi3D);
+        bool gpuMerge = gotFrame && mergeOn && Settings::renderer3D && id3D && !noHi;
         overlayTicks += svcGetSystemTick() - to0;
         if (haveHi3D && top3D) C2D_DrawImageAt(hi3D, 40.0f, 0.0f, 0.0f, nullptr, 0.625f, 0.625f);
         if (gpuMerge && top3D) { C2D_Flush(); Pica3D::drawHiRes(id3D, mask3D, 40.0f, 0.0f, 1.25f, 400); C2D_Prepare(); }

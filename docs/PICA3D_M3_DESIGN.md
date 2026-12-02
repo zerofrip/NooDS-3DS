@@ -390,6 +390,33 @@ Verification:
   backend's cancel, slot give-back, queue drain and re-hash run) and for a run with 3D frames on consecutive DS frames (the V2 ROM draws
   every frame); counters reported; SM64DS speed before/after.
 
+Status (2026-12-02): implemented as designed. Core: `Gpu3D::transformVertices` and `computeWShifts` (shared by `processVertices`/`swapBuffers`
+and `copySwapped`), the speculation point at the end of `runCommands`; `Gpu3DRenderer::speculate`, `validateSpec`, `cancelSpec` and the commit
+in `drawScanline(0)`; the not-rendered cancel in `Gpu::scanline256`; `Memory::vramGen` in `updateVram`; cancels on state load (`readState`),
+GBA mode and renderer destruction. Backend: `speculate`/`commit`/`cancel` in `pica3d.cpp` (statistics delta, queue drain, slot give-back;
+`gpuDrawMs` only for frames rendered at 215, `gpuDrawFrames`). Frontend: a loop that ends without a fetched frame draws neither the high-resolution merge nor the overlay (P2; before, it drew the
+last `id3D` again, whose slot can hold the speculative image). Options `spec3d`, `spec3dbackoff`; log line "spec3d per second" with two more
+counters: `late` (halts at VCOUNT 160 or later) and `busy` (a backend frame still pending). Console traces add a line "t3d" (id3D, CRC-32 of the
+high-resolution image). Test ROM `tools/spectests` (V2 cases, plus frames 250..269 of every 300 with a clear-colour write in every frame for
+the back-off). Bench (outside the repository): stub backend, `SPEC3D`, `SPECBACKOFF`, `FRAMESKIP`, `HIRESAT`, `LOADMID`, `SPECLOG`.
+- V1 (high resolution, off against on with back-off 0 and 1): traces (screens, CPU state, `backendId`) equal for the six ROMs and three
+  states; speculation hash equal to the 215 hash for every committed frame (0 mismatches). The SM64DS state commits 300 of its 301 3D frames.
+  gx3dtests, the textured cube and NSMB/SM64DS from boot issue SWAP_BUFFERS at line 160 or later in almost every frame (`late`), so they get
+  almost no speculation; the B2 and NSMB states draw almost no 3D.
+- V2/V2b (PC, spectests, 600 frames, back-off 0, R1 at 101, R2 at 201, R3 at 301, LOADMID at 401): traces equal; counters: lists 1 (R1),
+  resolution 1 (R2), R3 committed, state load 1, registers 215 (each of the 8 groups in every cycle, and the burst), VRAM 23, not rendered
+  23, packed case committed with 0 "lists" cancels and 100 list-changing commands after SWAP_BUFFERS, swap at line 170: no speculation (`late`
+  24), paused 0. Frameskip 1: no speculation, traces equal. Back-off on: paused 64, traces equal.
+- V3: every mutation detected. Removing (a), (b), (c), (d), the `resShift` update on commit, or copying the tables (referenced instead):
+  traces differ (stub mismatches 1, 214, 23, 1, 0, 72). Removing the not-rendered cancel: 0 "not rendered", 23 "replaced". Speculating at
+  SWAP_BUFFERS instead of the batch end: 26 "lists" cancels instead of 1 (each packed case).
+- V4 (console): spectests off/on with the per-game state loaded at displayed frame 150: 296 frames equal, including id3D and the image
+  CRC; counted committed 158, registers 97, VRAM 12 (texels changed), not rendered 11, state load 1, late 12. SM64DS state: 328 frames
+  equal, 164 of 165 committed. gx3dtests T1-T10 0 coverage mismatches, T11-T14 as before (0, 0, 0.71, 0.72 %); state dumps as before
+  (SM64DS 2.7 %, Pokemon B2 0.13-0.36 %). Speed (task timing on): SM64DS state 14.29 -> 14.79 loops/s (wait 5.5 -> 1.5 ms per 3D frame);
+  fog state 11.48 -> 12.63 loops/s (wait 22.3 -> 2.2 ms, 3D frames 4 -> 7 per second).
+- Open: halts at line 160 or later get no speculation; speculating them after `finishFrame` (line 0) would need a design of its own.
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
@@ -418,6 +445,8 @@ revision 3 FAIL (2: unreachable mutations for (a)/(d), slot invariant with conse
 revision 4 FAIL (2: `resShift` on commit, register tables by value), revision 5 FAIL (2: state load hook, back-off against the expected
 counters), revision 6 PASS (notes for the implementation: HIRESAT with a frame number, `usesBackend()` in P0, cancel on Core
 destruction and GBA mode, one run with the back-off active).
+Section 12c implementation, Fable reviews: revision 1 FAIL (1: the frontend drew the last id3D again in a loop without a fetched frame,
+whose slot can hold the speculative image), revision 2 PASS.
 
 ## 14. M3c addendum A: shadow polygons (2026-12-01)
 Reference semantics (the software renderer, `gpu_3d_renderer.cpp`, mask group tracking and the shadow pixel tests in `drawPolygon`):

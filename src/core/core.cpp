@@ -373,7 +373,8 @@ void Core::schedule(SchedTask task, uint32_t cycles) {
 }
 
 void Core::enterGbaMode() {
-    // Switch to GBA mode
+    // Switch to GBA mode (a speculative 3D frame, design 12c, is dropped)
+    gpu3DRenderer.cancelSpec(SPEC_OTHER);
     gbaMode = true;
     interpreter[0].halt(2);
     updateRun();

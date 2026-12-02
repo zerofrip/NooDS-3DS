@@ -39,6 +39,7 @@ struct Render3DFrame {                      // read-only view, valid during rend
     const uint16_t *toonTable; const uint16_t *edgeColor;
     uint32_t fogColor; uint16_t fogOffset; const uint8_t *fogTable;
     Gpu3DRenderer *renderer;                // texData()/palData() read the 3D texture and palette slots
+    bool highRes;                           // Settings::highRes3D the frame is rendered for (the vertices are scaled by it)
 };
 struct Render3DBackend {
     // Renders the frame; writes the native samples into `out` at word (2y) * 512 + 2x for y < 192, x < 256, as
@@ -48,12 +49,32 @@ struct Render3DBackend {
     // before the first use of the 3D lines (the GPU then overlaps the 48 scanlines NooDS draws the 3D in advance)
     void (*finishFrame)(void *user, uint32_t *out);
     void *user;
+    // Optional, speculative submission (design 12c P2, needs finishFrame): `speculate` builds and submits the frame now and returns a
+    // handle (0: not submitted); it does not write `out` and takes the image slot the next renderFrame would take. `commit` makes it the
+    // frame the next finishFrame finishes and returns its id; `cancel` gives the slot back and waits until the GPU no longer reads
+    // the speculative work. The frame passed to `speculate` is valid only during the call
+    uint32_t (*speculate)(void *user, const Render3DFrame &frame) = nullptr;
+    uint32_t (*commit)(void *user, uint32_t handle) = nullptr;
+    void (*cancel)(void *user, uint32_t handle) = nullptr;
+};
+
+// Speculative 3D submission (design 12c): causes of a cancel, and the counters (since the last reset by the frontend)
+enum SpecCause { SPEC_LISTS, SPEC_REGISTERS, SPEC_VRAM, SPEC_RESOLUTION, SPEC_NOT_RENDERED, SPEC_STATE_LOAD, SPEC_REPLACED, SPEC_OTHER, SPEC_CAUSES };
+struct SpecCounters {
+    uint32_t speculated = 0, committed = 0, cancelled[SPEC_CAUSES] = {}, paused = 0;
+    uint32_t afterSwap = 0;                 // list-changing commands executed after SWAP_BUFFERS in its batch (V2)
+    uint32_t late = 0, busy = 0;            // halts without speculation: at VCOUNT 160 or later, a backend frame still pending
 };
 
 class Gpu3DRenderer {
 public:
     void setBackend(Render3DBackend *b) { backend = b; }
     bool usesBackend();
+    static SpecCounters spec;
+    void speculate();                       // design 12c P1: called once per halt, at the end of the batch that executed SWAP_BUFFERS
+    void cancelSpec(int cause);             // no-op without a speculative frame
+    bool specPending() { return specHandle != 0; }
+    Render3DFrame currentFrame();           // the inputs a render at scanline 215 would read now
     uint32_t backendId = 0;
     std::atomic<int> backendPending{0};     // 1: submitted, not finished; 2: being finished
     void finishBackend();
@@ -90,6 +111,21 @@ private:
     Render3DBackend *backend = nullptr;
 
     bool resShift = false;
+
+    // The speculative frame (design 12c): its handle, copies of the lists and registers, the VRAM generation and resolution
+    uint32_t specHandle = 0;
+    _Polygon *specPolygons = nullptr;
+    Vertex *specVertices = nullptr;
+    uint16_t specPolygonCount = 0, specVertexCount = 0;
+    uint16_t specDisp3DCnt = 0, specClearDepth = 0, specFogOffset = 0;
+    uint32_t specClearColor = 0, specFogColor = 0;
+    uint16_t specToonTable[32] = {}, specEdgeColor[8] = {};
+    uint8_t specFogTable[32] = {};
+    uint32_t specVramGen = 0;
+    bool specHighRes = false;
+    int specCancelRun = 0, specPause = 0;   // back-off (P6): consecutive cancels, swaps left without speculation
+    int validateSpec();                     // P3: -1 if the speculative frame equals the 215 inputs, else the cause
+
     uint32_t framebuffer[2][256 * 192 * 4] = {};
     int32_t depthBuffer[2][256 * 192 * 4] = {};
     uint32_t attribBuffer[2][256 * 192 * 4] = {};

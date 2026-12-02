@@ -61,6 +61,8 @@ public:
     static int dump3DStep, dump3DCount;   // with a step: dump frames first, first + step, ... (count of them), path + "_<frame>"     // 0: software 3D renderer; 1: frontend backend (PICA200 on the 3DS)
     static int jit;            // 0: original scheduler; 1: slice scheduler B(Q); 2: slice scheduler with JIT blocks J(Q)
     static int jitQuantum;     // slice length in global cycle units
+    static int spec3D;         // 1: speculative 3D submission at SWAP_BUFFERS with a backend (design 12c)
+    static int spec3DBackoff;  // 1: two consecutive speculation cancels pause speculation for 16 swaps (0: verification runs)
     static int skipStatic2D;   // 1: engine B scanlines whose inputs did not change since their last drawing are not drawn again (3DS)
     static int rtcFixed;       // 0: host clock; else the RTC always reads this Unix time (UTC), for reproducible traces
 

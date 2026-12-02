@@ -23,14 +23,23 @@
 #include "../core.h"
 #include "../profile.h"
 
+SpecCounters Gpu3DRenderer::spec;
+
 Gpu3DRenderer::Gpu3DRenderer(Core *core): core(core) {
     // Mark the scanlines as ready to start
     // This is mainly in case 3D is requested before the threads have a chance to start
     for (int i = 0; i < 192 * 2; i++)
         ready[i].store(3);
+    specPolygons = new _Polygon[2048];
+    specVertices = new Vertex[6144];
 }
 
 Gpu3DRenderer::~Gpu3DRenderer() {
+    // A speculative frame gives its image slot back (design 12c)
+    cancelSpec(SPEC_OTHER);
+    delete[] specPolygons;
+    delete[] specVertices;
+
     // Clean up the threads
     for (size_t i = 0; i < threads.size(); i++) {
         threads[i]->join();
@@ -153,6 +162,83 @@ bool Gpu3DRenderer::usesBackend() {
     return backend && Settings::renderer3D == 1 && Settings::threaded3D == 0;
 }
 
+Render3DFrame Gpu3DRenderer::currentFrame() {
+    Render3DFrame f = { core->gpu3D.polygonsOut, core->gpu3D.polygonCountOut, core->gpu3D.verticesOut, core->gpu3D.vertexCountOut,
+        disp3DCnt, clearColor, clearDepth, toonTable, edgeColor, fogColor, fogOffset, fogTable, this, (bool)Settings::highRes3D };
+    return f;
+}
+
+void Gpu3DRenderer::speculate() {
+    // Speculative 3D submission (docs/PICA3D_M3_DESIGN.md 12c). P0: no frameskip, a backend with the speculation interface and
+    // finishFrame, no dump taken at render time (3, 4), option on; P1: only before scanline 160, so the PICA has time before 215
+    if (!Settings::spec3D || Settings::frameskip != 0 || !usesBackend() || !backend->finishFrame || !backend->speculate ||
+        Settings::dump3DFull == 3 || Settings::dump3DFull == 4)
+        return;
+    if (core->gpu.readVCount() >= 160) {
+        spec.late++;
+        return;
+    }
+    cancelSpec(SPEC_REPLACED);   // at most one speculative frame
+    if (backendPending.load()) {
+        spec.busy++;
+        return;
+    }
+    if (specPause > 0) {
+        // P6 back-off: this swap gets no speculation
+        specPause--;
+        spec.paused++;
+        return;
+    }
+
+    // Copies of what the 215 render will read: the lists as the swap at 192 builds them, the registers by value (the tables too: the
+    // frame points at the copies), the VRAM generation and the resolution
+    core->gpu3D.copySwapped(specPolygons, &specPolygonCount, specVertices, &specVertexCount);
+    specDisp3DCnt = disp3DCnt;
+    specClearColor = clearColor;
+    specClearDepth = clearDepth;
+    specFogColor = fogColor;
+    specFogOffset = fogOffset;
+    memcpy(specToonTable, toonTable, sizeof(toonTable));
+    memcpy(specEdgeColor, edgeColor, sizeof(edgeColor));
+    memcpy(specFogTable, fogTable, sizeof(fogTable));
+    specVramGen = core->memory.vramGen;
+    specHighRes = Settings::highRes3D;
+    Render3DFrame f = { specPolygons, specPolygonCount, specVertices, specVertexCount, specDisp3DCnt, specClearColor, specClearDepth,
+        specToonTable, specEdgeColor, specFogColor, specFogOffset, specFogTable, this, specHighRes };
+    specHandle = backend->speculate(backend->user, f);
+    if (specHandle) spec.speculated++;
+}
+
+void Gpu3DRenderer::cancelSpec(int cause) {
+    if (!specHandle) return;
+    backend->cancel(backend->user, specHandle);
+    specHandle = 0;
+    spec.cancelled[cause]++;
+    // P6: two consecutive cancels pause speculation for the next 16 swaps (a state load or an internal cancel is not the game's doing)
+    if (cause != SPEC_STATE_LOAD && cause != SPEC_OTHER && Settings::spec3DBackoff && ++specCancelRun >= 2) {
+        specPause = 16;
+        specCancelRun = 0;
+    }
+}
+
+int Gpu3DRenderer::validateSpec() {
+    // P3: (a) the Out lists equal the copies byte for byte, (b) the registers, (c) the VRAM generation, (d) the resolution
+    Gpu3D &g = core->gpu3D;
+    if (g.polygonCountOut != specPolygonCount || g.vertexCountOut != specVertexCount ||
+        memcmp(g.polygonsOut, specPolygons, specPolygonCount * sizeof(_Polygon)) ||
+        memcmp(g.verticesOut, specVertices, specVertexCount * sizeof(Vertex)))
+        return SPEC_LISTS;
+    if (disp3DCnt != specDisp3DCnt || clearColor != specClearColor || clearDepth != specClearDepth || fogColor != specFogColor ||
+        fogOffset != specFogOffset || memcmp(toonTable, specToonTable, sizeof(toonTable)) || memcmp(edgeColor, specEdgeColor, sizeof(edgeColor)) ||
+        memcmp(fogTable, specFogTable, sizeof(fogTable)))
+        return SPEC_REGISTERS;
+    if (core->memory.vramGen != specVramGen)
+        return SPEC_VRAM;
+    if ((bool)Settings::highRes3D != specHighRes)
+        return SPEC_RESOLUTION;
+    return -1;
+}
+
 void Gpu3DRenderer::drawScanline(int line) {
     PROF_SCOPE(P_3D);
     if (line == 0) frameNo++;
@@ -185,12 +271,27 @@ void Gpu3DRenderer::drawScanline(int line) {
             fclose(f);
         }
     }
+    if (line == 0 && specHandle && !usesBackend()) cancelSpec(SPEC_OTHER);
     if (usesBackend()) {
         // The whole frame at line 0 (textures are read after V-blank, as the DS does); the other lines are served from the buffer
         if (line == 0) {
+            if (specHandle) {
+                // Design 12c P3: a speculative frame whose inputs equal the ones read here is the frame; otherwise it is cancelled
+                int cause = validateSpec();
+                if (cause < 0) {
+                    resShift = specHighRes;
+                    finishBackend();
+                    backendId = backend->commit(backend->user, specHandle);
+                    backendPending.store(1);
+                    specHandle = 0;
+                    specCancelRun = 0;
+                    spec.committed++;
+                    return;
+                }
+                cancelSpec(cause);
+            }
             resShift = Settings::highRes3D;
-            Render3DFrame f = { core->gpu3D.polygonsOut, core->gpu3D.polygonCountOut, core->gpu3D.verticesOut, core->gpu3D.vertexCountOut,
-                disp3DCnt, clearColor, clearDepth, toonTable, edgeColor, fogColor, fogOffset, fogTable, this };
+            Render3DFrame f = currentFrame();
             finishBackend();   // a previous frame whose lines were never read
             backendId = backend->renderFrame(backend->user, f, framebuffer[0]);
             if (backend->finishFrame) backendPending.store(1);

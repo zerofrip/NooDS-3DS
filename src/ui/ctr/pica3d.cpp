@@ -1028,12 +1028,64 @@ namespace {
         return id;
     }
 
+    // Speculative submission (design 12c P2, P5): one speculative frame, the image slot ids before it, and its statistics
+    struct Spec { uint32_t id = 0, prevNext = 1, prevLast = 1; Pica3DStats delta; } spec;
+    bool finishCommitted = false;   // the frame finishFrame finishes is a committed speculation (its queue ran long before)
+
+    void addStats(Pica3DStats &a, const Pica3DStats &d) {
+        a.frames += d.frames; a.polygons += d.polygons; a.triangles += d.triangles; a.drawCalls += d.drawCalls;
+        a.texDecoded += d.texDecoded; a.texCached += d.texCached; a.hashTicks += d.hashTicks; a.decodeTicks += d.decodeTicks;
+        a.textured += d.textured; a.shadow += d.shadow; a.wireframe += d.wireframe; a.wbuffer += d.wbuffer; a.depthEqual += d.depthEqual;
+        a.skippedW += d.skippedW;
+        a.shadowD1 += d.shadowD1; a.shadowD2 += d.shadowD2; a.shadowD3 += d.shadowD3; a.shadowD5 += d.shadowD5; a.shadowD6 += d.shadowD6;
+        a.fogFrames += d.fogFrames; a.fogDF1 += d.fogDF1; a.fogDF2 = std::max(a.fogDF2, d.fogDF2); a.fogDF3 += d.fogDF3;
+        a.fogDF4a += d.fogDF4a; a.fogDF4b += d.fogDF4b; a.fogDF5 += d.fogDF5; a.fogDF7 += d.fogDF7;
+        a.edgeFrames += d.edgeFrames; a.edgeDE1 += d.edgeDE1; a.edgeDE2 += d.edgeDE2; a.edgeDE3 += d.edgeDE3; a.edgeDE4 += d.edgeDE4;
+        a.edgeDE9 += d.edgeDE9; a.edgeDE10 += d.edgeDE10; a.edgeDE11 += d.edgeDE11;
+        a.gpuDrawMs += d.gpuDrawMs; a.gpuDrawFrames += d.gpuDrawFrames;
+        a.buildTicks += d.buildTicks; a.gpuTicks += d.gpuTicks; a.convTicks += d.convTicks; a.waitTicks += d.waitTicks;
+    }
+
+    uint32_t speculate(void *, const Render3DFrame &f) {
+        // The same build and submission as a render at 215, into the slot that render would take; the statistics go to the delta
+        // (the frontend resets Pica3D::stats once per second, possibly before the validation). renderFrame does not touch `out`
+        uint32_t pn = nextId, pl = lastId;
+        Pica3DStats saved = Pica3D::stats;
+        Pica3D::stats = Pica3DStats();
+        uint32_t id = renderFrame(nullptr, f, nullptr);
+        spec.delta = Pica3D::stats;
+        Pica3D::stats = saved;
+        if (!id) { nextId = pn; lastId = pl; return 0; }
+        spec.id = id; spec.prevNext = pn; spec.prevLast = pl;
+        return id;
+    }
+
+    uint32_t commit(void *, uint32_t handle) {
+        addStats(Pica3D::stats, spec.delta);
+        finishCommitted = true;
+        return handle;
+    }
+
+    void cancel(void *, uint32_t) {
+        // Drain the queue (as finishFrame does) so the next build does not rewrite vbuf/tbuf, the toon texture or decoded textures
+        // while the cancelled work still reads them; give the slot back. The texture cache's frameCounter is not rewound, so the
+        // next build hashes every texture it uses again
+        C3D_FrameBegin(0);
+        C3D_FrameEnd(GX_CMDLIST_FLUSH);
+        nextId = spec.prevNext;
+        lastId = spec.prevLast;
+    }
+
     void finishFrame(void *, uint32_t *out) {
         // Wait for the submitted render, transfer and copy, then write the native samples
         Pica3DStats &st = Pica3D::stats;
         uint64_t t1 = svcGetSystemTick();
         C3D_FrameBegin(0);                                    // waits until the queue (render, transfer, copy) is done
-        st.gpuDrawMs += C3D_GetDrawingTime();                 // that queue's GPU time (before the empty frame below restarts it)
+        if (!finishCommitted) {
+            st.gpuDrawMs += C3D_GetDrawingTime();             // that queue's GPU time (before the empty frame below restarts it)
+            st.gpuDrawFrames++;
+        }
+        finishCommitted = false;
         C3D_FrameEnd(GX_CMDLIST_FLUSH);
         Pica3D::stage = 160;
         GSPGPU_InvalidateDataCache(lin, 512 * 512 * 4);
@@ -1088,6 +1140,9 @@ bool Pica3D::init() {
     if (!vbuf || !lin) return false;
     be.renderFrame = renderFrame;
     be.finishFrame = finishFrame;
+    be.speculate = speculate;
+    be.commit = commit;
+    be.cancel = cancel;
     be.user = nullptr;
     ready = true;
     return true;
@@ -1282,3 +1337,12 @@ int Pica3D::probe(FILE *log) {
 Render3DBackend *Pica3D::backend() { return &be; }
 C3D_Tex *Pica3D::image(uint32_t id) { return (id == 1 || id == 2) ? &copies[id - 1] : nullptr; }
 void Pica3D::setClipFix(const float m[16]) { memcpy(clipFix, m, sizeof(clipFix)); }
+
+uint32_t Pica3D::imageCrc(uint32_t id) {
+    if (id < 1 || id > 2) return 0;
+    GSPGPU_InvalidateDataCache(copies[id - 1].data, 512 * 384 * 4);
+    const uint8_t *d = (const uint8_t *)copies[id - 1].data;
+    uint32_t c = 0xFFFFFFFFu;
+    for (int i = 0; i < 512 * 384 * 4; i++) { c ^= d[i]; for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u))); }
+    return ~c;
+}

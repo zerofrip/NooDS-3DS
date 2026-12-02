@@ -513,7 +513,10 @@ void Gpu::scanline256() {
     // Draw 3D scanlines 48 lines in advance, if the current 3D is dirty
     // If the 3D parameters haven't changed since the last frame, there's no need to draw it again
     // Bit 0 of the dirty variable represents invalidation, and bit 1 represents a frame currently drawing
-    if (frames == 0 && dirty3D && (core->gpu2D[0].readDispCnt() & BIT(3)) && ((vCount + 48) % 263) < 192) {
+    bool draw3D = frames == 0 && dirty3D && (core->gpu2D[0].readDispCnt() & BIT(3));
+    if (vCount == 215 && !draw3D && core->gpu3DRenderer.specPending())
+        core->gpu3DRenderer.cancelSpec(SPEC_NOT_RENDERED);   // design 12c P3: no render at this 215
+    if (draw3D && ((vCount + 48) % 263) < 192) {
         if (vCount == 215) dirty3D = BIT(1);
         core->gpu3DRenderer.drawScanline((vCount + 48) % 263);
         if (vCount == 143) dirty3D &= ~BIT(1);

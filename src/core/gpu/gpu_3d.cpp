@@ -277,6 +277,7 @@ void Gpu3D::runCommands() {
     PROF_SCOPE(P_GPU3DCMD);
     // Run a batch of geometry commands
     uint32_t cycles = 0;
+    bool haltedBefore = (state == GX_HALTED);
     while (cycles < GPU3D_BATCH) {
         // Fetch the next geometry command
         Entry entry = fifo.front();
@@ -294,6 +295,10 @@ void Gpu3D::runCommands() {
             count = 1;
             fifo.pop_front();
         }
+
+        // Speculative 3D (design 12c, V2): commands that change the In lists after SWAP_BUFFERS in the same batch
+        if (state == GX_HALTED && ((entry.command >= 0x23 && entry.command <= 0x28) || entry.command == 0x40))
+            Gpu3DRenderer::spec.afterSwap++;
 
         // Execute the geometry command
         switch (entry.command) {
@@ -381,9 +386,21 @@ void Gpu3D::runCommands() {
         else
             state = GX_IDLE;
     }
+    else if (!haltedBefore) {
+        // Speculative 3D (design 12c P1): the batch that executed SWAP_BUFFERS is over, so the In lists are final until the swap
+        core->gpu3DRenderer.speculate();
+    }
 }
 
 void Gpu3D::processVertices() {
+    transformVertices(verticesIn, processCount, vertexCountIn);
+
+    // Count vertices as processed and update the viewport
+    processCount = vertexCountIn;
+    memcpy(viewport, viewportNext, sizeof(viewport));
+}
+
+void Gpu3D::transformVertices(Vertex *vertices, int first, int end) {
     // Scale the viewport based on the high-res 3D setting
     bool resShift = Settings::highRes3D;
     uint16_t x = viewport[0] << resShift;
@@ -396,33 +413,25 @@ void Gpu3D::processVertices() {
     // Normalize and scale new vertices to the viewport
     // X coordinates are 9-bit and Y coordinates are 8-bit; invalid viewports can cause wraparound
     // Z coordinates (and depth values in general) are 24-bit
-    for (int i = processCount; i < vertexCountIn; i++) {
-        if (verticesIn[i].w != 0) {
-            verticesIn[i].x = (( (int64_t)verticesIn[i].x + verticesIn[i].w) * w / (verticesIn[i].w * 2) + x) & xMask;
-            verticesIn[i].y = ((-(int64_t)verticesIn[i].y + verticesIn[i].w) * h / (verticesIn[i].w * 2) + y) & yMask;
-            verticesIn[i].z = (((((int64_t)verticesIn[i].z << 14) / verticesIn[i].w) + 0x3FFF) << 9);
+    for (int i = first; i < end; i++) {
+        if (vertices[i].w != 0) {
+            vertices[i].x = (( (int64_t)vertices[i].x + vertices[i].w) * w / (vertices[i].w * 2) + x) & xMask;
+            vertices[i].y = ((-(int64_t)vertices[i].y + vertices[i].w) * h / (vertices[i].w * 2) + y) & yMask;
+            vertices[i].z = (((((int64_t)vertices[i].z << 14) / vertices[i].w) + 0x3FFF) << 9);
         }
     }
-
-    // Count vertices as processed and update the viewport
-    processCount = vertexCountIn;
-    memcpy(viewport, viewportNext, sizeof(viewport));
 }
 
-void Gpu3D::swapBuffers() {
-    // Process final vertices and reset the count
-    processVertices();
-    processCount = 0;
-
+void Gpu3D::computeWShifts(_Polygon *polygons, int count, const Vertex *vertices) {
     // Determine each polygon's W-shift value to be used for reducing (or expanding) W values to 16 bits
-    for (int i = 0; i < polygonCountIn; i++) {
-        _Polygon *p = &polygonsIn[i];
+    for (int i = 0; i < count; i++) {
+        _Polygon *p = &polygons[i];
 
         // Find the polygon's greatest W value
-        uint32_t value = verticesIn[p->vertices].w;
+        uint32_t value = vertices[p->vertices].w;
         for (int j = 1; j < p->size; j++)
-            if ((uint32_t)verticesIn[p->vertices + j].w > value)
-                value = verticesIn[p->vertices + j].w;
+            if ((uint32_t)vertices[p->vertices + j].w > value)
+                value = vertices[p->vertices + j].w;
 
         // Reduce precision in 4-bit increments until the value fits in a 16-bit range
         while ((value >> p->wShift) > 0xFFFF)
@@ -433,6 +442,24 @@ void Gpu3D::swapBuffers() {
             while ((value << -(p->wShift - 4)) <= 0xFFFF)
                 p->wShift -= 4;
     }
+}
+
+void Gpu3D::copySwapped(_Polygon *polygons, uint16_t *polygonCount, Vertex *vertices, uint16_t *vertexCount) {
+    // Speculative 3D (design 12c P1): the In lists as swapBuffers will hand them over, built on copies with the same two helpers
+    // (the remaining vertices through the current viewport, then the W-shifts); the real lists and the viewport are not touched
+    memcpy(vertices, verticesIn, vertexCountIn * sizeof(Vertex));
+    memcpy(polygons, polygonsIn, polygonCountIn * sizeof(_Polygon));
+    transformVertices(vertices, processCount, vertexCountIn);
+    computeWShifts(polygons, polygonCountIn, vertices);
+    *polygonCount = polygonCountIn;
+    *vertexCount = vertexCountIn;
+}
+
+void Gpu3D::swapBuffers() {
+    // Process final vertices and reset the count
+    processVertices();
+    processCount = 0;
+    computeWShifts(polygonsIn, polygonCountIn, verticesIn);
 
     // Swap the vertex buffers
     SWAP(verticesOut, verticesIn);

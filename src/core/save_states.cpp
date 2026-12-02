@@ -147,6 +147,9 @@ bool SaveStates::readState(FILE *file) {
         if (tag[i] != stateTag[i]) return false;
     if (version != stateVersion) return false;
 
+    // A speculative 3D frame (design 12c) was built from the state being replaced
+    core->gpu3DRenderer.cancelSpec(SPEC_STATE_LOAD);
+
     // Load the state of every component (trace: the file position after each one, for states moved between hosts)
     int step = 0;
     auto t = [&]() { if (trace) trace(step++, ftell(file)); };

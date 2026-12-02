@@ -438,6 +438,7 @@ void Memory::updateMap7(uint32_t start, uint32_t end) {
 }
 
 void Memory::updateVram() {
+    vramGen++;
     // Clear the previous VRAM mappings
     memset(engABg, 0, sizeof(engABg));
     memset(engBBg, 0, sizeof(engBBg));
