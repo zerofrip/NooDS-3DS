@@ -662,6 +662,75 @@ Status of 12f (2026-12-02): implemented and verified on branch `work/prefetch-im
   About 30 ms per 64 KB chunk read; 6-7 chunks read ahead without a wait save about 0.2 s, below the 1 s resolution. The rest of the gap
   to `rominram=1` (7.4 s) needs the chunks before they are asked for, which a next-chunk rule cannot predict here.
 
+## 12g. Speed: VRAM map updates by period (2026-12-02, design revision 4)
+Problem: every VRAMCNT write that changes a value (and a state load) runs `Memory::updateVram`, which ends with
+`updateMap9(0x6000000, 0x7000000)` and `updateMap7(0x6000000, 0x7000000)`: 4096 pages of 4 KB, each computed by the page loop's
+`switch`, for the ARM9 non-TCM maps, again for the TCM maps (`updateMap9` calls itself with `tcm` set) and for the ARM7 maps, about
+12,300 page computations per call. The SM64DS transition state writes VRAMCNT 18-212 times per second on the console; on the PC
+(`perf`, the dark part) `updateMap9` and `updateMap7` take 8 % of the time, about 15 % of the emulation thread's work there (the PC also
+draws 2D and fetches frames on that thread). Console measurement of the transition (`pmu=2`): about 50 M host instructions per loop.
+
+Reference behaviour that must not change: after `updateMap9(0x6000000, 0x7000000)` and `updateMap7(0x6000000, 0x7000000)` the six
+arrays `readMap9A`, `writeMap9A`, `readMap9B`, `writeMap9B`, `readMap7`, `writeMap7` hold for every page of the range exactly what the
+page loop writes, including `jitMaskWrite`, the engine B write rule of 12b and the TCM overlay; the opcode pointers are updated as today.
+
+Facts (page loop, `memory.cpp`): in the range, every ARM9 page takes the VRAM case: the 2 MB block (`address & 0xFFE00000`) selects
+the mapping table, and the entry depends only on `address & 0x7FFFF` (block 0x06000000, engine A BG: period 512 KB = 128 pages),
+`& 0x1FFFF` (0x06200000, engine B BG: 32 pages), `& 0x3FFFF` (0x06400000, engine A OBJ: 64 pages), `& 0x1FFFF` (0x06600000, engine B
+OBJ: 32 pages), `& 0xFFFFF` (0x06800000 .. 0x06FFFFFF, LCDC: 256 pages). The read pointer is `mapping[...] + (address & 0x3FFF)` or null,
+the write pointer the same or null (engine B with `skipStatic2D`), then `jitMaskWrite`, which depends only on the pointer. So the
+non-TCM entries repeat with the block's period. The TCM pass computes the same entries, then overlays ITCM (pages below `itcmSize`) and
+DTCM (pages with `address - dtcmAddr < dtcmSize`), then `jitMaskWrite` again. ARM7 (not GBA mode): entry from `vram7[(address &
+0x3FFFF) >> 17]` and `address & 0x1FFFF`: period 256 KB = 64 pages, then `jitMaskWrite`. TCM sizes (`cp15.cpp`): `itcmSize = max(4 KB,
+0x200 << n)`; ITCM reaches the range only for n = 18..21 (128 MB .. 1 GB; from n = 22 the `int` shift overflows and the size falls back
+to 4 KB) and then covers every page of it, and main RAM, I/O, palette and OAM: ARM9 CPU accesses cannot reach VRAMCNT while ITCM is
+write-enabled at n = 18..21 (except through a JIT-protected ITCM page: its write entries are masked and the write falls through to
+the I/O fallback); a DMA armed beforehand (DMA uses the non-TCM maps) could; so these states are set directly in the unit self-test. `dtcmSize = max(4 KB, 0x200 << n)` with a 5-bit n: 4 KB .. 1 GB at any 4 KB base, so a DTCM area may start below
+0x06000000, end above 0x07000000 or contain the whole range; the page loop compares `address - dtcmAddr < dtcmSize` with a 64-bit
+`address`, without wrap-around. `jitPageIndex` returns -1 for VRAM banks and `dataTcm`, so `jitMaskWrite` never changes a
+non-TCM VRAM entry, an ARM7 entry or a DTCM overlay entry of the range; only an ITCM overlay page can be masked. Callers of this exact
+range: `updateVram` (non-TCM call) and `Cp15::write` with DTCM base 0x06000000 and size 16 MB (a direct call with `tcm` set).
+
+Design:
+- G1 `updateMap9(0x6000000, 0x7000000)` (exactly this range, only the outer call with `tcm == false`; a direct call with `tcm` set, as
+  from `Cp15::write`, always takes the loop): for each 2 MB block the first period is computed by the
+  existing page code, then copied (`memcpy` of the pointer arrays) to the rest of the block, for `readMap9B` and `writeMap9B`.
+- G2 The TCM pass of that call copies the non-TCM entries of the range into `readMap9A` and `writeMap9A`, then runs the existing page code
+  (base entry, overlay, both `jitMaskWrite`) only for the pages of the range that ITCM or DTCM cover (the intersections of the range with
+  `[0, itcmSize)` and `[dtcmAddr, dtcmAddr + dtcmSize)`, computed without wrap-around).
+- G3 `updateMap7(0x6000000, 0x7000000)` outside GBA mode: first period of 64 pages by the page code, copied to the rest.
+- G4 Every other range, GBA mode and DSi mode for ranges other than VRAM take the existing loops unchanged. The page code is shared (one
+  function per CPU used by the loops and by G1-G3), so the entries cannot drift apart.
+- G5 Switch: `Settings::fastVramMap` (default 1; 0: the loops). PC bench env `FASTVRAMMAP`; 3DS options.txt `fastvrammap=0|1`.
+
+Verification:
+- V1 Check mode (bench env `MAPCHECK`): after every G1-G3 update the loops also compute the range into scratch arrays; the six arrays
+  are compared for the range. Counters: fast updates, compared pages, masked entries, mismatches; on the fast side "TCM pages
+  selected" (pages of the range for which the fast TCM pass runs the page code, the union of both intersections); on the loop side
+  "ITCM overlay pages" (`address < itcmSize`) and "DTCM overlay pages" (else `address - dtcmAddr < dtcmSize`, 64-bit), counted by the
+  reference loop. Rule: after every update, selected equals ITCM plus DTCM overlay pages; a difference counts as a mismatch. Pass:
+  mismatches 0 in every run of V2-V3.
+- V2 PC traces equal with `FASTVRAMMAP=0` and `1` (check mode on) for the six ROMs, the three states (Pokemon B2 with the right path), the
+  transition state (UP held), spectests and skiptests, each with `SKIP2D` 0 and 1; fast updates > 0 where VRAMCNT changes.
+- V3 Unit self-test (bench env `MAPTEST`, check mode, on a loaded core): for `SKIP2D` 0 and 1, every bank A-I set alone to each MST and
+  OFS value through `Memory::writeVramCnt` (and the combinations bank C on engine B BG (MST 4) with H and I, bank D on engine B OBJ (MST 4),
+  banks C/D on ARM7 (MST 2)), each under these TCM states set through `Cp15::write`: TCM off; DTCM 16 KB at 0x06100000, 0x06810000 and
+  0x06FFC000; DTCM 1 MB at 0x06200000; DTCM (enabled) 16 MB at 0x05800000, 16 MB at 0x06800000, 64 MB at 0x04000000 (n = 17), 16 MB at
+  0x06000000 and 1 GB at 0xC7000000 (n = 21: selected 0 and DTCM overlay pages 0); ITCM n = 18 (128 MB) with each of the four read/write enable
+  combinations of the control register; ITCM n = 18 with one ITCM page protected through `Memory::jitProtect`. After each VRAMCNT write the check of V1 runs. Also DTCM base
+  0x06000000 with size 16 MB set through `Cp15::write` (the direct `tcm == true` call): fast updates unchanged by it, maps equal to the
+  loop. Pass: mismatches 0; DTCM overlay pages > 0, ITCM overlay pages > 0 (loop-side counters), masked entries > 0.
+- V4 Mutations in the fast path only (the page code and the loops untouched), each must fail V3 (V1 mismatches) or the counter rule:
+  period engine B BG 16 pages (caught with bank C on engine B BG), engine B OBJ 16 pages (caught with bank D on engine B OBJ), engine A
+  BG 64, engine A OBJ 32, LCDC 128, ARM7 32; the TCM pass without the overlay pages (DTCM and ITCM cases); the DTCM overlay only when
+  `dtcmAddr` lies inside the range (must fail the 0x05800000 and 0x04000000 states: map mismatches); the per-page DTCM selection
+  `(uint32_t)(address - dtcmAddr) < dtcmSize` (selects all 4096 pages in the 0xC7000000 state: caught by the selected-pages rule, not
+  by a map mismatch); the engine B write rule bypassed by copying `writeMap9B` from `readMap9B` for the
+  engine B blocks (caught under `SKIP2D=1` with an engine B bank of count 1); the direct `tcm == true` call taking the fast path (the fast
+  update counter changes).
+- V5 Console: the transition state with `fastvrammap=0` and `1` (dark part as in 12e R4; VRAMCNT time per second, measured before at
+  33-180 ms per second, 0.79 ms per update), SM64DS state traces equal off/on, SM64DS and Pokemon B2 state speed unchanged or better.
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
