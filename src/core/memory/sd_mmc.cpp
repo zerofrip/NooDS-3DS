@@ -22,8 +22,8 @@
 
 SdMmc::~SdMmc() {
     // Close the NAND and SD files
-    fclose(nand);
-    fclose(sd);
+    if (nand) fclose(nand);
+    if (sd) fclose(sd);
 }
 
 void SdMmc::saveState(FILE *file) {

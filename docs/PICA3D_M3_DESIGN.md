@@ -648,6 +648,20 @@ Verification:
   thread and its `FILE` were created, and counts used > 0, failed 0, fallbacks 0; dark part measured as in 12e R4 (target near 7.4 s);
   SM64DS and Pokemon B2 state speed unchanged or better.
 
+Status of 12f (2026-12-02): implemented and verified on branch `work/prefetch-impl`, not adopted (no measurable gain).
+- P1: traces equal off/on in 11 runs, the 12e counters equal (the cache behaves as with 12e), mismatches 0; used: SM64DS from boot 18 of
+  39 misses, NSMB 20 of 62, B2 from boot 13 of 56, the transition state 11 of 40 (requests 265, unused 252: the games read files at
+  scattered places, so the next chunks are rarely the ones missed next).
+- P2: file A requests 2, used 2; file B (short read) requests 4, used 1, failed 1, unused 2; the delayed case waits 1, used 1; mismatches 0.
+- P3: 50 rounds, every window equal to the direct read, `Core` deleted. P1 (transition), P2 and P3 with ThreadSanitizer and with
+  AddressSanitizer: no report. (Deleting the `Core` exposed `SdMmc::~SdMmc` calling `fclose` on null files; fixed.)
+- P4: all six mutations detected (next index: counters and mismatches; no wait: counters; count unchecked: B2 mismatch; inserted at
+  request time: misses and mismatches; buffers freed before the join: AddressSanitizer; stop without signal: hang).
+- P5 (console): thread and `FILE` created; transition traces equal off/on (307 frames, id3D and image CRC); used 11, waits 4-5, failed 0,
+  fallbacks 0; dark part 8.6 s with and without read-ahead; SM64DS state 14.45, Pokemon B2 state 13.64 loops/s (as before within noise).
+  About 30 ms per 64 KB chunk read; 6-7 chunks read ahead without a wait save about 0.2 s, below the 1 s resolution. The rest of the gap
+  to `rominram=1` (7.4 s) needs the chunks before they are asked for, which a next-chunk rule cannot predict here.
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
