@@ -174,6 +174,24 @@ round trips of the block runs and the instructions that translated code saves. T
 the dispatches that run nothing (short blocks, negative hits) dominate, which linking (L1-L4) removes inside chains; M2c's V3 tests
 it.
 
+Status of M2b (FACT, 2026-12-03, console): implemented as designed (`jit.h`: kinds `K_BX`, `K_DPPC`, `K_PSR`, `JitCtx::thumb` and
+`cpsrLow`, `Jit::exitsBlock`; `jit.cpp`: `classify`, the block builder, `translate`, `execute`, `emitIndirect`; self-test cases and
+mutations 3 and 4; `main_3ds.cpp`: the jittest loop over mutations 1-4). LDR to R15 keeps the loaded value in `JitCtx::flagTmp`
+(`tmp` holds the new base of a post-indexed access); an LDM with R15 keeps it in `tmp`. V1 (`jittest=50000`): the literal cases
+read random words written around the tested address (`A - 0x400` to `A + 0x408`; both runs read the same contents); 50,000 cases
+with 0 mismatches, among them 2,640 BX/BLX, 2,612 data processing to R15 and 2,661 MRS/MSR (literal loads and LDR/LDM to R15 are
+counted under ls, lsh and ldm); mutations 1-4 detected (950, 346, 140 and 41 mismatches in 5,000 cases each); loop test 5,000
+cases, 0 mismatches. A one-off build with the literal base at the address + 12 instead of + 8 gave 2,087 mismatches in the 50,000
+cases (the C1 cases are checked by their values). V2: the console trace of `jit=2` matches the PC trace of `jit=1` (Q = 256) by CPU
+state on every console line for SM64DS from boot (600 frames), NSMB from boot (600), `tools/banktests` (490 lines),
+`tools/jittests` (323 lines; still the M1c version: cases (a)-(c) of V2 are outstanding and come with M2c), the SM64DS state
+(310), Pokemon B2 (290) and SM64DS from boot in the state set (321); the transition state (key script) against the console `jit=1`
+trace of M2a: equal on all 297 common lines (323 and 297 lines). V3 (SM64DS state, Q = 256): dispatches to untranslatable addresses
+29,642 -> 4,065 per second, short-block dispatches 76,030 -> 94,433 (blocks now end at BX), block entries 42,261 -> 50,341,
+translated units 499,057 -> 613,988, compiles 162 and conflicts 304 per second (one second); speed unchanged: 13.02 -> 12.95
+loops/s, transition 117.9 -> 126.3 ms (q=4096: 116.7 ms); `jit=1` 16.11 loops/s, 102.8 ms. INFERENCE: the gain of the wider
+coverage is eaten by the round trips of the now shorter blocks; M2c links them.
+
 ## 5. Later milestones (outline)
 - M2d Superblocks: a conditional branch does not end the block; its taken side is a side exit (a slot as in L1).
 - M1e ARM7 translation (ARMv4T rules: no BLX, no interworking on LDR/LDM to R15; ARM7 maps; costs doubled).

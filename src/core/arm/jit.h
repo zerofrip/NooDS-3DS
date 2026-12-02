@@ -64,6 +64,8 @@ struct JitCtx {
     uint32_t flagTmp; // guest flags kept during a multiple-transfer page check
     uint32_t slow;    // set when the block left before a memory access it could not do (the interpreter runs it next)
     uint8_t **readMap, **writeMap;   // the ARM9 maps (TCM view)
+    uint32_t thumb;   // M2 C2: 1 when an indirect exit targets THUMB code (bit 0 of the target)
+    uint32_t cpsrLow; // M2 C3: guest CPSR bits 27-0 (MRS reads them, MSR CPSR_f writes bits 27-24)
 };
 
 class Jit {
@@ -93,7 +95,8 @@ public:
 
     // Classification shared by the translator and the tests: 0 = not translatable, else the kind; `cost` is the ARM9 cost
     // when executed (a failed condition costs 1)
-    enum Kind { K_NONE = 0, K_DP, K_MUL, K_MULL, K_B, K_LS, K_LSH, K_LDM, K_LDRD, K_DSP };
+    enum Kind { K_NONE = 0, K_DP, K_MUL, K_MULL, K_B, K_LS, K_LSH, K_LDM, K_LDRD, K_DSP, K_BX, K_DPPC, K_PSR };
+    static bool exitsBlock(uint32_t op, int kind);   // M2 C2: an indirect exit (the block ends after it)
     static int classify(uint32_t op, int &cost);
 
 private:

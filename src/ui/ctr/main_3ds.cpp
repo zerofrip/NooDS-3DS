@@ -402,15 +402,15 @@ int main() {
         Jit::mutation = 0;
         int fails = Jit::selfTest(&core->interpreter[0], g_jitTest, 12345, g_log);
         int caught = 0;
-        for (int m = 1; m <= 2; m++) {
+        for (int m = 1; m <= 4; m++) {   // 1 condition flip, 2 shift-type flip, 3 (M2 C2) exit ignoring bit 0, 4 BLX writing R14 before reading Rm
             Jit::mutation = m;
             caught += Jit::selfTest(&core->interpreter[0], g_jitTest / 10, 777 + m, g_log) > 0;
         }
         Jit::mutation = 0;
-        fails += (caught != 2);
+        fails += (caught != 4);
         fails += Jit::selfTestLoops(&core->interpreter[0], g_jitTest / 10, 4242, g_log) != 0;
         Jit::selfBench(&core->interpreter[0], g_log, &Prof::now, Prof::ticksPerMs() / 1000.0);
-        logf("jit selftest result: %s (mutations detected %d of 2, %.1f s)\n", fails == 0 ? "PASS" : "FAIL", caught, (svcGetSystemTick() - t) / (double)SYSCLOCK_ARM11);
+        logf("jit selftest result: %s (mutations detected %d of 4, %.1f s)\n", fails == 0 ? "PASS" : "FAIL", caught, (svcGetSystemTick() - t) / (double)SYSCLOCK_ARM11);
         if (g_log) fflush(g_log);
         std::vector<std::string> lines = { std::string("JIT opcode test: ") + (fails == 0 ? "PASS" : "FAIL"), "See sdmc:/noods/log.txt", "Press START." };
         while (aptMainLoop() && !g_exitAfter) {
