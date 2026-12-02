@@ -921,6 +921,65 @@ with `jit=0` and `jit=2`, `jittest=50000` PASS with its two mutations detected, 
 transition 113.0 -> 106.5 ms core time per loop, cycles 88.3 M -> 82.8 M, instructions 44.1 M -> 42.3 M, data-dependency stalls
 25.0 M -> 23.9 M per loop.
 
+## 12j. Speed: run loop of the interpreter (2026-12-02, design revision 2)
+Problem: after 12i the run loop around each guest instruction (fetch, condition, dispatch, the scheduler check) costs about as much as
+the handlers: on the PC (`perf`, SM64DS transition, 3D stubbed) the `jit=0` run loops with the inlined `runOpcode` take 13.6 % of the
+time against about 12 % for all handlers together; on the 3DS the ARM9 ARM-state path of `runCoreNds` is about 50 instructions
+including the dispatch. The JIT is no alternative yet: `jit=2` runs the SM64DS state at 12.60 loops/s against 15.63 with `jit=0`.
+
+Reference behaviour that must not change: every guest instruction, event and task in the same order with the same cycles; save states.
+
+Facts: `runOpcode` looks up every ARM instruction in `condition[((opcode >> 24) & 0xF0) | (cpsr >> 28)]` (0 false, 1 true, 2 reserved:
+`handleReserved`); in `interpreter_lookup.cpp` the row of condition AL (0xE) is 1 for all 16 flag values, that of 0xF is 2.
+Writers of the event queue `Core::events` (sorted `std::vector`): `Core::schedule` (sorted insert; also from inside an instruction,
+e.g. a timer or DMA register write), the task loops of the six run functions (`erase(begin())`), `Core::loadState` (clear and refill;
+called between `runCore` calls), `Core::resetCycles` (a task: subtracts from every event, then `schedule`), `Core::enterGbaMode` (from an
+ARM7 HALTCNT store inside an instruction, or from the `Core` constructor for a direct GBA boot: clear, then four `schedule` calls;
+its last queue change is `schedule`), the `Core` constructor (`schedule`). Readers of `events[0]`: the per-instruction loop
+conditions of `runCoreSingle` (`while (events[0].cycles > arm.cycles)`), `runCoreNds` and `runCoreDsi` (`while (events[0].cycles > globalCycles)`); the slice loops
+(`runCoreSingleSliced`, `runCoreNdsSliced`: loop condition and the `std::min` slice targets; both `do ... while` loops of `runSlice`;
+`jitStep`; the slice limit in `jit.cpp`); `globalCycles = events[0].cycles`, `while (events[0].cycles <= globalCycles)` and the task
+index in all six task loops; `Core::saveState`. Each loop condition reads the first event through the vector (two dependent loads per
+instruction in the `jit=0` loops).
+
+Design:
+- H1 `runOpcode`: an ARM instruction whose condition field is 0xE dispatches directly (`armFns`, or the member table without
+  `NOODS_FN_DISPATCH`) before the condition table; other conditions take the existing switch.
+- H2 `uint32_t Core::nextEvent` holds `events[0].cycles` while one of the two `jit=0` per-instruction loops runs: `runCoreSingle` and
+  `runCoreNds` set it right before their inner loop (every outer iteration, after the task loop), and `Core::schedule` sets it after
+  its insert. Inside an inner loop only instructions run, and an instruction changes the queue only through `schedule` (including
+  `enterGbaMode`, whose last change is a `schedule`); erases, `loadState` and the task `resetCycles` happen outside the inner loops,
+  and the next inner loop starts with a fresh value. The two loop conditions compare against `nextEvent`; every other reader, including
+  `runCoreDsi` (DSi mode, not run by any check here) and the slice functions, keeps `events[0]`. Not saved: the state format is
+  unchanged.
+- H3 `NOODS_EVENT_CHECK` (bench builds only, off in every repository build): the two loop conditions read the cache through
+  `Core::checkedNextEvent()`, which compares it with `events[0].cycles` at every evaluation, including the one that ends the loop, and
+  aborts with both values on a mismatch.
+
+Verification:
+- X1 PC traces equal to the 12i build for the 15 runs of 12h V1, banktests and a mid-run load (SM64DS from boot, at frame 400 line 100
+  the frame-300 boot state of 12h V2 is loaded into the running core, 500 frames): with GCC, with a GCC build with `NOODS_EVENT_CHECK`
+  (no abort), and clang-12j against clang-12i.
+- X2 Mutations, each must change a trace (banktests 150 frames, SM64DS boot 300 frames, the SM64DS state 300 frames, the mid-run load,
+  against the 12i build): `schedule` without setting the cache; the set before the inner loop of `runCoreSingle` removed; that of
+  `runCoreNds` removed; the fast path for condition 0xD instead of 0xE; the fast path for conditions >= 0xE (0xF dispatched as AL).
+  The three cache mutations must also abort a `NOODS_EVENT_CHECK` build on SM64DS boot (shows that H3 sees a stale value).
+- X3 Console: traces equal to the 12i build for the SM64DS state and the transition state with `jit=0` and `jit=2`; `jittest=50000`
+  PASS including its two translator mutations; speed.
+
+Prototype (revision 2 source): X1 16 of 16 equal with GCC, with the check build (no abort) and clang against clang, the mid-run load
+equal with all three (check build: no abort). X2: all five change every one of the four traces; the three cache mutations abort the
+check build. X3: 0 differing lines in the four console runs, `jittest` PASS with its two mutations detected; 12i 103.9 -> 100.4 ms dark
+core time per loop and 15.68 -> 16.46 loops/s, cycles 82.4 M -> 77.1 M, instructions 42.2 M -> 40.1 M, data-dependency stalls
+23.5 M -> 20.3 M per loop. Revision 1 measured H1 alone at 104.8 ms and 16.17 loops/s against 106.6 ms and 15.64 loops/s.
+
+Status of 12j (2026-12-02): implemented as designed (`interpreter.cpp`, `core.h`, `core.cpp`; with the notes of the design review:
+`<cstdio>`/`<cstdlib>` in `core.h`, the `NEXT_EVENT` macro below the includes). On this source: X1 16 of 16 equal to the 12i build
+with GCC, the check build (no abort) and clang against clang, the mid-run load equal with all three; X2 all five change all four traces,
+the three cache mutations abort the check build; X3 (console) 0 differing lines in the four runs, `jittest=50000` PASS with its two
+mutations detected, SM64DS state 15.66 -> 16.46 loops/s, dark part of the transition 104.0 -> 101.3 ms core time per loop, cycles
+82.2 M -> 77.3 M, instructions 42.2 M -> 40.1 M, data-dependency stalls 23.5 M -> 20.3 M per loop.
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
@@ -972,6 +1031,9 @@ PASS.
 Section 12i (function-pointer dispatch), Fable reviews: design revision 1 FAIL (4: 32-bit Windows thiscall, the zero-adjustment premise,
 the clang run count, the jittest mutations), revision 2 FAIL (2: the abort message disabled by `LOG_LEVEL`, a check mutation that
 stopped at the first entry), revision 3 PASS; implementation revision 1 PASS.
+Section 12j (run loop), Fable reviews: design revision 1 FAIL (3: the check did not see a cache that was too low, four of six erase
+refreshes untested, the readers incomplete; revision 2 sets the cache before each inner loop instead), revision 2 PASS;
+implementation revision 1 PASS.
 
 ## 14. M3c addendum A: shadow polygons (2026-12-01)
 Reference semantics (the software renderer, `gpu_3d_renderer.cpp`, mask group tracking and the shadow pixel tests in `drawPolygon`):

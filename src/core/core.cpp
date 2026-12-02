@@ -370,6 +370,7 @@ void Core::schedule(SchedTask task, uint32_t cycles) {
     SchedEvent event(task, globalCycles + cycles);
     auto it = std::upper_bound(events.cbegin(), events.cend(), event);
     events.insert(it, event);
+    nextEvent = events[0].cycles;
 }
 
 void Core::enterGbaMode() {

@@ -21,6 +21,8 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <vector>
@@ -150,6 +152,16 @@ public:
 
     std::atomic<bool> running;
     std::vector<SchedEvent> events;
+    // events[0].cycles for the jit=0 inner loops (design 12j): set before each inner loop and by schedule(), the only queue change
+    // an instruction can make; NOODS_EVENT_CHECK (bench builds) compares it with the queue at every evaluation of the loop condition
+    uint32_t nextEvent = 0;
+    uint32_t checkedNextEvent() {
+        if (nextEvent != events[0].cycles) {
+            fprintf(stderr, "event cache mismatch: %u %u\n", (unsigned)nextEvent, (unsigned)events[0].cycles);
+            abort();
+        }
+        return nextEvent;
+    }
     std::function<void()> tasks[MAX_TASKS];
     uint32_t globalCycles = 0;
 

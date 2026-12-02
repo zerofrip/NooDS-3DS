@@ -25,6 +25,13 @@
 #include "../core.h"
 #include "../profile.h"
 
+// The cached next event time of the jit=0 inner loops (design 12j), checked against the queue in NOODS_EVENT_CHECK builds
+#ifdef NOODS_EVENT_CHECK
+#define NEXT_EVENT(core) ((core).checkedNextEvent())
+#else
+#define NEXT_EVENT(core) ((core).nextEvent)
+#endif
+
 Interpreter::Interpreter(Core *core, bool arm7): core(core), arm7(arm7) {
 #ifdef NOODS_FN_DISPATCH
     initFns(this);
@@ -151,7 +158,8 @@ template <bool _arm7, int shift> void Interpreter::runCoreSingle(Core &core) {
     while (core.running.exchange(true)) {
         // Run a CPU until the next scheduled task
         core.globalCycles = std::max(core.globalCycles, arm.cycles);
-        while (core.events[0].cycles > arm.cycles)
+        core.nextEvent = core.events[0].cycles;
+        while (NEXT_EVENT(core) > arm.cycles)
             arm.cycles = (core.globalCycles += arm.runOpcode() << shift);
 
         // Jump to the next task and run all that are scheduled now
@@ -207,7 +215,8 @@ void Interpreter::runCoreNds(Core &core) {
     Interpreter &arm7 = core.interpreter[1];
     while (core.running.exchange(true)) {
         // Run the ARM9 and half-speed ARM7 until the next scheduled task
-        while (core.events[0].cycles > core.globalCycles) {
+        core.nextEvent = core.events[0].cycles;
+        while (NEXT_EVENT(core) > core.globalCycles) {
             if (core.globalCycles >= arm9.cycles)
                 arm9.cycles = core.globalCycles + arm9.runOpcode();
             if (core.globalCycles >= arm7.cycles)
@@ -415,7 +424,14 @@ FORCE_INLINE int Interpreter::runOpcode() {
         // Increment the program counter and fill the pipeline from pointer or fallback
         pipeline[1] = (((regs[15] += 4) & 0xFFC) && pcData) ? U8TO32(pcData += 4, 0) : getOpcode32();
 
-        // Execute an ARM instruction based on its condition
+        // Execute an ARM instruction based on its condition (AL, the common case, without the condition table)
+        if ((opcode >> 28) == 0xE) {
+#ifdef NOODS_FN_DISPATCH
+            return armFns[((opcode >> 16) & 0xFF0) | ((opcode >> 4) & 0xF)](this, opcode);
+#else
+            return (this->*armInstrs[((opcode >> 16) & 0xFF0) | ((opcode >> 4) & 0xF)])(opcode);
+#endif
+        }
         switch (condition[((opcode >> 24) & 0xF0) | (cpsr >> 28)]) {
             case 0: return 1; // False
             case 2: return handleReserved(opcode); // Reserved
