@@ -85,7 +85,11 @@ static int g_skip2D = 1;    // options.txt skip2d=0: draw every engine B scanlin
 static int g_spec3D = 1;    // options.txt spec3d=0: no speculative 3D submission (design 12c)
 static int g_spec3DBackoff = 1;   // options.txt spec3dbackoff=0: no pause after two cancels (verification runs)
 static int g_loadAt = 0;    // options.txt loadat=N: load the state as ZR does at displayed frame N (automated tests)
-static char g_keys[128] = "";   // options.txt keys=f0-f1:k,...: hold DS key k (0 A 1 B 2 select 3 start 4 right 5 left 6 up 7 down 8 R 9 L 10 X 11 Y) in loops f0..f1 (automated tests)
+static char g_keys[128] = "";
+static int g_pmu = 0;   // options.txt pmu=N: ARM11 performance monitor of core 0 logged per second, event pair N (measurement only)
+extern "C" void pmuSetup(uint32_t pmnc);
+extern "C" void pmuRead(uint32_t *out);
+extern "C" uint32_t pmuL1Desc(const void *ptr);   // options.txt keys=f0-f1:k,...: hold DS key k (0 A 1 B 2 select 3 start 4 right 5 left 6 up 7 down 8 R 9 L 10 X 11 Y) in loops f0..f1 (automated tests)
 static char g_note[32] = "";
 static uint64_t g_noteUntil = 0;
 static const char *const kViewName[5] = { "", "  [1 vsync]", "  [2 cpu merge]", "  [3 native 3D]", "  [4 nearest]" };
@@ -122,6 +126,7 @@ static void readOptions() {
         else if (sscanf(line, "dump3dcount=%d", &v) == 1) Settings::dump3DCount = v;
         else if (sscanf(line, "rom=%255s", g_rom) == 1) {}
         else if (sscanf(line, "keys=%127s", g_keys) == 1) {}
+        else if (sscanf(line, "pmu=%d", &v) == 1) g_pmu = v;
         else if (sscanf(line, "rominram=%d", &v) == 1) Settings::romInRam = v;   // the whole ROM in memory (no SD read per ROM command)
         else if (sscanf(line, "romcache=%d", &v) == 1) Settings::romCache = v;   // ROM read cache of 64 KB chunks (design 12e, default on)
         else if (sscanf(line, "exitafter=%d", &v) == 1) g_exitAfter = v;
@@ -447,6 +452,34 @@ int main() {
         for (int i = 0; i < 10000; i++) Prof::now();
         logf("timer read cost: %.1f ticks\n", (svcGetSystemTick() - a) / 10000.0);
     }
+    // pmu=N: event pairs of the ARM11 MPCore performance monitor (count register 0, count register 1)
+    // ARM11 MPCore event numbers (MPCore TRM; they differ from the ARM1136 table)
+    static const uint8_t pmuEvents[][2] = { {0, 0}, {0x00, 0x0B}, {0x08, 0x09}, {0x01, 0x02}, {0x03, 0x04}, {0x0A, 0x0C}, {0x05, 0x07},
+                                            {0x10, 0x0F}, {0x0D, 0x0E} };
+    static const char *pmuNames[][2] = { {"", ""}, {"icache miss", "dcache read miss"}, {"instructions", "folded instructions"},
+        {"ibuffer stall", "data dependency stall"}, {"i-microTLB miss", "d-microTLB miss"}, {"dcache read access", "dcache write access"},
+        {"branches", "branch mispredicted"}, {"main TLB miss", "PC changed by software"}, {"dcache write miss", "dcache line eviction"} };
+    uint32_t pmuLast[3] = {};
+    if (g_pmu > 0 && g_pmu < 9) {
+        pmuSetup(1u | 2u | 4u | ((uint32_t)pmuEvents[g_pmu][0] << 20) | ((uint32_t)pmuEvents[g_pmu][1] << 12));
+        pmuRead(pmuLast);
+        logf("pmu: core 0, count 0 = %s, count 1 = %s\n", pmuNames[g_pmu][0], pmuNames[g_pmu][1]);
+    }
+    logf("memory: application region %lu KB, heap %lu KB, linear heap %lu KB (free %lu KB)\n", (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) >> 10),
+         (unsigned long)(envGetHeapSize() >> 10), (unsigned long)(envGetLinearHeapSize() >> 10), (unsigned long)(linearSpaceFree() >> 10));
+    if (g_pmu) {
+        // First-level page table entries (bits 1:0: 1 coarse = 4 KB/64 KB pages, 2 section; bit 18 with 2: 16 MB supersection)
+        int stackVar = 0;
+        void *heapPtr = malloc(64);
+        void *linPtr = linearAlloc(64);
+        const void *where[] = { (const void *)&main, (const void *)&g_pmu, (const void *)&stackVar, heapPtr, linPtr, (const void *)core,
+                                (const void *)&core->memory, (const void *)&core->interpreter[0] };
+        const char *names[] = { "code", "static data", "stack", "heap", "linear heap", "core", "core memory", "arm9 interpreter" };
+        for (int i = 0; i < 8; i++)
+            logf("l1 %s %p: %08lx\n", names[i], where[i], (unsigned long)pmuL1Desc(where[i]));
+        free(heapPtr);
+        linearFree(linPtr);
+    }
     threadCreate(watchdog, nullptr, 8192, 0x18, -2, true);
     while (aptMainLoop()) {
         g_beat++;
@@ -583,6 +616,14 @@ int main() {
                      Prof::ticks[P_2D] / tpm / nf, Prof::ticks[P_3D] / tpm / nf, Prof::ticks[P_SPU] / tpm / nf, Prof::ticks[P_GPU3DCMD] / tpm / nf,
                      (unsigned long long)Prof::counts[P_MAP9], (unsigned long long)Prof::counts[P_MAP7],
                      (unsigned long long)Prof::counts[P_VRAMCNT], (unsigned long long)Prof::counts[P_WRAMCNT]);
+            }
+            if (g_pmu > 0 && g_pmu < 9) {
+                uint32_t now3[3];
+                pmuRead(now3);
+                uint32_t dc = now3[0] - pmuLast[0], d0 = now3[1] - pmuLast[1], d1 = now3[2] - pmuLast[2];
+                logf("pmu per second: cycles %.1f M | %s %.2f M | %s %.2f M | per loop: %.2f M cycles, %.3f M and %.3f M\n", dc / 1e6, pmuNames[g_pmu][0], d0 / 1e6,
+                     pmuNames[g_pmu][1], d1 / 1e6, dc / 1e6 / frames, d0 / 1e6 / frames, d1 / 1e6 / frames);
+                memcpy(pmuLast, now3, sizeof(pmuLast));
             }
             if (Settings::renderer3D) {
                 Pica3DStats &ps = Pica3D::stats;
