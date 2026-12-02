@@ -149,6 +149,7 @@ bool SaveStates::readState(FILE *file) {
 
     // A speculative 3D frame (design 12c) was built from the state being replaced
     core->gpu3DRenderer.cancelSpec(SPEC_STATE_LOAD);
+    core->gpu3DRenderer.clearDeferred();   // design 12d Q2
 
     // Load the state of every component (trace: the file position after each one, for states moved between hosts)
     int step = 0;

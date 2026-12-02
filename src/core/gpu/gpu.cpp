@@ -641,6 +641,9 @@ void Gpu::scanline355() {
         if (core->gpu3DRenderer.backendPending.load())
             core->gpu3DRenderer.finishBackend();
 
+        // Design 12d Q2: a halt at VCOUNT 192 or later is speculated now, its pending frame being finished
+        core->gpu3DRenderer.speculate(true);
+
         // Start the 2D thread if enabled
         if (Settings::threaded2D && frames == 0 && !thread) {
             running.store(true);

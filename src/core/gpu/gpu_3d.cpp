@@ -460,6 +460,7 @@ void Gpu3D::swapBuffers() {
     processVertices();
     processCount = 0;
     computeWShifts(polygonsIn, polygonCountIn, verticesIn);
+    core->gpu3DRenderer.clearDeferred();   // design 12d Q2
 
     // Swap the vertex buffers
     SWAP(verticesOut, verticesIn);

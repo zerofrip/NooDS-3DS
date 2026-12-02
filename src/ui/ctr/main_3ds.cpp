@@ -602,11 +602,11 @@ int main() {
                 logf("pica3d gpu ms per frame: %.2f (%lu frames rendered at 215)\n", ps.gpuDrawFrames ? ps.gpuDrawMs / ps.gpuDrawFrames : 0.0,
                      (unsigned long)ps.gpuDrawFrames);
                 SpecCounters &sc = Gpu3DRenderer::spec;
-                logf("spec3d per second: speculated %lu committed %lu | cancelled lists %lu registers %lu vram %lu resolution %lu not rendered %lu state load %lu replaced %lu other %lu | paused %lu late %lu busy %lu after swap %lu\n",
+                logf("spec3d per second: speculated %lu committed %lu | cancelled lists %lu registers %lu vram %lu resolution %lu not rendered %lu state load %lu replaced %lu other %lu | paused %lu deferred %lu busy %lu after swap %lu\n",
                      (unsigned long)sc.speculated, (unsigned long)sc.committed, (unsigned long)sc.cancelled[SPEC_LISTS], (unsigned long)sc.cancelled[SPEC_REGISTERS],
                      (unsigned long)sc.cancelled[SPEC_VRAM], (unsigned long)sc.cancelled[SPEC_RESOLUTION], (unsigned long)sc.cancelled[SPEC_NOT_RENDERED],
                      (unsigned long)sc.cancelled[SPEC_STATE_LOAD], (unsigned long)sc.cancelled[SPEC_REPLACED], (unsigned long)sc.cancelled[SPEC_OTHER],
-                     (unsigned long)sc.paused, (unsigned long)sc.late, (unsigned long)sc.busy, (unsigned long)sc.afterSwap);
+                     (unsigned long)sc.paused, (unsigned long)sc.deferred, (unsigned long)sc.busy, (unsigned long)sc.afterSwap);
                 sc = SpecCounters();
                 logf("engine B lines skipped per loop: %.1f\n", Gpu2D::skippedLines / (double)frames);
                 Gpu2D::skippedLines = 0;

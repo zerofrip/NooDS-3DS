@@ -168,14 +168,24 @@ Render3DFrame Gpu3DRenderer::currentFrame() {
     return f;
 }
 
-void Gpu3DRenderer::speculate() {
-    // Speculative 3D submission (docs/PICA3D_M3_DESIGN.md 12c). P0: no frameskip, a backend with the speculation interface and
-    // finishFrame, no dump taken at render time (3, 4), option on; P1: only before scanline 160, so the PICA has time before 215
+void Gpu3DRenderer::speculate(bool deferred) {
+    if (deferred) {
+        // Design 12d Q2: a halt marked at VCOUNT 192 or later, at the start of the next frame (its pending frame was finished just
+        // before); the geometry engine is still halted (only the swap at 192 un-halts it)
+        if (!specDeferred) return;
+        specDeferred = false;
+        if (!core->gpu3D.shouldSwap()) return;
+    }
+    // Speculative 3D submission (docs/PICA3D_M3_DESIGN.md 12c, 12d). P0: no frameskip, a backend with the speculation interface and
+    // finishFrame, no dump taken at render time (3, 4), option on
     if (!Settings::spec3D || Settings::frameskip != 0 || !usesBackend() || !backend->finishFrame || !backend->speculate ||
         Settings::dump3DFull == 3 || Settings::dump3DFull == 4)
         return;
-    if (core->gpu.readVCount() >= 160) {
-        spec.late++;
+    if (!deferred && core->gpu.readVCount() >= 192) {
+        // 12d Q2: the frame of the coming 215 may be rendered or pending; the halt waits for line 0. Marking does not cancel an
+        // outstanding speculative frame (it is validated at the coming 215)
+        specDeferred = true;
+        spec.deferred++;
         return;
     }
     cancelSpec(SPEC_REPLACED);   // at most one speculative frame

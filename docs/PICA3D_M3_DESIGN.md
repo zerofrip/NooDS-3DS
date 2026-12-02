@@ -470,6 +470,32 @@ Verification:
   unchanged; SM64DS from boot off/on traces equal; the SM64DS and B2 state dumps unchanged; speed before/after for gx3dtests, SM64DS from boot
   and the transition state.
 
+Status of 12d (2026-12-02): implemented as designed. `Gpu3DRenderer::speculate(bool deferred)`: P1's limit is 192 (Q1); a halt at 192 or
+later sets `specDeferred` and counts `deferred` without touching an outstanding speculative frame (Q2); `speculate(true)` in
+`Gpu::scanline355` case 263 right after its `finishBackend`; the mark is cleared by that speculation, `swapBuffers` and state load. The
+counter `late` became `deferred`. spectests: c 13..c 19 as W2; the scene's quad edge now moves by more than a pixel every frame (with sub-pixel steps the
+early and late frames of a case could produce identical lists, so mutation (a) committed correctly instead of failing).
+- W1: traces equal off/on (back-off 0 and 1) for the six ROMs, three states and the transition state, 0 hash mismatches. Committed 3D
+  frames of 600: gx3dtests 592 (before: 0), textured cube 598 (0), NSMB from boot 314, SM64DS from boot 350 (1), transition state 274 (223).
+- W2 (PC, back-off 0, R1 at 101, R2 at 200, R3 at 301, LOADMID in the c 13 case at frame 417): traces equal; c 11 committed; c 13, c 14, c 15,
+  c 19 committed at 215 of frame k+1 after the early frame committed at 215 of frame k; c 16 "registers", c 17 "VRAM", c 18 "not rendered";
+  busy 0, replaced 0, deferred 98; R1 "lists", R2 "resolution", R3 committed, LOADMID "state load". Frameskip 1: no speculation, traces
+  equal; back-off on: paused 64, traces equal. No c 13..c 18 case missed line 200 (`lateMiss` 0: the ROM's message never appears).
+- W3: (a) c 13, c 15..c 18 "lists" and "replaced", c 14 busy, c 19 "not rendered"; (b) busy in c 13..c 18 and no commit of their deferred
+  frames. The eight 12c mutations are detected as before.
+- W4 (console): spectests off/on (state load at displayed frame 150): 303 frames equal including id3D and the image CRC, every cause
+  counted (committed 192, registers 70, VRAM 15, not rendered 15, state load 1, deferred 52); gx3dtests: 408 frames equal, 415 of 420
+  committed; SM64DS from boot: 271 frames equal; T1-T14 and the state dumps as before. Speed: gx3dtests 30.87 -> 38.21 loops/s, SM64DS from
+  boot 11.93 -> 12.25; the transition state unchanged (CPU-bound: dark part 9 s off and 8 s on, 6.07 and 5.85 loops/s).
+- One console run with the earlier spectests ROM showed one frame whose native top screen differed (id3D 0, a frame with BG0 3D switched
+  off at line 100). Cause: the threaded 2D renderer draws a line from its start, in parallel with the CPU, while the single-threaded path
+  draws it at H-blank; a register write at the start of a line (the test ROM's DISPCNT write) is seen or not depending on host timing,
+  which speculation changes. Confirmation: speculation off, threaded 2D against single-threaded 2D: 14 frames differ (the frames with such
+  writes); with `thread2d=0`, speculation off and three runs with it on: all frames equal; with threaded 2D, 9 runs off and 8 of 9 runs on
+  equal; the differing frame's top-screen CRC is exactly that of the same frame drawn single-threaded. This race of the threaded 2D
+  renderer exists without speculation; it is not part of 12c/12d. Console comparisons of spectests are therefore run with `thread2d=0`
+  (or the ROM's register writes would have to move into H-blank).
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
@@ -500,6 +526,9 @@ counters), revision 6 PASS (notes for the implementation: HIRESAT with a frame n
 destruction and GBA mode, one run with the back-off active).
 Section 12c implementation, Fable reviews: revision 1 FAIL (1: the frontend drew the last id3D again in a loop without a fetched frame,
 whose slot can hold the speculative image), revision 2 PASS.
+Section 12d (speculation for late SWAP_BUFFERS), Fable reviews: design revision 1 FAIL (1: the deferred test cases ran in frames without
+a swap at 192, so nothing was pending and the mutations could not fail), revision 2 PASS; implementation revision 1 PASS (notes applied:
+spectests comments, status figures, the threaded-2D attribution checked by the single-threaded CRC).
 
 ## 14. M3c addendum A: shadow polygons (2026-12-01)
 Reference semantics (the software renderer, `gpu_3d_renderer.cpp`, mask group tracking and the shadow pixel tests in `drawPolygon`):

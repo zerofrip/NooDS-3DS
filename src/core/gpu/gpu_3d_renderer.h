@@ -63,7 +63,7 @@ enum SpecCause { SPEC_LISTS, SPEC_REGISTERS, SPEC_VRAM, SPEC_RESOLUTION, SPEC_NO
 struct SpecCounters {
     uint32_t speculated = 0, committed = 0, cancelled[SPEC_CAUSES] = {}, paused = 0;
     uint32_t afterSwap = 0;                 // list-changing commands executed after SWAP_BUFFERS in its batch (V2)
-    uint32_t late = 0, busy = 0;            // halts without speculation: at VCOUNT 160 or later, a backend frame still pending
+    uint32_t deferred = 0, busy = 0;        // halts at VCOUNT 192 or later marked for line 0 (12d Q2); halts with a backend frame pending
 };
 
 class Gpu3DRenderer {
@@ -71,7 +71,9 @@ public:
     void setBackend(Render3DBackend *b) { backend = b; }
     bool usesBackend();
     static SpecCounters spec;
-    void speculate();                       // design 12c P1: called once per halt, at the end of the batch that executed SWAP_BUFFERS
+    void speculate(bool deferred = false);  // design 12c P1: once per halt, at the end of the batch that executed SWAP_BUFFERS;
+                                            // 12d Q2: deferred = true at the start of line 0 for a halt marked at VCOUNT 192 or later
+    void clearDeferred() { specDeferred = false; }
     void cancelSpec(int cause);             // no-op without a speculative frame
     bool specPending() { return specHandle != 0; }
     Render3DFrame currentFrame();           // the inputs a render at scanline 215 would read now
@@ -124,6 +126,7 @@ private:
     uint32_t specVramGen = 0;
     bool specHighRes = false;
     int specCancelRun = 0, specPause = 0;   // back-off (P6): consecutive cancels, swaps left without speculation
+    bool specDeferred = false;              // 12d Q2: a halt at VCOUNT 192 or later waits for line 0
     int validateSpec();                     // P3: -1 if the speculative frame equals the 215 inputs, else the cause
 
     uint32_t framebuffer[2][256 * 192 * 4] = {};
