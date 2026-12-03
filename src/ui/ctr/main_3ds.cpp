@@ -104,6 +104,7 @@ static void readOptions() {
         int v;
         if (sscanf(line, "jit=%d", &v) == 1) Settings::jit = v;
         else if (sscanf(line, "q=%d", &v) == 1) Settings::jitQuantum = v;
+        else if (sscanf(line, "jit7=%d", &v) == 1) Settings::jitArm7 = v;   // JIT design M1e: translate the ARM7 too
         else if (sscanf(line, "rtc=%d", &v) == 1) Settings::rtcFixed = v;
         else if (sscanf(line, "trace=%d", &v) == 1) g_trace = v;
         else if (sscanf(line, "input=%d", &v) == 1) g_input = v;
@@ -354,7 +355,7 @@ int main() {
         if (fileExists("sdmc:/noods/firmware.bin")) Settings::ndsFirmPath = "sdmc:/noods/firmware.bin";
     }
     logf("bios: %s\n", realBios ? "files" : "HLE");
-    logf("options: jit %d, quantum %d, trace %d, rtc %d, input %d\n", Settings::jit, Settings::jitQuantum, g_trace, Settings::rtcFixed, g_input);
+    logf("options: jit %d, quantum %d, jit7 %d, trace %d, rtc %d, input %d\n", Settings::jit, Settings::jitQuantum, Settings::jitArm7, g_trace, Settings::rtcFixed, g_input);
 
     Core *core = nullptr;
     try {
@@ -399,9 +400,14 @@ int main() {
     if (g_jitTest > 0) {
         // Design 3.1 opcode test on the ARM9 of the loaded core; the log holds the result
         uint64_t t = svcGetSystemTick();
+        int oldJit7 = Settings::jitArm7;
+        Settings::jitArm7 = 1;   // the ARM7 tests run the ARM7 translation whatever the option
         // Without mutation every case must match; each mutation of the translator must be detected (design 3.1)
         Jit::mutation = 0;
         int fails = Jit::selfTest(&core->interpreter[0], g_jitTest, 12345, g_log);
+        Interpreter *a7 = &core->interpreter[1];   // M1e W1: the ARM7, in main RAM and in ARM7 WRAM
+        fails += Jit::selfTest(a7, g_jitTest / 2, 2345, g_log);
+        fails += Jit::selfTest(a7, g_jitTest / 2, 3456, g_log, true);
         int caught = 0;
         // 1 condition flip, 2 shift-type flip, 3 (M2 C2) exit ignoring bit 0, 4 BLX writing R14 before reading Rm (opcode test);
         // 5 (M2 L2) link entry without the budget check, 6 (M2 L0) the regMask copy, 7 (M2 L5) no unlink in updateMap9 (loop test
@@ -411,11 +417,24 @@ int main() {
             caught += (m <= 4 ? Jit::selfTest(&core->interpreter[0], g_jitTest / 10, 777 + m, g_log)
                               : Jit::selfTestLoops(&core->interpreter[0], g_jitTest / 10, 777 + m, g_log)) > 0;
         }
+        // M1e: 10 ARM7 LDR PC with interworking, 11 no rotation of an ARM7 LDRH at an odd address (ARM7 opcode test); 12 the ARM7 uses
+        // the ARM9 maps (ARM7 WRAM variant); 13 no ARM7 unlink in updateMap7 (ARM7 loop test with the remap case)
+        for (int m = 10; m <= 13; m++) {
+            Jit::mutation = m;
+            int r = 0;
+            if (m <= 11) r = Jit::selfTest(a7, g_jitTest / 10, 777 + m, g_log);
+            else if (m == 12) r = Jit::selfTest(a7, g_jitTest / 10, 777 + m, g_log, true) + Jit::selfTestLoops(a7, g_jitTest / 10, 777 + m, g_log, true);
+            else r = Jit::selfTestLoops(a7, g_jitTest / 10, 777 + m, g_log);
+            caught += r > 0;
+        }
         Jit::mutation = 0;
-        fails += (caught != 7);
+        fails += (caught != 11);
         fails += Jit::selfTestLoops(&core->interpreter[0], g_jitTest / 10, 4242, g_log) != 0;
+        fails += Jit::selfTestLoops(a7, g_jitTest / 10, 4243, g_log) != 0;
+        fails += Jit::selfTestLoops(a7, g_jitTest / 10, 4244, g_log, true) != 0;
+        Settings::jitArm7 = oldJit7;
         Jit::selfBench(&core->interpreter[0], g_log, &Prof::now, Prof::ticksPerMs() / 1000.0);
-        logf("jit selftest result: %s (mutations detected %d of 7, %.1f s)\n", fails == 0 ? "PASS" : "FAIL", caught, (svcGetSystemTick() - t) / (double)SYSCLOCK_ARM11);
+        logf("jit selftest result: %s (mutations detected %d of 11, %.1f s)\n", fails == 0 ? "PASS" : "FAIL", caught, (svcGetSystemTick() - t) / (double)SYSCLOCK_ARM11);
         if (g_log) fflush(g_log);
         std::vector<std::string> lines = { std::string("JIT opcode test: ") + (fails == 0 ? "PASS" : "FAIL"), "See sdmc:/noods/log.txt", "Press START." };
         while (aptMainLoop() && !g_exitAfter) {
@@ -696,12 +715,12 @@ int main() {
                      (unsigned long)js.compiled, (unsigned long)js.replaced, (unsigned long)js.runs, (unsigned long)js.units, (unsigned long)js.noBudget,
                      (unsigned long)js.interp, (unsigned long)js.slowExits, (unsigned long)js.invalidated, (unsigned long)js.flushes, (unsigned long)js.failed,
                      (unsigned long)js.interpOnlyPages, (unsigned long)core->memory.jitUnprotects, (unsigned long)core->memory.jitProtCount);
-                logf("links per second: linked %lu chained entries %lu slot exits %lu unlink events %lu\n", (unsigned long)js.linked, (unsigned long)js.chained,
-                     (unsigned long)js.slotExits, (unsigned long)js.unlinks);
+                logf("links per second: linked %lu chained entries %lu slot exits %lu unlink events %lu | arm7 block entries %lu budget skips %lu\n", (unsigned long)js.linked, (unsigned long)js.chained,
+                     (unsigned long)js.slotExits, (unsigned long)js.unlinks, (unsigned long)js.runs7, (unsigned long)js.noBudget7);
                 logf("interpreted per second: negative-table hits %lu short blocks %lu | arm9 ARM %lu THUMB %lu | arm7 ARM %lu THUMB %lu\n", (unsigned long)js.negHits, (unsigned long)js.interpShort, (unsigned long)js.interpArm[0], (unsigned long)js.interpThumb[0],
                      (unsigned long)js.interpArm[1], (unsigned long)js.interpThumb[1]);
                 js.interpArm[0] = js.interpArm[1] = js.interpThumb[0] = js.interpThumb[1] = 0;
-                js.compiled = js.replaced = js.runs = js.steps = js.exits = js.units = js.noBudget = js.interp = js.negHits = js.interpShort = js.linked = js.chained = js.slotExits = js.unlinks = js.slowExits = js.invalidated = 0;
+                js.compiled = js.replaced = js.runs = js.steps = js.exits = js.units = js.noBudget = js.interp = js.negHits = js.interpShort = js.linked = js.chained = js.slotExits = js.unlinks = js.runs7 = js.noBudget7 = js.slowExits = js.invalidated = 0;
             }
             for (int pi = 0; pi < P_MAX; pi++) { Prof::ticks[pi] = 0; Prof::counts[pi] = 0; }
             logf("display ms per loop: overlay %.2f frame end %.2f\n", overlayTicks * msPerTick / frames, endTicks * msPerTick / frames);

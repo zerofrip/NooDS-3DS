@@ -143,6 +143,10 @@ bool Jit::init() {
     return ready;
 }
 
+// M1e E1: the maps of a CPU (the ARM9's TCM view, the ARM7's maps); mutation 12 gives the ARM7 the ARM9 maps
+uint8_t **Jit::rmapOf(Interpreter *cpu) { return (cpu->arm7 && Jit::mutation != 12) ? cpu->core->memory.readMap7 : cpu->core->memory.readMap9A; }
+uint8_t **Jit::wmapOf(Interpreter *cpu) { return (cpu->arm7 && Jit::mutation != 12) ? cpu->core->memory.writeMap7 : cpu->core->memory.writeMap9A; }
+
 bool Jit::native() {
 #ifdef __3DS__
     return true;
@@ -151,15 +155,18 @@ bool Jit::native() {
 #endif
 }
 
+void Jit::unlink(int c) {
+    // M1e E4: every linked slot of one CPU jumps to its block's exit again
+    if (!nLinks[c]) return;
+    for (int i = 0; i < nLinks[c]; i++) links[c][i].slot[0] = links[c][i].exitVal;
+    nLinks[c] = 0;
+    stats.unlinks++;
+}
+
 void Jit::unlinkAll() {
-    // M2 L5: every linked slot jumps to its block's exit again
-    bool any = false;
-    for (int c = 0; c < 2; c++) {
-        for (int i = 0; i < nLinks[c]; i++) links[c][i].slot[0] = links[c][i].exitVal;
-        any |= nLinks[c] > 0;
-        nLinks[c] = 0;
-    }
-    if (any) stats.unlinks++;
+    // M2 L5: every linked slot of both CPUs jumps to its block's exit again
+    unlink(0);
+    unlink(1);
 }
 
 void Jit::flushAll() {
@@ -195,9 +202,16 @@ bool Jit::endsBlock(uint32_t op) {
     }
 }
 
-int Jit::classify(uint32_t op, int &cost) {
+int Jit::classify(uint32_t op, int &cost, bool arm7) {
     uint32_t cond = op >> 28;
     if (cond == 0xF) return K_NONE;
+    if (arm7) {   // M1e E2: ARM9-only forms (BLX, CLZ, the DSP multiplies, LDRD/STRD) and the multiplies (data-dependent cost)
+        if ((op & 0x0FFFFFF0) == 0x012FFF30) return K_NONE;                                   // BLX Rm
+        if ((op & 0x0FFF0FF0) == 0x016F0F10) return K_NONE;                                   // CLZ
+        if ((op & 0x0F900090) == 0x01000080 || (op & 0x0F900FF0) == 0x01000050) return K_NONE; // DSP multiplies, QADD family
+        if ((op & 0x0E1000D0) == 0x000000D0) return K_NONE;                                   // LDRD, STRD
+        if ((op & 0x0FC000F0) == 0x00000090 || (op & 0x0F8000F0) == 0x00800090) return K_NONE; // MUL, MLA, long multiplies
+    }
     int regs[4], n = 0;   // registers the instruction uses
     int kind = K_NONE;
 
@@ -212,7 +226,7 @@ int Jit::classify(uint32_t op, int &cost) {
     }
     if ((op & 0x0FFF0FFF) == 0x010F0000) {            // M2 C3: MRS Rd, CPSR (Rd != R15)
         if (((op >> 12) & 0xF) == 15) return K_NONE;
-        cost = 2;
+        cost = arm7 ? 1 : 2;
         return K_PSR;
     }
     if ((op & 0x0FFFFFF0) == 0x0128F000) {            // M2 C3: MSR CPSR_f, Rm (Rm != R15)
@@ -265,7 +279,7 @@ int Jit::classify(uint32_t op, int &cost) {
         int rn = (op >> 16) & 0xF, rd = (op >> 12) & 0xF;
         if ((!pre || wb) && rd == rn) return K_NONE;     // the interpreter's order (writeback, then the load) is kept out
         kind = K_LSH;
-        cost = 1;
+        cost = arm7 ? (load ? 3 : 2) : 1;   // M1e: ARM7 loads 3, stores 2
         // M2 C1: a literal load (Rn = R15, pre-indexed immediate offset, no writeback, Rd != R15) reads a constant address
         bool literal = rn == 15 && load && pre && !wb && (op & BIT(22)) && rd != 15;
         if (!literal) regs[n++] = rn;
@@ -279,7 +293,7 @@ int Jit::classify(uint32_t op, int &cost) {
         if ((op & BIT(22)) || (pc && !(op & BIT(20))) || !list || rn == 15) return K_NONE;
         if ((op & BIT(21)) && (list & BIT(rn))) return K_NONE;     // writeback with Rn in the list: the interpreter's rules
         int m = __builtin_popcount(list);
-        cost = pc ? m + 4 : m + (m < 2);
+        cost = pc ? m + 4 : arm7 ? ((op & BIT(20)) ? m + 2 : m + 1) : m + (m < 2);   // M1e: ARM7 LDM m + 2, STM m + 1
         return K_LDM;
     }
     else if ((op & 0x0C000000) == 0x04000000) {       // LDR, STR, LDRB, STRB
@@ -289,8 +303,8 @@ int Jit::classify(uint32_t op, int &cost) {
         int rn = (op >> 16) & 0xF, rd = (op >> 12) & 0xF;
         if ((!pre || wb) && rd == rn) return K_NONE;
         kind = K_LS;
-        cost = 1;
         bool load = op & BIT(20), word = !(op & BIT(22));
+        cost = arm7 ? (load ? 3 : 2) : 1;   // M1e: ARM7 loads 3, stores 2
         // M2 C1: a literal load (Rn = R15, pre-indexed immediate offset, no writeback, Rd != R15) reads a constant address
         bool literal = rn == 15 && load && pre && !wb && !reg && rd != 15;
         // M2 C2: LDR (word) to R15 with Rn != R15: an indirect exit with ARM9 interworking, cost 5
@@ -342,7 +356,7 @@ bool Jit::exitsBlock(uint32_t op, int kind) {
     return false;
 }
 
-void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent) {
+void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent, bool arm7) {
     // Code for n translatable ARM9 instructions starting at guest address `addr`
     if (used + MAX_BLOCK_WORDS > std::min<uint32_t>(bufferLimit, BUFFER_BYTES) / 4) flushAll();
     Emitter e(buffer + used);
@@ -351,11 +365,11 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
     bool branchAtEnd = false;
     uint32_t alFrom[65] = {};   // alFrom[i]: prepaid cost of the unconditional instructions i..n-1 (refund of an exit before i)
     for (uint32_t i = 0; i < n; i++) {
-        int c = 0; classify(words[i], c);
+        int c = 0; classify(words[i], c, arm7);
         maxCost += c;
         if ((words[i] >> 28) == AL) alCost += c;
     }
-    for (int i = (int)n - 1; i >= 0; i--) { int c = 0; classify(words[i], c); alFrom[i] = alFrom[i + 1] + (((words[i] >> 28) == AL) ? c : 0); }
+    for (int i = (int)n - 1; i >= 0; i--) { int c = 0; classify(words[i], c, arm7); alFrom[i] = alFrom[i + 1] + (((words[i] >> 28) == AL) ? c : 0); }
     struct Slow { int label; uint32_t refund, addr; bool flagsInCtx; } slow[64]; int nSlow = 0;
 
     // M2 L1: two slots of three words at the block start (jump target, guest target, exit value), filled after finish()
@@ -394,7 +408,7 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
 
     for (uint32_t i = 0; i < n; i++) {
         uint32_t op = words[i], a = addr + 4 * i;
-        int cost = 0, kind = classify(op, cost);
+        int cost = 0, kind = classify(op, cost, arm7);
         uint32_t cond = op >> 28;
         if (cond != AL) emitCost(e, cond, cost);
 
@@ -475,9 +489,9 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
                 if (rn < 9) e.w(dp(opc, rn, rn, 4 * m, true));
                 else { e.w(ldrCtx(S3, rn * 4)); e.w(dp(opc, S3, S3, 4 * m, true)); e.w(strCtx(S3, rn * 4)); }
             }
-            if (isLdm && (list & BIT(15))) {   // M2 C2: exit to the loaded R15 with ARM9 interworking
+            if (isLdm && (list & BIT(15))) {   // M2 C2: exit to the loaded R15 with ARM9 interworking (M1e: none on the ARM7)
                 e.w(ldrCtx(S1, OFF_TMP));
-                emitIndirect(e, S1, L_COMMON, true);
+                emitIndirect(e, S1, L_COMMON, !arm7);
             }
             if (cond != AL) e.bind(skip);
             continue;
@@ -525,7 +539,7 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
         }
 
         if (kind == K_LS || kind == K_LSH) {
-            // Single load or store through the ARM9 map (2.4). A null page pointer (I/O, unmapped, protected for the JIT)
+            // Single load or store through the CPU's map (2.4). A null page pointer (I/O, unmapped, protected for the JIT)
             // leaves the block before the instruction with the flags restored; the interpreter executes it next.
             bool load = op & BIT(20), pre = op & BIT(24), up = op & BIT(23), wb = !pre || (op & BIT(21));
             int rn = (op >> 16) & 0xF, rd = (op >> 12) & 0xF, rm = op & 0xF;
@@ -592,6 +606,12 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
                 int dst = (rd >= 9) ? S3 : rd;
                 static const uint32_t ldOps[5] = { 0xE5900000, 0xE5D00000, 0xE1D000B0, 0xE1D000D0, 0xE1D000F0 };
                 e.w(ldOps[size] | (S2 << 16) | (dst << 12));
+                if (arm7 && (size == 2 || size == 4) && !(size == 2 && mutation == 11)) {
+                    // M1e E3: an ARM7 halfword load at an odd address: LDRH rotates by 8, LDRSH shifts the sign-extended value by 8
+                    e.w(dp(OPC_AND, S2, S1, 1, true));                                   // and s2, s1, #1
+                    e.w(dp(OPC_MOV, S2, 0, (3 << 7) | S2, false));                       // mov s2, s2, lsl #3
+                    e.w(dp(OPC_MOV, dst, 0, (S2 << 8) | ((size == 2 ? 3 : 2) << 5) | 0x10 | dst, false));   // ror / asr dst, s2
+                }
                 if (size == 0) {   // the interpreter rotates a misaligned word by 8 x (address & 3)
                     e.w(dp(OPC_AND, S2, S1, 3, true));
                     e.w(dp(OPC_MOV, S2, 0, (3 << 7) | S2, false));                   // mov s2, s2, lsl #3
@@ -610,9 +630,9 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
                 if (!pre) e.w(ldrCtx(S1, OFF_TMP));
                 if (rn >= 9) e.w(strCtx(S1, rn * 4)); else e.w(dp(OPC_MOV, rn, 0, S1, false));
             }
-            if (load && rd == 15) {   // M2 C2: exit to the loaded value with ARM9 interworking
+            if (load && rd == 15) {   // M2 C2: exit to the loaded value with ARM9 interworking (M1e: none on the ARM7; mutation 10: with)
                 e.w(ldrCtx(S1, OFF_FLAGTMP));
-                emitIndirect(e, S1, L_COMMON, true);
+                emitIndirect(e, S1, L_COMMON, !arm7 || mutation == 10);
             }
             if (cond != AL) e.bind(skip);
             continue;
@@ -794,7 +814,7 @@ Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr, bool force) {
     Memory &mem = cpu->core->memory;
     if (e->addr == addr && e->gen == generation) {
         // Valid while the address still maps the same backing page and the page was not written since translation
-        bool valid = !native() || (mem.readMap9A[addr >> 12] == e->page && (e->pageIndex < 0 || mem.jitVersion[e->pageIndex] == e->version));
+        bool valid = !native() || (rmapOf(cpu)[addr >> 12] == e->page && (e->pageIndex < 0 || mem.jitVersion[e->pageIndex] == e->version));
         if (valid && (!force || e->code)) return e;
         if (valid) e->gen = 0;   // M2 L4: a short block that becomes a link target is translated now
         else {
@@ -806,10 +826,10 @@ Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr, bool force) {
     if (native()) {
         // On a miss, an address whose first instruction is not translatable gets no table entry (such entries filled the
         // table in SM64DS and evicted real blocks: about 1300 recompiles per second)
-        uint8_t *page = mem.readMap9A[addr >> 12];
+        uint8_t *page = rmapOf(cpu)[addr >> 12];
         int c;
         if (cpu->core->dsiMode) return nullptr;   // protection covers NDS mode only (no DSi main RAM mirror, 16 MB RAM)
-        if (!page || !classify(U8TO32(page, addr & 0xFFC), c)) return nullptr;
+        if (!page || !classify(U8TO32(page, addr & 0xFFC), c, cpu->arm7)) return nullptr;
         int index = mem.jitPageIndex(page);
         if (index == -1 || (index >= 0 && interpOnly[index])) return nullptr;   // VRAM and other memories; mixed pages
     }
@@ -819,9 +839,9 @@ Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr, bool force) {
     if (native()) {
         // The longest run of translatable instructions (ending after a branch) within 64 and the page
         uint32_t limit = std::min<uint32_t>(64, (0x1000 - (addr & 0xFFF)) >> 2), n = 0, words[64], size = 0;
-        uint8_t *page = mem.readMap9A[addr >> 12];
+        uint8_t *page = rmapOf(cpu)[addr >> 12];
         while (page && n < limit) {
-            int cost, kind = classify(words[n] = U8TO32(page, (addr + 4 * n) & 0xFFC), cost);
+            int cost, kind = classify(words[n] = U8TO32(page, (addr + 4 * n) & 0xFFC), cost, cpu->arm7);
             if (kind == K_NONE) break;
             size += (kind == K_LS || kind == K_LSH) ? 48 : (kind == K_LDM || kind == K_LDRD) ? 70 : (kind == K_BX || kind == K_DPPC || kind == K_PSR) ? 20 : 10;   // upper bound of the host words (the literal pool must stay in reach)
             if (size > 640) break;
@@ -830,12 +850,12 @@ Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr, bool force) {
         }
         // Short blocks cost more as a call than interpreted, unless they loop on themselves
         uint32_t cost = 0;
-        for (uint32_t i = 0; i < n; i++) { int c; classify(words[i], c); cost += c; }
+        for (uint32_t i = 0; i < n; i++) { int c; classify(words[i], c, cpu->arm7); cost += c; }
         // Blocks ending in a branch back to or before their start are loop bodies or loop tails (a slice that ended inside
         // a loop resumes in its middle): translated whatever their length
         bool loopTail = n && (words[n - 1] & 0x0E000000) == 0x0A000000 && addr + 4 * (n - 1) + 8 + ((int32_t)(words[n - 1] << 8) >> 6) <= addr;
         if (n && (loopTail || force || cost >= (uint32_t)minCost)) {
-            translate(words, n, addr, e);
+            translate(words, n, addr, e, cpu->arm7);
             // Protect the backing page before the block can run (2.7); the block records the page and its version
             int index = mem.jitPageIndex(page);
             mem.jitProtect(index, page);
@@ -865,8 +885,8 @@ bool Jit::execute(Interpreter *cpu, Entry *e, uint32_t budget) {
     c.thumb = 0;
     c.budget = budget;
     c.slow = 0;
-    c.readMap = cpu->core->memory.readMap9A;
-    c.writeMap = cpu->core->memory.writeMap9A;
+    c.readMap = rmapOf(cpu);
+    c.writeMap = wmapOf(cpu);
     typedef void (*BlockFn)(JitCtx *);
     ((BlockFn)(void *)e->code)(&c);
     if (mutation == 6) { for (uint32_t m = e->regMask; m; m &= m - 1) { int i = __builtin_ctz(m); cpu->regs[i] = c.r[i]; } }
@@ -881,13 +901,13 @@ bool Jit::execute(Interpreter *cpu, Entry *e, uint32_t budget) {
     // fetch pointer for next + 4, both through the instruction read map); the general path handles unmapped pages and the
     // last word of a page
     uint32_t next = c.next & ~3u;
-    uint8_t *page = cpu->core->memory.readMap9A[next >> 12];
+    uint8_t *page = rmapOf(cpu)[next >> 12];
     if (c.thumb) {   // M2 C2: an indirect exit to THUMB code
         cpu->cpsr |= BIT(5);
         cpu->regs[15] = c.next;
         cpu->flushPipeline();
     }
-    else if (!cpu->arm7 && page && (next & 0xFFC) != 0xFFC) {
+    else if (page && (next & 0xFFC) != 0xFFC) {
         cpu->regs[15] = next + 4;
         cpu->pipeline[0] = U8TO32(page, next & 0xFFC);
         cpu->pcData = page + ((next + 4) & 0xFFC);
@@ -903,10 +923,10 @@ bool Jit::execute(Interpreter *cpu, Entry *e, uint32_t budget) {
 
 int Jit::run(Interpreter *cpu, uint32_t addr) {
     if (!init()) return RUN_STEP;
-    if (native() && cpu->arm7) return RUN_REST;   // ARM7 translation is M1e
+    if (native() && cpu->arm7 && !Settings::jitArm7) return RUN_REST;   // M1e: the ARM7 is translated only with jit7=1
     // M2 D1: a known untranslatable address with the same page and word needs no probe of the block table
     NegEntry &ng = neg[(addr >> 2) & 0xFFF];
-    uint8_t *page = native() ? cpu->core->memory.readMap9A[addr >> 12] : nullptr;
+    uint8_t *page = native() ? rmapOf(cpu)[addr >> 12] : nullptr;
     if (page && ng.addr == addr && ng.page == page && ng.word == U8TO32(page, addr & 0xFFC)) {
         stats.interp++;
         stats.negHits++;
@@ -931,8 +951,10 @@ int Jit::run(Interpreter *cpu, uint32_t addr) {
     // B(Q) stops after the instruction at which cycles reaches min(target, next task); with a budget of at least the
     // block's maximum cost it cannot stop before the block's last instruction
     uint32_t limit = std::min<uint32_t>(cpu->sliceTarget, cpu->core->events[0].cycles);
-    if (limit <= cpu->cycles || ((limit - cpu->cycles) >> cpu->sliceShift) < e->maxCost) { stats.noBudget++; return RUN_REST; }
+    if (limit <= cpu->cycles || ((limit - cpu->cycles) >> cpu->sliceShift) < e->maxCost) { stats.noBudget++; if (cpu->arm7) stats.noBudget7++; return RUN_REST; }
     stats.runs++;
+    runs++;
+    if (cpu->arm7) stats.runs7++;
     // A block that left before a load or store hands that instruction to the interpreter
     if (execute(cpu, e, (limit - cpu->cycles) >> cpu->sliceShift)) return RUN_UNTRANSLATABLE;
     // M2 L3: the chain left through an unlinked slot: link it to the block at its target
@@ -955,7 +977,7 @@ int Jit::run(Interpreter *cpu, uint32_t addr) {
     return RUN_DONE;
 }
 
-int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
+int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log, bool wram7) {
     // Design 3.1: per case a random translatable ARM9 instruction and random registers and flags; the interpreter
     // (Interpreter::jitStep on the instruction placed in the pipeline) against a translated one-instruction block
     // from the same state. Compared: r0-r15, CPSR, cost, both pipeline words.
@@ -969,10 +991,15 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
             default: return rnd();
         }
     };
-    const uint32_t A = 0x02100000;   // main RAM: the address of the tested instruction
+    // main RAM: the address of the tested instruction (M1e: the ARM7 WRAM variant uses 0x03808000 with WRAMCNT 0, where the ARM9
+    // maps shared WRAM, so a test that reads through the ARM9 maps sees other contents)
+    const uint32_t A = wram7 ? 0x03808000 : 0x02100000;
     int fails = 0, done = 0, skipped = 0, kinds[16] = {};
     Memory &mem = cpu->core->memory;
-    const uint32_t W = 0x02180800, WN = 0x1000;  // data window for loads and stores (two pages, own range)
+    const uint32_t W = wram7 ? 0x0380C800 : 0x02180800, WN = 0x1000;  // data window for loads and stores (two pages, own range)
+    uint8_t oldWram = mem.readWramCnt();
+    if (wram7) mem.writeWramCnt(0);
+    int inWindowSlow = 0;   // M1e W1: slow exits of in-window accesses (the ARM7 WRAM variant must have none)
     static uint8_t before[0x1000], afterI[0x1000];
     uint32_t saveRegs[16], saveCpsr = cpu->cpsr, saveCycles = cpu->cycles;
     for (int i = 0; i < 16; i++) saveRegs[i] = cpu->regs[i];
@@ -1060,7 +1087,7 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
                 break;
             }
         }
-        int cost, kind = classify(op, cost);
+        int cost, kind = classify(op, cost, cpu->arm7);
         if (!kind) { skipped++; continue; }
         if (log && (done % 500) == 0) { fprintf(log, "jit selftest progress: case %d op %08x mutation %d\n", done, (unsigned)op, mutation); fflush(log); }
 
@@ -1068,15 +1095,16 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         uint32_t regs[15];
         for (int i = 0; i < 15; i++) regs[i] = val();
         uint32_t flags = rnd() & 0xF0000000;
-        bool ls = kind == K_LS || kind == K_LSH || kind == K_LDM || kind == K_LDRD, protect = false;
+        bool ls = kind == K_LS || kind == K_LSH || kind == K_LDM || kind == K_LDRD, protect = false, inWindow = false;
         if (kind == K_BX) {   // targets: ARM and THUMB code in main RAM, ARM with bit 1 set
-            uint32_t t = 0x02104000 + 4 * (rnd() % 64);
+            uint32_t t = A + 0x4000 + 4 * (rnd() % 64);
             regs[op & 0xF] = t | ((rnd() % 3) == 0 ? 1 : (rnd() % 3) == 0 ? 2 : 0);
         }
         if (ls && ((op >> 16) & 0xF) == 15) {   // M2 C1: literal: the address is A + 8 +/- offset (up to 0x3FF), in main RAM
             // random words around A, read by both runs (loads without writeback: nothing to restore)
-            for (uint32_t k = A - 0x400; k < A + 0x408; k += 4) mem.write<uint32_t>(false, k, rnd());
-            for (uint32_t k = 0; k < WN; k++) before[k] = mem.read<uint8_t>(false, W + k);   // the window comparison below needs a current copy
+            for (uint32_t k = A - 0x400; k < A + 0x408; k += 4) mem.write<uint32_t>(cpu->arm7, k, rnd());
+            inWindow = true;
+            for (uint32_t k = 0; k < WN; k++) before[k] = mem.read<uint8_t>(cpu->arm7, W + k);   // the window comparison below needs a current copy
         }
         else if (ls) {
             int rn = (op >> 16) & 0xF, rm = op & 0xF;
@@ -1085,14 +1113,15 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
             // Mostly the data window; one in eight an unmapped address (the slow exit), one in eight next to the page end
             // (multiple transfers that cross a page); stores sometimes into a protected page
             uint32_t pick = rnd() % 8;
+            inWindow = pick >= 2;   // not the unmapped address, not the range next to the page end
             regs[rn] = pick == 0 ? 0x08000000 + (rnd() & 0xFF) : pick == 1 ? W + 0x800 - 4 * (rnd() % 12) : W + 0x400 + (rnd() % 0x200) - 0x100;
             if (regOff) regs[rm] = (rnd() % 129) - 64;
             bool store = (kind == K_LDRD) ? ((op >> 5) & 3) == 3 : !(op & BIT(20));
             protect = store && !(rnd() % 4);
-            for (uint32_t k = 0; k < WN; k += 4) mem.write<uint32_t>(false, W + k, rnd());
-            for (uint32_t k = 0; k < WN; k++) before[k] = mem.read<uint8_t>(false, W + k);
+            for (uint32_t k = 0; k < WN; k += 4) mem.write<uint32_t>(cpu->arm7, W + k, rnd());
+            for (uint32_t k = 0; k < WN; k++) before[k] = mem.read<uint8_t>(cpu->arm7, W + k);
         }
-        uint8_t *wpage = mem.readMap9A[(W + 0x400) >> 12];
+        uint8_t *wpage = rmapOf(cpu)[(W + 0x400) >> 12];
 
         // Interpreter
         for (int i = 0; i < 15; i++) cpu->regs[i] = regs[i];
@@ -1103,7 +1132,7 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         cpu->cycles = 0;
         if (protect) mem.jitProtect(mem.jitPageIndex(wpage), wpage);
         Interpreter::jitStep(cpu, 0);
-        if (ls) for (uint32_t k = 0; k < WN; k++) { afterI[k] = mem.read<uint8_t>(false, W + k); mem.write<uint8_t>(false, W + k, before[k]); }
+        if (ls) for (uint32_t k = 0; k < WN; k++) { afterI[k] = mem.read<uint8_t>(cpu->arm7, W + k); mem.write<uint8_t>(cpu->arm7, W + k, before[k]); }
         uint32_t iRegs[16], iCpsr = cpu->cpsr, iCost = cpu->cycles, iPipe[2] = { cpu->pipeline[0], cpu->pipeline[1] };
         for (int i = 0; i < 16; i++) iRegs[i] = cpu->regs[i];
 
@@ -1114,16 +1143,19 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         cpu->flushPipeline();
         cpu->cycles = 0;
         Entry ent;
-        translate(&op, 1, A, &ent);
+        translate(&op, 1, A, &ent, cpu->arm7);
         if (protect) mem.jitProtect(mem.jitPageIndex(wpage), wpage);
-        if (execute(cpu, &ent, 0)) { cpu->pipeline[0] = op; Interpreter::jitStep(cpu, 0); }   // the slow-exit path (the tested word is not in memory)
+        if (execute(cpu, &ent, 0)) {
+            if (inWindow && !protect) inWindowSlow++;
+            cpu->pipeline[0] = op; Interpreter::jitStep(cpu, 0);
+        }   // the slow-exit path (the tested word is not in memory)
         uint32_t jRegs[16], jCpsr = cpu->cpsr, jCost = cpu->cycles, jPipe[2] = { cpu->pipeline[0], cpu->pipeline[1] };
         for (int i = 0; i < 16; i++) jRegs[i] = cpu->regs[i];
 
         bool ok = iCpsr == jCpsr && iCost == jCost && iPipe[0] == jPipe[0] && iPipe[1] == jPipe[1];
         for (int i = 0; i < 16; i++) ok &= iRegs[i] == jRegs[i];
         int memDiff = -1;
-        if (ls) for (uint32_t k = 0; k < WN; k++) if (afterI[k] != mem.read<uint8_t>(false, W + k)) { memDiff = k; ok = false; break; }
+        if (ls) for (uint32_t k = 0; k < WN; k++) if (afterI[k] != mem.read<uint8_t>(cpu->arm7, W + k)) { memDiff = k; ok = false; break; }
         if (!ok) {
             if (fails < 12 && log) {
                 fprintf(log, "jit selftest mismatch: op %08x flags %08x | interp cpsr %08x cost %u | jit cpsr %08x cost %u\n", op, flags, iCpsr, iCost, jCpsr, jCost);
@@ -1144,18 +1176,24 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
     cpu->core->globalCycles = oldGlobal;
     cpu->regs[15] = saveRegs[15] - 4;
     cpu->flushPipeline();
-    if (log) fprintf(log, "jit selftest: %d cases (dp %d mul %d mull %d branch %d ls %d lsh %d ldm %d ldrd %d dsp %d bx %d dppc %d psr %d), %d skipped, %d mismatches, mutation %d\n",
-                     done, kinds[K_DP], kinds[K_MUL], kinds[K_MULL], kinds[K_B], kinds[K_LS], kinds[K_LSH], kinds[K_LDM], kinds[K_LDRD], kinds[K_DSP],
-                     kinds[K_BX], kinds[K_DPPC], kinds[K_PSR], skipped, fails, mutation);
+    if (wram7) mem.writeWramCnt(oldWram);
+    if (wram7 && inWindowSlow) fails += inWindowSlow;   // M1e W1: the variant must run translated
+    if (log) fprintf(log, "jit selftest: ARM%d%s %d cases (dp %d mul %d mull %d branch %d ls %d lsh %d ldm %d ldrd %d dsp %d bx %d dppc %d psr %d), %d skipped, in-window slow exits %d, %d mismatches, mutation %d\n",
+                     cpu->arm7 ? 7 : 9, wram7 ? " WRAM" : "", done, kinds[K_DP], kinds[K_MUL], kinds[K_MULL], kinds[K_B], kinds[K_LS], kinds[K_LSH], kinds[K_LDM], kinds[K_LDRD], kinds[K_DSP],
+                     kinds[K_BX], kinds[K_DPPC], kinds[K_PSR], skipped, inWindowSlow, fails, mutation);
+    if (log) fflush(log);
     return fails;
 }
 
-int Jit::selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
+int Jit::selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log, bool wram7) {
     if (!native() || !init()) { if (log) fprintf(log, "jit loop test: needs native code\n"); return -1; }
     uint32_t x = seed ? seed : 1;
     auto rnd = [&]() { x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x; };
-    const uint32_t A = 0x02100000;
+    const uint32_t A = wram7 ? 0x03808000 : 0x02100000;   // M1e: the ARM7 WRAM variant (WRAMCNT 0 meanwhile)
     int fails = 0, done = 0, oldJit = Settings::jit;
+    uint32_t runs0 = cpu->jit.runs;
+    uint8_t oldWramL = cpu->core->memory.readWramCnt();
+    if (wram7) cpu->core->memory.writeWramCnt(0);
     uint32_t saveRegs[16], saveCpsr = cpu->cpsr, saveCycles = cpu->cycles, oldGlobal = cpu->core->globalCycles;
     for (int i = 0; i < 16; i++) saveRegs[i] = cpu->regs[i];
     const uint32_t g = cpu->core->globalCycles;
@@ -1165,7 +1203,7 @@ int Jit::selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         uint32_t opc = rnd() & 0xF, s = (opc >= 8 && opc <= 11) ? 1 : (rnd() & 1);
         uint32_t body = 0xE0000000 | (opc << 21) | (s << 20) | ((1 + rnd() % 3) << 16) | ((1 + rnd() % 3) << 12) |
                         ((rnd() & 0xF80) | ((rnd() & 3) << 5) | (1 + rnd() % 3));
-        int c; if (!classify(body, c)) continue;
+        int c; if (!classify(body, c, cpu->arm7)) continue;
         const uint32_t code[4] = { body, 0xE2500001, 0x1AFFFFFC, 0xEAFFFFFE };
         // M2 V1: every other case a two-block loop with disjoint registers, linked through the slots: X = A: body on r1-r3,
         // b Y (Y below X: X is a loop tail and translated); Y = A - 0x100: body on r4-r6, subs r0, r0, #1, bne X, b . (Y is a
@@ -1176,34 +1214,35 @@ int Jit::selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         // shared WRAM holds add r5, r5, #1 in the half the ARM9 sees with WRAMCNT 1 and add r5, r5, #2 in the other half, then
         // subs r0, r0, #1, bne X, b . (a short block, linked from X). The slice runs with WRAMCNT 1, then WRAMCNT 2 (updateMap9 must
         // unlink X's slot) and runs again
-        bool remap = (done % 3) == 2;
-        const uint32_t W = 0x03F00000;   // a shared WRAM mirror away from the DTCM (a ROM may place the DTCM at 0x03000000)
+        bool remap = (done % 3) == 2 && !wram7;
+        // ARM9: a shared WRAM mirror away from the DTCM; M1e: the ARM7 sees the WRAMCNT halves at 0x03000000 (no DTCM)
+        const uint32_t W = cpu->arm7 ? 0x03000000 : 0x03F00000;   // a shared WRAM mirror away from the DTCM (a ROM may place the DTCM at 0x03000000)
         uint32_t body2 = 0xE0000000 | (opc << 21) | (s << 20) | ((4 + rnd() % 3) << 16) | ((4 + rnd() % 3) << 12) |
                          ((rnd() & 0xF80) | ((rnd() & 3) << 5) | (4 + rnd() % 3));
-        if (two && !classify(body2, c)) continue;
+        if (two && !classify(body2, c, cpu->arm7)) continue;
         const uint32_t Y = A - 0x100;
         Memory &mm = cpu->core->memory;
         uint8_t oldWram = mm.readWramCnt();
         if (remap) {
-            for (int i = 0; i < 15; i++) mm.write<uint32_t>(false, A + 4 * i, body);
-            mm.write<uint32_t>(false, A + 60, 0xEA000000 | (((W - (A + 60) - 8) >> 2) & 0xFFFFFF));                   // b W
+            for (int i = 0; i < 15; i++) mm.write<uint32_t>(cpu->arm7, A + 4 * i, body);
+            mm.write<uint32_t>(cpu->arm7, A + 60, 0xEA000000 | (((W - (A + 60) - 8) >> 2) & 0xFFFFFF));                   // b W
             for (int v = 1; v <= 2; v++) {
                 mm.writeWramCnt(v);
-                mm.write<uint32_t>(false, W, 0xE2855000 | v);                                                          // add r5, r5, #v
-                mm.write<uint32_t>(false, W + 4, 0xE2500001);                                                          // subs r0, r0, #1
-                mm.write<uint32_t>(false, W + 8, 0x1A000000 | (((A - (W + 8) - 8) >> 2) & 0xFFFFFF));                 // bne X
-                mm.write<uint32_t>(false, W + 12, 0xEAFFFFFE);                                                         // b .
+                mm.write<uint32_t>(cpu->arm7, W, 0xE2855000 | v);                                                          // add r5, r5, #v
+                mm.write<uint32_t>(cpu->arm7, W + 4, 0xE2500001);                                                          // subs r0, r0, #1
+                mm.write<uint32_t>(cpu->arm7, W + 8, 0x1A000000 | (((A - (W + 8) - 8) >> 2) & 0xFFFFFF));                 // bne X
+                mm.write<uint32_t>(cpu->arm7, W + 12, 0xEAFFFFFE);                                                         // b .
             }
         }
         else if (two) {
-            cpu->core->memory.write<uint32_t>(false, A, body);
-            cpu->core->memory.write<uint32_t>(false, A + 4, 0xEA000000 | (((Y - (A + 4) - 8) >> 2) & 0xFFFFFF));   // b Y
-            cpu->core->memory.write<uint32_t>(false, Y, body2);
-            cpu->core->memory.write<uint32_t>(false, Y + 4, 0xE2500001);                                            // subs r0, r0, #1
-            cpu->core->memory.write<uint32_t>(false, Y + 8, 0x1A000000 | (((A - (Y + 8) - 8) >> 2) & 0xFFFFFF));    // bne X
-            cpu->core->memory.write<uint32_t>(false, Y + 12, 0xEAFFFFFE);                                           // b .
+            cpu->core->memory.write<uint32_t>(cpu->arm7, A, body);
+            cpu->core->memory.write<uint32_t>(cpu->arm7, A + 4, 0xEA000000 | (((Y - (A + 4) - 8) >> 2) & 0xFFFFFF));   // b Y
+            cpu->core->memory.write<uint32_t>(cpu->arm7, Y, body2);
+            cpu->core->memory.write<uint32_t>(cpu->arm7, Y + 4, 0xE2500001);                                            // subs r0, r0, #1
+            cpu->core->memory.write<uint32_t>(cpu->arm7, Y + 8, 0x1A000000 | (((A - (Y + 8) - 8) >> 2) & 0xFFFFFF));    // bne X
+            cpu->core->memory.write<uint32_t>(cpu->arm7, Y + 12, 0xEAFFFFFE);                                           // b .
         }
-        else for (int i = 0; i < 4; i++) cpu->core->memory.write<uint32_t>(false, A + 4 * i, code[i]);
+        else for (int i = 0; i < 4; i++) cpu->core->memory.write<uint32_t>(cpu->arm7, A + 4 * i, code[i]);
         flushAll();   // the code at A changed (invalidation by writes is M1c)
         // the test rewrites its own code pages every case: keep them translatable (8 stale blocks would make them interpret-only)
         memset(cpu->jit.invalCount, 0, sizeof(cpu->jit.invalCount));
@@ -1224,7 +1263,7 @@ int Jit::selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
             cpu->core->globalCycles = g;
             Settings::jit = mode ? 2 : 1;
             if (remap) mm.writeWramCnt(1);
-            cpu->runSlice(g, g + budget, 0);
+            cpu->runSlice(g, g + budget, cpu->arm7 ? 1 : 0);
             if (remap) {   // the second part with the other code at W
                 mm.writeWramCnt(2);
                 // refetch the two prefetched words in both modes: a remap of the next two instruction words is the pipeline case that
@@ -1233,7 +1272,7 @@ int Jit::selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
                 cpu->flushPipeline();
                 uint32_t g2 = cpu->cycles;
                 cpu->core->globalCycles = g2;
-                cpu->runSlice(g2, g2 + budget, 0);
+                cpu->runSlice(g2, g2 + budget, cpu->arm7 ? 1 : 0);
                 mm.writeWramCnt(oldWram);
             }
             for (int i = 0; i < 16; i++) out[mode][i] = cpu->regs[i];
@@ -1258,7 +1297,10 @@ int Jit::selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
     cpu->core->globalCycles = oldGlobal;
     cpu->regs[15] = saveRegs[15] - 4;
     cpu->flushPipeline();
-    if (log) { fprintf(log, "jit loop test: %d cases, %d mismatches\n", done, fails); fflush(log); }
+    if (wram7) cpu->core->memory.writeWramCnt(oldWramL);
+    uint32_t entries = cpu->jit.runs - runs0;
+    if (wram7 && mutation == 0 && !entries) fails++;   // M1e W1: the ARM7 WRAM variant must enter blocks
+    if (log) { fprintf(log, "jit loop test: ARM%d%s %d cases, %d mismatches, block entries %u\n", cpu->arm7 ? 7 : 9, wram7 ? " WRAM" : "", done, fails, (unsigned)entries); fflush(log); }
     return fails;
 }
 

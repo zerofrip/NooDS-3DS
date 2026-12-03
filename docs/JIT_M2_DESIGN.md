@@ -297,6 +297,29 @@ set,
   which shows whether the 128-unit slice budget matters), interpreted ARM7 instructions and the share of interpreted ARM7
   multiplies.
 
+Status of M1e (FACT, 2026-12-03, console): implemented as designed (`jit.h/.cpp`: `classify` and `translate` with the ARM7's rules and
+costs, `Jit::rmapOf/wmapOf` for every map read, the ARM7 halfword rotation, LDR/LDM to R15 without interworking on the ARM7,
+`Jit::unlink(cpu)`, the ARM7 tests and mutations 10-13; `memory.cpp`: `updateMap9` unlinks the ARM9 list, `updateMap7` the ARM7 list;
+`main_3ds.cpp`: the ARM7 tests in the jittest, the ARM7 counters). Because the ARM7 translation measured slower in gameplay, it is
+switched by an option, `jit7=1` (`Settings::jitArm7`, default 0: `Jit::run` returns `RUN_REST` for the ARM7 as before M1e); the
+jittest switches it on for its ARM7 tests. W1 (`jittest=50000`, 268.8 s): ARM9 50,000 cases, ARM7 25,000 in main RAM and 25,000 in
+ARM7 WRAM, 0 mismatches and 0 in-window slow exits each; loop tests ARM9, ARM7 and ARM7 WRAM 5,000 cases each, 0 mismatches (block
+entries 19,120, 17,236, 11,045); mutations 1-13 except 8 and 9 (game runs) detected, 11 of 11 (10: 53, 11: 30, 12: 4,677 opcode and
+4,930 loop mismatches, 13: 1,357). W2 with `jit7=1` (the build before the option): the console trace of `jit=2` matches the PC trace
+of
+`jit=1` (Q = 256) by CPU state on every line for SM64DS from boot (600), NSMB from boot (600), `tools/banktests` (600),
+`tools/jittests` (338), the SM64DS state (320), Pokemon B2 (288), SM64DS from boot in the state set (348); the transition equal to
+the console `jit=1` trace of M2a on all 310 common lines. With the option (final build): the SM64DS state (317) and B2 (282) with
+`jit7=0`, SM64DS from boot (600) with `jit7=1`, all matched. W3 (seconds 10-38): with `jit7=1`, Q = 256, per second ARM7 block entries
+19,577, ARM7 budget skips 4,504, interpreted ARM7 instructions 167,486 (before: 366,200), slot exits 10,587, slow exits 9,664; the
+ARM7 multiplies are 1.24 % (SM64DS) and 1.54 % (B2) of the ARM7's ARM-state instructions (PC count). Speed in one session (final
+build): SM64DS state / transition dark core time: `jit=2` 14.61 loops/s / 91.3 ms, `jit=2 jit7=1` 14.14 / 93.8, `jit=2 q=4096` 15.04 /
+88.3, `jit=2 q=4096 jit7=1` 14.62 / 83.1 (an earlier session gave `jit=0` 16.30 / 98.1 and `jit=2 jit7=1` 13.59 / 112.7: sessions
+differ
+by several percent, so only figures of one session are compared). INFERENCE: the ARM7's translated code is dominated by short
+I/O loops (slow exits, budget skips at its 128-unit slice budget and returns to the dispatcher), so the ARM7 translation gains only
+with a long quantum in the transition and loses in gameplay; it stays off by default.
+
 ## 6. Later milestones (outline)
 - M2d Superblocks: a conditional branch does not end the block; its taken side is a side exit (a slot as in L1).
 - M2t Thumb translation (Pokemon B2: 50 % of ARM9 instructions).

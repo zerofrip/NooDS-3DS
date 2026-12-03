@@ -54,6 +54,7 @@ struct JitStats {
     uint32_t slotExits = 0;  // M2c: static exits that returned to the dispatcher (unlinked slots)
     uint32_t unlinks = 0;    // M2c: unlink-all events that found links
     uint32_t chained = 0;    // M2c: link entries taken (blocks entered without the dispatcher)
+    uint32_t runs7 = 0, noBudget7 = 0;   // M1e W3: ARM7 block entries and budget skips
     uint32_t failed = 0;     // 1 if the RWX buffer could not be set up (the JIT then stays off)
 };
 
@@ -82,6 +83,7 @@ public:
     static bool init();                       // sets up the code buffer once; false when no executable memory is available
     static void flushAll();                   // drops every block of both CPUs
     static void unlinkAll();                  // M2 L5: restores every linked slot of both CPUs to its exit
+    static void unlink(int cpu);              // M1e E4: the same for one CPU (0 ARM9, 1 ARM7)
     static uint32_t bufferLimit;              // M2 V2: bytes of the code buffer in use (jitbuf=, at most 8 MB)
     static bool native();                     // true when blocks are generated host code
 
@@ -93,19 +95,22 @@ public:
 
     // Opcode test of design 3.1: random translatable instructions and states, translated single-instruction block
     // against the interpreter. Returns the number of mismatches; writes a summary and the first mismatches to `log`.
-    static int selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log);
+    static int selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log, bool wram7 = false);   // M1e: wram7 = ARM7 WRAM variant
     // Loop test: a three-instruction self-loop in main RAM run by Interpreter::runSlice with Settings::jit 1 and 2 from the
     // same state and budget; compares registers, CPSR, cycles and R15
-    static int selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log);
+    static int selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log, bool wram7 = false);
     // Speed of the busyrom loop block on its own: raw units per second with a large budget, and the time of one
     // block entry and exit (one iteration per call); `ticksPerUs` converts the host timer
     static void selfBench(Interpreter *cpu, FILE *log, uint64_t (*now)(), double ticksPerUs);
 
-    // Classification shared by the translator and the tests: 0 = not translatable, else the kind; `cost` is the ARM9 cost
+    // Classification shared by the translator and the tests: 0 = not translatable, else the kind; `cost` is the CPU's cost
     // when executed (a failed condition costs 1)
     enum Kind { K_NONE = 0, K_DP, K_MUL, K_MULL, K_B, K_LS, K_LSH, K_LDM, K_LDRD, K_DSP, K_BX, K_DPPC, K_PSR };
     static bool exitsBlock(uint32_t op, int kind);   // M2 C2: an indirect exit (the block ends after it)
-    static int classify(uint32_t op, int &cost);
+    static uint8_t **rmapOf(Interpreter *cpu);   // M1e E1: the CPU's read map (the ARM9 TCM view or the ARM7 map)
+    static uint8_t **wmapOf(Interpreter *cpu);
+    uint32_t runs = 0;   // M1e W1: block entries of this CPU (counter)
+    static int classify(uint32_t op, int &cost, bool arm7 = false);   // M1e: the ARM7's rules and costs
 
 private:
     struct Entry { uint32_t addr = 0xFFFFFFFF; uint32_t gen = 0; uint32_t *code = nullptr; uint32_t *link = nullptr; uint32_t count = 0; uint32_t maxCost = 0; uint32_t regMask = 0;
@@ -115,7 +120,7 @@ private:
     Entry table[1 << TABLE_BITS];
     Entry *lookup(Interpreter *cpu, uint32_t addr, bool force = false);
     static void compileCalls(Interpreter *cpu, uint32_t addr, Entry *e);
-    static void translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *e);
+    static void translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *e, bool arm7 = false);
     static bool execute(Interpreter *cpu, Entry *e, uint32_t budget);   // true when the block left before a slow access
     uint8_t invalCount[4128] = {}, interpOnly[4128] = {};   // per protectable page (Memory::jitPageIndex)
     // M2 D1: addresses whose first instruction is untranslatable (or whose page is not translated), valid while the address maps

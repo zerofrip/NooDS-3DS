@@ -316,7 +316,7 @@ void Memory::mapPage9(uint64_t address, bool tcm) {
 
 void Memory::updateMap9(uint32_t start, uint32_t end, bool tcm) {
     PROF_COUNT(P_MAP9);
-    if (Jit::mutation != 7) Jit::unlinkAll();   // M2 L5: a linked target's page pointer may change (mutation 7: not)
+    if (Jit::mutation != 7) Jit::unlink(0);   // M2 L5 / M1e E4: an ARM9 linked target's page pointer may change (mutation 7: not)
     // Design 12g: the VRAM range by period (only the outer non-TCM call; a direct TCM call, as from Cp15::write, takes the loop)
     if (!tcm && start == 0x6000000 && end == 0x7000000 && Settings::fastVramMap) {
         fastVram9();
@@ -449,6 +449,7 @@ void Memory::mapPage7(uint64_t address) {
 
 void Memory::updateMap7(uint32_t start, uint32_t end) {
     PROF_COUNT(P_MAP7);
+    if (Jit::mutation != 13) Jit::unlink(1);   // M1e E4: an ARM7 linked target's page pointer may change (mutation 13: not)
     // Design 12g: the VRAM range by period outside GBA mode
     if (start == 0x6000000 && end == 0x7000000 && !core->gbaMode && Settings::fastVramMap) {
         fastVram7();

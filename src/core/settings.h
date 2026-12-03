@@ -61,6 +61,7 @@ public:
     static int dump3DStep, dump3DCount;   // with a step: dump frames first, first + step, ... (count of them), path + "_<frame>"     // 0: software 3D renderer; 1: frontend backend (PICA200 on the 3DS)
     static int jit;            // 0: original scheduler; 1: slice scheduler B(Q); 2: slice scheduler with JIT blocks J(Q)
     static int jitQuantum;     // slice length in global cycle units
+    static int jitArm7;        // JIT design M1e: translate the ARM7 too (0 by default: measured slower, see docs/JIT_M2_DESIGN.md 5)
     static int spec3D;         // 1: speculative 3D submission at SWAP_BUFFERS with a backend (design 12c)
     static int spec3DBackoff;  // 1: two consecutive speculation cancels pause speculation for 16 swaps (0: verification runs)
     static int fastVramMap;    // 1: the VRAM range of the memory maps updated by period (design 12g); 0: the page loops
