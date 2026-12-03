@@ -133,6 +133,7 @@ static void readOptions() {
         else if (sscanf(line, "exitafter=%d", &v) == 1) g_exitAfter = v;
         else if (sscanf(line, "mut=%d", &v) == 1) Jit::mutation = v;
         else if (sscanf(line, "mincost=%d", &v) == 1) Jit::minCost = v;
+        else if (sscanf(line, "jitbuf=%d", &v) == 1) Jit::bufferLimit = (uint32_t)std::min(std::max(v, 64), 8192) << 10;   // KB (M2 V2)
         else if (sscanf(line, "sliceprof=%d", &v) == 1) { Prof::sliceTimer = v; if (v) Prof::enabled = true; }
         else if (sscanf(line, "taskprof=%d", &v) == 1) { Prof::taskTimer = v; if (v) Prof::enabled = true; }
         else if (sscanf(line, "prof=%d", &v) == 1) Prof::enabled = v;   // the 2D/3D/SPU/GX times of the per-second log
@@ -402,15 +403,19 @@ int main() {
         Jit::mutation = 0;
         int fails = Jit::selfTest(&core->interpreter[0], g_jitTest, 12345, g_log);
         int caught = 0;
-        for (int m = 1; m <= 4; m++) {   // 1 condition flip, 2 shift-type flip, 3 (M2 C2) exit ignoring bit 0, 4 BLX writing R14 before reading Rm
+        // 1 condition flip, 2 shift-type flip, 3 (M2 C2) exit ignoring bit 0, 4 BLX writing R14 before reading Rm (opcode test);
+        // 5 (M2 L2) link entry without the budget check, 6 (M2 L0) the regMask copy, 7 (M2 L5) no unlink in updateMap9 (loop test
+        // with linked blocks and the WRAMCNT remap); 8 and 9 (no unlink on a version bump, in flushAll) are checked by game runs (V4)
+        for (int m = 1; m <= 7; m++) {
             Jit::mutation = m;
-            caught += Jit::selfTest(&core->interpreter[0], g_jitTest / 10, 777 + m, g_log) > 0;
+            caught += (m <= 4 ? Jit::selfTest(&core->interpreter[0], g_jitTest / 10, 777 + m, g_log)
+                              : Jit::selfTestLoops(&core->interpreter[0], g_jitTest / 10, 777 + m, g_log)) > 0;
         }
         Jit::mutation = 0;
-        fails += (caught != 4);
+        fails += (caught != 7);
         fails += Jit::selfTestLoops(&core->interpreter[0], g_jitTest / 10, 4242, g_log) != 0;
         Jit::selfBench(&core->interpreter[0], g_log, &Prof::now, Prof::ticksPerMs() / 1000.0);
-        logf("jit selftest result: %s (mutations detected %d of 4, %.1f s)\n", fails == 0 ? "PASS" : "FAIL", caught, (svcGetSystemTick() - t) / (double)SYSCLOCK_ARM11);
+        logf("jit selftest result: %s (mutations detected %d of 7, %.1f s)\n", fails == 0 ? "PASS" : "FAIL", caught, (svcGetSystemTick() - t) / (double)SYSCLOCK_ARM11);
         if (g_log) fflush(g_log);
         std::vector<std::string> lines = { std::string("JIT opcode test: ") + (fails == 0 ? "PASS" : "FAIL"), "See sdmc:/noods/log.txt", "Press START." };
         while (aptMainLoop() && !g_exitAfter) {
@@ -691,10 +696,12 @@ int main() {
                      (unsigned long)js.compiled, (unsigned long)js.replaced, (unsigned long)js.runs, (unsigned long)js.units, (unsigned long)js.noBudget,
                      (unsigned long)js.interp, (unsigned long)js.slowExits, (unsigned long)js.invalidated, (unsigned long)js.flushes, (unsigned long)js.failed,
                      (unsigned long)js.interpOnlyPages, (unsigned long)core->memory.jitUnprotects, (unsigned long)core->memory.jitProtCount);
+                logf("links per second: linked %lu chained entries %lu slot exits %lu unlink events %lu\n", (unsigned long)js.linked, (unsigned long)js.chained,
+                     (unsigned long)js.slotExits, (unsigned long)js.unlinks);
                 logf("interpreted per second: negative-table hits %lu short blocks %lu | arm9 ARM %lu THUMB %lu | arm7 ARM %lu THUMB %lu\n", (unsigned long)js.negHits, (unsigned long)js.interpShort, (unsigned long)js.interpArm[0], (unsigned long)js.interpThumb[0],
                      (unsigned long)js.interpArm[1], (unsigned long)js.interpThumb[1]);
                 js.interpArm[0] = js.interpArm[1] = js.interpThumb[0] = js.interpThumb[1] = 0;
-                js.compiled = js.replaced = js.runs = js.steps = js.exits = js.units = js.noBudget = js.interp = js.negHits = js.interpShort = js.slowExits = js.invalidated = 0;
+                js.compiled = js.replaced = js.runs = js.steps = js.exits = js.units = js.noBudget = js.interp = js.negHits = js.interpShort = js.linked = js.chained = js.slotExits = js.unlinks = js.slowExits = js.invalidated = 0;
             }
             for (int pi = 0; pi < P_MAX; pi++) { Prof::ticks[pi] = 0; Prof::counts[pi] = 0; }
             logf("display ms per loop: overlay %.2f frame end %.2f\n", overlayTicks * msPerTick / frames, endTicks * msPerTick / frames);

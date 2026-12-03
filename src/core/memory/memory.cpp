@@ -116,6 +116,7 @@ void Memory::loadState(FILE *file) {
     // JIT: the loaded memory replaces any translated code: drop the protection and invalidate every page (the maps are
     // rebuilt below without protection)
     for (int i = 0; i < JIT_PAGES; i++) { jitVersion[i]++; jitProt[i] = 0; }
+    Jit::unlinkAll();   // M2 L5: save-state load
     jitProtCount = 0;
 
     // Read DS state data from the file
@@ -315,6 +316,7 @@ void Memory::mapPage9(uint64_t address, bool tcm) {
 
 void Memory::updateMap9(uint32_t start, uint32_t end, bool tcm) {
     PROF_COUNT(P_MAP9);
+    if (Jit::mutation != 7) Jit::unlinkAll();   // M2 L5: a linked target's page pointer may change (mutation 7: not)
     // Design 12g: the VRAM range by period (only the outer non-TCM call; a direct TCM call, as from Cp15::write, takes the loop)
     if (!tcm && start == 0x6000000 && end == 0x7000000 && Settings::fastVramMap) {
         fastVram9();
@@ -2526,6 +2528,7 @@ void Memory::jitUnprotect(int index, uint8_t *page) {
     // Restore the entries whose read pointer is the page (read and write pointers are the same for these memories; ITCM
     // only where it is writable), and invalidate the page's blocks
     if (index < 0 || !jitProt[index]) return;
+    if (Jit::mutation != 8) Jit::unlinkAll();   // M2 L5: a linked target on this page becomes stale (mutation 8: not)
     jitProt[index] = 0;
     jitProtCount--;
     jitVersion[index]++;

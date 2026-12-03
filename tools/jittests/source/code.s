@@ -53,3 +53,68 @@ sm_mixed_loop:
     .global sm_mixed_counter
 sm_mixed_counter:
     .word   0
+
+@ M2 case (a): a linked jump into a block that main rewrites between calls. The target page comes first (lower address), so the
+@ jump in the loop page is a backward branch (a loop tail, always translated); the target block is short (translated as a link target)
+    .balign 4096
+    .global sm_link_b
+    .global sm_link_patch
+sm_link_b:
+sm_link_patch:
+    add     r0, r0, #1          @ rewritten by main between calls (never by this code)
+    add     r0, r0, r3
+    b       sm_link_back
+    .balign 4096
+    .global sm_link_a
+sm_link_a:                      @ r0 = value; this page is never written
+    mov     r12, #8
+sm_link_loop:
+    add     r3, r0, #3
+    add     r3, r3, r12
+    b       sm_link_b           @ linked to the block in the other page
+sm_link_back:
+    subs    r12, r12, #1
+    bne     sm_link_loop
+    bx      lr
+
+@ M2 case (c): a call loop through BX LR, and returns by LDR PC and LDM with PC to a THUMB target
+    .balign 4096
+    .global sm_calls
+sm_calls:                       @ r0 = value
+    push    {r4, lr}
+    mov     r4, #8
+sm_calls_loop:
+    bl      sm_leaf             @ returns with bx lr
+    adr     r1, sm_thumb_ret + 1
+    push    {r1}
+    ldr     pc, [sp], #4        @ LDR PC with a THUMB target (bit 0 set)
+    .thumb
+    .thumb_func
+sm_thumb_ret:
+    add     r0, #7
+    nop
+    bx      pc                  @ at a word-aligned address: back to ARM state at that address + 4
+    nop
+    .arm
+    .align  2
+sm_arm_again:
+    adr     r1, sm_thumb_ret2 + 1
+    push    {r1}
+    ldmfd   sp!, {pc}           @ LDM with PC, THUMB target
+    .thumb
+    .thumb_func
+sm_thumb_ret2:
+    add     r0, #9
+    nop
+    bx      pc                  @ at a word-aligned address: back to ARM state at that address + 4
+    nop
+    .arm
+    .align  2
+sm_arm_back:
+    subs    r4, r4, #1
+    bne     sm_calls_loop
+    pop     {r4, pc}
+sm_leaf:
+    add     r0, r0, r0, lsl #1
+    eor     r0, r0, #0x55
+    bx      lr

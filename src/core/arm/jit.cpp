@@ -34,6 +34,7 @@ JitStats Jit::stats;
 int Jit::mutation = 0;
 // CHOICE (measured on the console, 2026-11-30): a block call costs about 0.5 us, interpreting about 0.03 us per unit
 int Jit::minCost = 16;
+uint32_t Jit::bufferLimit = 8 << 20;
 
 namespace {
     const uint32_t BUFFER_BYTES = 8 << 20;    // CHOICE (design 2.8): 8 MB on the console
@@ -43,6 +44,11 @@ namespace {
     uint32_t generation = 1;                  // bumped by flushAll(); table entries of older generations are stale
     bool ready = false, tried = false;
     JitCtx ctx[2];                            // per CPU (index = arm7)
+    // M2 L5: linked slots (address and exit value) per CPU; a full list is unlinked as a whole
+    struct LinkRec { uint32_t *slot; uint32_t exitVal; };
+    const int MAX_LINKS = 16384;
+    LinkRec links[2][16384];
+    int nLinks[2] = {};
 
 #ifdef __3DS__
     // Luma3DS svc 0x94 (invalidate the entire instruction cache). Design 4, G1: needed once per buffer wrap and, because
@@ -55,7 +61,7 @@ namespace {
     // Host registers: r0-r8 guest r0-r8, r9/r12/lr scratch, r10 JitCtx*, r11 executed cost
     const int S1 = 9, S2 = 12, S3 = 14;
     const uint32_t OFF_FLAGS = 64, OFF_NEXT = 68, OFF_COST = 72, OFF_BUDGET = 76, OFF_TMP = 80, OFF_FLAGTMP = 84, OFF_SLOW = 88, OFF_RMAP = 92, OFF_WMAP = 96,
-                   OFF_THUMB = 100, OFF_CPSRLOW = 104;
+                   OFF_THUMB = 100, OFF_CPSRLOW = 104, OFF_LASTSLOT = 108, OFF_CHAINED = 112;
     uint32_t dp(uint32_t opc, int rd, int rn, uint32_t op2, bool imm) { return 0xE0000000 | (imm << 25) | (opc << 21) | (rn << 16) | (rd << 12) | op2; }
     const uint32_t OPC_AND = 0, OPC_SUB = 2, OPC_ADD = 4, OPC_MOV = 13, OPC_BIC = 14;
     const uint32_t AL = 0xE;
@@ -145,8 +151,21 @@ bool Jit::native() {
 #endif
 }
 
+void Jit::unlinkAll() {
+    // M2 L5: every linked slot jumps to its block's exit again
+    bool any = false;
+    for (int c = 0; c < 2; c++) {
+        for (int i = 0; i < nLinks[c]; i++) links[c][i].slot[0] = links[c][i].exitVal;
+        any |= nLinks[c] > 0;
+        nLinks[c] = 0;
+    }
+    if (any) stats.unlinks++;
+}
+
 void Jit::flushAll() {
-    // Blocks are never rewritten in place; after a flush the allocator restarts at the start of the buffer
+    // Blocks are never rewritten in place; after a flush the allocator restarts at the start of the buffer (M2 L5: the links
+    // are undone first, so no list entry points into reused space)
+    if (mutation != 9) unlinkAll();   // mutation 9 (V4): not
     generation++;
     used = 0;
     stats.flushes++;
@@ -325,9 +344,9 @@ bool Jit::exitsBlock(uint32_t op, int kind) {
 
 void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent) {
     // Code for n translatable ARM9 instructions starting at guest address `addr`
-    if (used + MAX_BLOCK_WORDS > BUFFER_BYTES / 4) flushAll();
+    if (used + MAX_BLOCK_WORDS > std::min<uint32_t>(bufferLimit, BUFFER_BYTES) / 4) flushAll();
     Emitter e(buffer + used);
-    enum { L_END = 0, L_TAKEN = 1, L_COMMON = 2, L_HEAD = 3, L_TEXIT = 4 };
+    enum { L_END = 0, L_TAKEN = 1, L_COMMON = 2, L_HEAD = 3, L_TEXIT = 4, L_RET = 5, L_LINK = 6, L_LFAIL = 7, L_ENTRY = 8 };
     uint32_t maxCost = 0, takenTarget = 0, alCost = 0;
     bool branchAtEnd = false;
     uint32_t alFrom[65] = {};   // alFrom[i]: prepaid cost of the unconditional instructions i..n-1 (refund of an exit before i)
@@ -339,6 +358,28 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
     for (int i = (int)n - 1; i >= 0; i--) { int c = 0; classify(words[i], c); alFrom[i] = alFrom[i + 1] + (((words[i] >> 28) == AL) ? c : 0); }
     struct Slow { int label; uint32_t refund, addr; bool flagsInCtx; } slow[64]; int nSlow = 0;
 
+    // M2 L1: two slots of three words at the block start (jump target, guest target, exit value), filled after finish()
+    uint32_t *slotBase = buffer + used;
+    for (int k = 0; k < 6; k++) e.w(0);
+
+    // M2 L2: link entry (a linked jump from another block of the chain: host r0-r8, r10 and r11 are live, the guest registers
+    // and flags are in JitCtx). The budget check equals the dispatcher's rule; the flags are reloaded after it
+    e.bind(L_LINK);
+    if (mutation != 5) {
+        e.w(ldrCtx(S2, OFF_BUDGET));
+        e.w(dp(OPC_SUB, S2, S2, 11, false));                                     // s2 = budget - units of the chain
+        e.ldrLit(AL, S3, maxCost);
+        e.w(0xE1500000 | (S2 << 16) | S3);                                       // cmp s2, s3
+        e.b(0x3, L_LFAIL);                                                       // blo: no budget for this block
+    }
+    e.w(ldrCtx(S2, OFF_CHAINED));
+    e.w(dp(OPC_ADD, S2, S2, 1, true));
+    e.w(strCtx(S2, OFF_CHAINED));
+    e.w(ldrCtx(S1, OFF_FLAGS));
+    e.w(MSR_CPSR_F_R9);
+    e.b(AL, L_HEAD);
+
+    e.bind(L_ENTRY);
     e.w(PUSH_R4_R11_LR);
     e.w(MOV_R10_R0);
     e.w(LDM_R10_R0_R8);
@@ -409,7 +450,7 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
             e.w(dp(OPC_MOV, S3, 0, (20 << 7) | (1 << 5) | S3, false));
             e.w(dp(OPC_BIC, S3, S3, 3, true));
             e.w(0xE3500000 | (S2 << 16));                                            // cmp s2, #0
-            slow[nSlow] = { 8 + nSlow, alFrom[i] + (cond != AL ? (uint32_t)cost : 0), a, true };
+            slow[nSlow] = { 12 + nSlow, alFrom[i] + (cond != AL ? (uint32_t)cost : 0), a, true };
             e.b(0x0, slow[nSlow].label);
             e.w(dp(OPC_ADD, S2, S2, S3, false));                                     // add s2, s2, s3: the first word
             if (m > 1) e.w(dp(OPC_ADD, S3, S3, 4 * (m - 1), true));
@@ -536,7 +577,7 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
             e.w(0xE7900000 | (S2 << 16) | (S2 << 12) | (2 << 7) | S3);             // ldr s2, [s2, s3, lsl #2]
             e.w(0xE10F0000 | (S3 << 12));                                            // mrs s3, cpsr
             e.w(0xE3500000 | (S2 << 16));                                            // cmp s2, #0
-            slow[nSlow] = { 8 + nSlow, alFrom[i] + (cond != AL ? (uint32_t)cost : 0), a, false };
+            slow[nSlow] = { 12 + nSlow, alFrom[i] + (cond != AL ? (uint32_t)cost : 0), a, false };
             e.b(0x0, slow[nSlow].label);                                             // beq slow_i
             nSlow++;
             e.w(0xE128F000 | S3);                                                    // msr cpsr_f, s3
@@ -628,10 +669,22 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
         }
     }
 
-    // Fall-through exit: the instruction after the last translated one
+    // M2 L1: a static exit stores the state, records its slot and jumps through it (to the return stub, or linked to a block)
+    auto slotExit = [&](int k, uint32_t target) {
+        e.ldrLit(AL, S1, target);
+        e.w(strCtx(S1, OFF_NEXT));
+        e.w(STM_R10_R0_R8);
+        e.w(MRS_R9_CPSR);
+        e.w(strCtx(S1, OFF_FLAGS));
+        e.w(strCtx(11, OFF_COST));
+        e.ldrLit(AL, S2, (uint32_t)(uintptr_t)(slotBase + 3 * k));
+        e.w(strCtx(S2, OFF_LASTSLOT));
+        e.w(0xE590F000 | (S2 << 16));                                            // ldr pc, [s2]
+    };
+
+    // Fall-through exit: the instruction after the last translated one (slot 0)
     e.bind(L_END);
-    e.ldrLit(AL, S1, addr + 4 * n);
-    e.b(AL, L_COMMON);
+    slotExit(0, addr + 4 * n);
     e.bind(L_TAKEN);
     if (branchAtEnd && takenTarget == addr) {
         // Self-loop: run the block again while the executed cost plus its maximum cost fits the budget (the dispatcher's
@@ -646,9 +699,12 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
         e.b(AL, L_HEAD);
         e.bind(L_TEXIT);
         e.w(MSR_CPSR_F_R9);
+        // M2 L1: the self-loop's budget failure takes the common exit (lastSlot = 0), not a slot: a slot to the block itself
+        // would be linked to its own link entry
+        e.ldrLit(AL, S1, addr);
+        e.b(AL, L_COMMON);
     }
-    e.ldrLit(AL, S1, branchAtEnd ? takenTarget : addr + 4 * n);
-    e.b(AL, L_COMMON);
+    slotExit(1, branchAtEnd ? takenTarget : addr + 4 * n);   // the taken branch (slot 1)
     // Exits before a load or store that needs the interpreter: flags back, refund of the prepaid costs, slow flag
     for (int k = 0; k < nSlow; k++) {
         e.bind(slow[k].label);
@@ -660,20 +716,34 @@ void Jit::translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *ent
         e.ldrLit(AL, S1, slow[k].addr);
         e.b(AL, L_COMMON);
     }
-    e.bind(L_COMMON);
+    e.bind(L_COMMON);   // indirect and slow exits (no slot: lastSlot = 0)
     e.w(strCtx(S1, OFF_NEXT));
     e.w(STM_R10_R0_R8);
     e.w(MRS_R9_CPSR);
     e.w(strCtx(S1, OFF_FLAGS));
     e.w(strCtx(11, OFF_COST));
+    e.w(0xE3A00000 | (S1 << 12));                                                // mov s1, #0
+    e.w(strCtx(S1, OFF_LASTSLOT));
+    e.bind(L_RET);      // the return stub of the slots (the state is stored)
+    e.w(POP_R4_R11_PC);
+    e.bind(L_LFAIL);    // link entry without budget: back to the dispatcher at this block (r0-r8 and the flags are stored)
+    e.ldrLit(AL, S1, addr);
+    e.w(strCtx(S1, OFF_NEXT));
+    e.w(0xE3A00000 | (S1 << 12));
+    e.w(strCtx(S1, OFF_LASTSLOT));
+    e.w(strCtx(11, OFF_COST));
     e.w(POP_R4_R11_PC);
     e.finish();
+    uint32_t ret = (uint32_t)(uintptr_t)(e.base + e.label[L_RET]);
+    slotBase[0] = ret; slotBase[1] = addr + 4 * n; slotBase[2] = ret;
+    slotBase[3] = ret; slotBase[4] = branchAtEnd ? takenTarget : addr + 4 * n; slotBase[5] = ret;
 
     uint32_t words_used = e.pos();
-    ent->code = buffer + used;
+    ent->code = buffer + used + e.label[L_ENTRY];
+    ent->link = buffer + used + e.label[L_LINK];
     used += words_used;
 #ifdef __3DS__
-    svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)ent->code, words_used * 4);
+    svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)(ent->code - e.label[L_ENTRY]), words_used * 4);   // from the block start: the slots and the link entry lie before ent->code
     invalidateIcache();
 #endif
     ent->count = n;
@@ -711,7 +781,7 @@ void Jit::compileCalls(Interpreter *cpu, uint32_t addr, Entry *ent) {
     stats.compiled++;
 }
 
-Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr) {
+Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr, bool force) {
     // Two-way set chosen by Fibonacci hashing of the word address
     uint32_t set = (((addr >> 2) * 2654435761u) >> (32 - (TABLE_BITS - 1))) << 1;
     Entry *e = &table[set];
@@ -724,10 +794,14 @@ Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr) {
     Memory &mem = cpu->core->memory;
     if (e->addr == addr && e->gen == generation) {
         // Valid while the address still maps the same backing page and the page was not written since translation
-        if (!native() || (mem.readMap9A[addr >> 12] == e->page && (e->pageIndex < 0 || mem.jitVersion[e->pageIndex] == e->version))) return e;
-        stats.invalidated++;
-        if (e->pageIndex >= 0 && ++invalCount[e->pageIndex] >= 8 && !interpOnly[e->pageIndex]) { interpOnly[e->pageIndex] = 1; stats.interpOnlyPages++; }   // code and data share the page
-        e->gen = 0;
+        bool valid = !native() || (mem.readMap9A[addr >> 12] == e->page && (e->pageIndex < 0 || mem.jitVersion[e->pageIndex] == e->version));
+        if (valid && (!force || e->code)) return e;
+        if (valid) e->gen = 0;   // M2 L4: a short block that becomes a link target is translated now
+        else {
+            stats.invalidated++;
+            if (e->pageIndex >= 0 && ++invalCount[e->pageIndex] >= 8 && !interpOnly[e->pageIndex]) { interpOnly[e->pageIndex] = 1; stats.interpOnlyPages++; }   // code and data share the page
+            e->gen = 0;
+        }
     }
     if (native()) {
         // On a miss, an address whose first instruction is not translatable gets no table entry (such entries filled the
@@ -760,7 +834,7 @@ Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr) {
         // Blocks ending in a branch back to or before their start are loop bodies or loop tails (a slice that ended inside
         // a loop resumes in its middle): translated whatever their length
         bool loopTail = n && (words[n - 1] & 0x0E000000) == 0x0A000000 && addr + 4 * (n - 1) + 8 + ((int32_t)(words[n - 1] << 8) >> 6) <= addr;
-        if (n && (loopTail || cost >= (uint32_t)minCost)) {
+        if (n && (loopTail || force || cost >= (uint32_t)minCost)) {
             translate(words, n, addr, e);
             // Protect the backing page before the block can run (2.7); the block records the page and its version
             int index = mem.jitPageIndex(page);
@@ -769,7 +843,7 @@ Jit::Entry *Jit::lookup(Interpreter *cpu, uint32_t addr) {
             e->pageIndex = index;
             e->version = index >= 0 ? mem.jitVersion[index] : 0;
         }
-        else { e->code = nullptr; e->count = 0; e->maxCost = 0; e->page = page; e->pageIndex = -1; }
+        else { e->code = nullptr; e->link = nullptr; e->count = 0; e->maxCost = 0; e->page = page; e->pageIndex = -1; }
     }
     else compileCalls(cpu, addr, e);
     (void)gen;
@@ -782,7 +856,10 @@ bool Jit::execute(Interpreter *cpu, Entry *e, uint32_t budget) {
     // Copy the guest state in, run the block, copy it out and refill the pipeline at the next instruction
     JitCtx &c = ctx[cpu->arm7];
     // Only the registers the block names are copied (the others keep their values on both sides)
-    for (uint32_t m = e->regMask; m; m &= m - 1) { int i = __builtin_ctz(m); c.r[i] = cpu->regs[i]; }
+    // M2 L0: all of r0-r14 (a linked block of the chain may name registers this block does not); mutation 6: the old regMask copy
+    if (mutation == 6) { for (uint32_t m = e->regMask; m; m &= m - 1) { int i = __builtin_ctz(m); c.r[i] = cpu->regs[i]; } }
+    else for (int i = 0; i < 15; i++) c.r[i] = cpu->regs[i];
+    c.lastSlot = 0;
     c.flags = cpu->cpsr & 0xF0000000;
     c.cpsrLow = cpu->cpsr & 0x0FFFFFFF;
     c.thumb = 0;
@@ -792,9 +869,12 @@ bool Jit::execute(Interpreter *cpu, Entry *e, uint32_t budget) {
     c.writeMap = cpu->core->memory.writeMap9A;
     typedef void (*BlockFn)(JitCtx *);
     ((BlockFn)(void *)e->code)(&c);
-    for (uint32_t m = e->regMask; m; m &= m - 1) { int i = __builtin_ctz(m); cpu->regs[i] = c.r[i]; }
+    if (mutation == 6) { for (uint32_t m = e->regMask; m; m &= m - 1) { int i = __builtin_ctz(m); cpu->regs[i] = c.r[i]; } }
+    else for (int i = 0; i < 15; i++) cpu->regs[i] = c.r[i];
     cpu->cpsr = (cpu->cpsr & 0x00FFFFFF) | (c.flags & 0xF0000000) | (c.cpsrLow & 0x0F000000);   // M2 C3: bits 27-24 from MSR
     cpu->cycles += c.cost << cpu->sliceShift;
+    stats.chained += c.chained;
+    c.chained = 0;
     stats.units += c.cost << cpu->sliceShift;
 
     // Pipeline refill at c.next, as flushPipeline() does (R15 = next + 4, pipeline[0] = word at next, pipeline[1] and the
@@ -854,7 +934,25 @@ int Jit::run(Interpreter *cpu, uint32_t addr) {
     if (limit <= cpu->cycles || ((limit - cpu->cycles) >> cpu->sliceShift) < e->maxCost) { stats.noBudget++; return RUN_REST; }
     stats.runs++;
     // A block that left before a load or store hands that instruction to the interpreter
-    return execute(cpu, e, (limit - cpu->cycles) >> cpu->sliceShift) ? RUN_UNTRANSLATABLE : RUN_DONE;
+    if (execute(cpu, e, (limit - cpu->cycles) >> cpu->sliceShift)) return RUN_UNTRANSLATABLE;
+    // M2 L3: the chain left through an unlinked slot: link it to the block at its target
+    JitCtx &c = ctx[cpu->arm7];
+    if (c.lastSlot) {
+        stats.slotExits++;
+        uint32_t *slot = (uint32_t *)(uintptr_t)c.lastSlot;
+        if (slot[0] == slot[2] && slot[1] == c.next) {
+            uint32_t gen = generation;
+            Entry *y = lookup(cpu, c.next, true);
+            if (generation == gen && y && y->code && y->count && y->link) {
+                int k = cpu->arm7;
+                if (nLinks[k] >= MAX_LINKS) unlinkAll();
+                links[k][nLinks[k]++] = { slot, slot[2] };
+                slot[0] = (uint32_t)(uintptr_t)y->link;
+                stats.linked++;
+            }
+        }
+    }
+    return RUN_DONE;
 }
 
 int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
@@ -964,6 +1062,7 @@ int Jit::selfTest(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
         }
         int cost, kind = classify(op, cost);
         if (!kind) { skipped++; continue; }
+        if (log && (done % 500) == 0) { fprintf(log, "jit selftest progress: case %d op %08x mutation %d\n", done, (unsigned)op, mutation); fflush(log); }
 
         // State
         uint32_t regs[15];
@@ -1068,12 +1167,53 @@ int Jit::selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
                         ((rnd() & 0xF80) | ((rnd() & 3) << 5) | (1 + rnd() % 3));
         int c; if (!classify(body, c)) continue;
         const uint32_t code[4] = { body, 0xE2500001, 0x1AFFFFFC, 0xEAFFFFFE };
-        for (int i = 0; i < 4; i++) cpu->core->memory.write<uint32_t>(false, A + 4 * i, code[i]);
+        // M2 V1: every other case a two-block loop with disjoint registers, linked through the slots: X = A: body on r1-r3,
+        // b Y (Y below X: X is a loop tail and translated); Y = A - 0x100: body on r4-r6, subs r0, r0, #1, bne X, b . (Y is a
+        // short block, translated as a link target)
+        bool two = (done % 3) == 1;
+        if (log && (done % 500) == 0) { fprintf(log, "jit loop test progress: case %d mutation %d\n", done, mutation); fflush(log); }
+        // M2 V2 (b): every third case a remap: X = A: 15 bodies on r1-r3 and b W (a translated block, cost 18); W = 0x03F00000 in
+        // shared WRAM holds add r5, r5, #1 in the half the ARM9 sees with WRAMCNT 1 and add r5, r5, #2 in the other half, then
+        // subs r0, r0, #1, bne X, b . (a short block, linked from X). The slice runs with WRAMCNT 1, then WRAMCNT 2 (updateMap9 must
+        // unlink X's slot) and runs again
+        bool remap = (done % 3) == 2;
+        const uint32_t W = 0x03F00000;   // a shared WRAM mirror away from the DTCM (a ROM may place the DTCM at 0x03000000)
+        uint32_t body2 = 0xE0000000 | (opc << 21) | (s << 20) | ((4 + rnd() % 3) << 16) | ((4 + rnd() % 3) << 12) |
+                         ((rnd() & 0xF80) | ((rnd() & 3) << 5) | (4 + rnd() % 3));
+        if (two && !classify(body2, c)) continue;
+        const uint32_t Y = A - 0x100;
+        Memory &mm = cpu->core->memory;
+        uint8_t oldWram = mm.readWramCnt();
+        if (remap) {
+            for (int i = 0; i < 15; i++) mm.write<uint32_t>(false, A + 4 * i, body);
+            mm.write<uint32_t>(false, A + 60, 0xEA000000 | (((W - (A + 60) - 8) >> 2) & 0xFFFFFF));                   // b W
+            for (int v = 1; v <= 2; v++) {
+                mm.writeWramCnt(v);
+                mm.write<uint32_t>(false, W, 0xE2855000 | v);                                                          // add r5, r5, #v
+                mm.write<uint32_t>(false, W + 4, 0xE2500001);                                                          // subs r0, r0, #1
+                mm.write<uint32_t>(false, W + 8, 0x1A000000 | (((A - (W + 8) - 8) >> 2) & 0xFFFFFF));                 // bne X
+                mm.write<uint32_t>(false, W + 12, 0xEAFFFFFE);                                                         // b .
+            }
+        }
+        else if (two) {
+            cpu->core->memory.write<uint32_t>(false, A, body);
+            cpu->core->memory.write<uint32_t>(false, A + 4, 0xEA000000 | (((Y - (A + 4) - 8) >> 2) & 0xFFFFFF));   // b Y
+            cpu->core->memory.write<uint32_t>(false, Y, body2);
+            cpu->core->memory.write<uint32_t>(false, Y + 4, 0xE2500001);                                            // subs r0, r0, #1
+            cpu->core->memory.write<uint32_t>(false, Y + 8, 0x1A000000 | (((A - (Y + 8) - 8) >> 2) & 0xFFFFFF));    // bne X
+            cpu->core->memory.write<uint32_t>(false, Y + 12, 0xEAFFFFFE);                                           // b .
+        }
+        else for (int i = 0; i < 4; i++) cpu->core->memory.write<uint32_t>(false, A + 4 * i, code[i]);
         flushAll();   // the code at A changed (invalidation by writes is M1c)
+        // the test rewrites its own code pages every case: keep them translatable (8 stale blocks would make them interpret-only)
+        memset(cpu->jit.invalCount, 0, sizeof(cpu->jit.invalCount));
+        memset(cpu->jit.interpOnly, 0, sizeof(cpu->jit.interpOnly));
 
         uint32_t regs[15]; for (int i = 0; i < 15; i++) regs[i] = rnd();
-        regs[0] = rnd() % 40;
+        regs[0] = 1 + rnd() % 40;   // at least one iteration (with r0 = 0 a chain without the budget check, mutation 5, would run 2^32 times)
         uint32_t flags = rnd() & 0xF0000000, budget = 1 + rnd() % 600;
+        // the remap case spans both parts (each iteration costs 23 units): at least 100 iterations, a first part long enough to link
+        if (remap) { regs[0] = 100 + rnd() % 40; budget = 30 + rnd() % 200; }
         uint32_t out[2][19];
         for (int mode = 0; mode < 2; mode++) {
             for (int i = 0; i < 15; i++) cpu->regs[i] = regs[i];
@@ -1083,7 +1223,19 @@ int Jit::selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
             cpu->cycles = g;
             cpu->core->globalCycles = g;
             Settings::jit = mode ? 2 : 1;
+            if (remap) mm.writeWramCnt(1);
             cpu->runSlice(g, g + budget, 0);
+            if (remap) {   // the second part with the other code at W
+                mm.writeWramCnt(2);
+                // refetch the two prefetched words in both modes: a remap of the next two instruction words is the pipeline case that
+                // M1 2.2 excludes (the interpreter would run the old words, a block the new ones)
+                cpu->regs[15] -= 4;
+                cpu->flushPipeline();
+                uint32_t g2 = cpu->cycles;
+                cpu->core->globalCycles = g2;
+                cpu->runSlice(g2, g2 + budget, 0);
+                mm.writeWramCnt(oldWram);
+            }
             for (int i = 0; i < 16; i++) out[mode][i] = cpu->regs[i];
             out[mode][16] = cpu->cpsr; out[mode][17] = cpu->cycles; out[mode][18] = cpu->pipeline[0];
         }
@@ -1106,7 +1258,7 @@ int Jit::selfTestLoops(Interpreter *cpu, int count, uint32_t seed, FILE *log) {
     cpu->core->globalCycles = oldGlobal;
     cpu->regs[15] = saveRegs[15] - 4;
     cpu->flushPipeline();
-    if (log) fprintf(log, "jit loop test: %d cases, %d mismatches\n", done, fails);
+    if (log) { fprintf(log, "jit loop test: %d cases, %d mismatches\n", done, fails); fflush(log); }
     return fails;
 }
 

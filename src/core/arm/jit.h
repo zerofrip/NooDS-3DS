@@ -50,6 +50,10 @@ struct JitStats {
     uint32_t invalidated = 0;// blocks found stale (their page was written or remapped)
     uint32_t exits = 0;      // call-block runs ended by the stop condition or a PC that left the straight line
     uint32_t flushes = 0;    // whole-cache flushes (code buffer full)
+    uint32_t linked = 0;     // M2c: slots linked
+    uint32_t slotExits = 0;  // M2c: static exits that returned to the dispatcher (unlinked slots)
+    uint32_t unlinks = 0;    // M2c: unlink-all events that found links
+    uint32_t chained = 0;    // M2c: link entries taken (blocks entered without the dispatcher)
     uint32_t failed = 0;     // 1 if the RWX buffer could not be set up (the JIT then stays off)
 };
 
@@ -66,6 +70,8 @@ struct JitCtx {
     uint8_t **readMap, **writeMap;   // the ARM9 maps (TCM view)
     uint32_t thumb;   // M2 C2: 1 when an indirect exit targets THUMB code (bit 0 of the target)
     uint32_t cpsrLow; // M2 C3: guest CPSR bits 27-0 (MRS reads them, MSR CPSR_f writes bits 27-24)
+    uint32_t lastSlot;// M2 L1: address of the slot of the static exit the block left through (0: another exit)
+    uint32_t chained; // M2 V3: link entries taken (counter)
 };
 
 class Jit {
@@ -75,6 +81,8 @@ public:
     static int mutation;                      // test only: 1 flips the condition of translated instructions, 2 flips the shift type
     static bool init();                       // sets up the code buffer once; false when no executable memory is available
     static void flushAll();                   // drops every block of both CPUs
+    static void unlinkAll();                  // M2 L5: restores every linked slot of both CPUs to its exit
+    static uint32_t bufferLimit;              // M2 V2: bytes of the code buffer in use (jitbuf=, at most 8 MB)
     static bool native();                     // true when blocks are generated host code
 
     // Runs the block at `addr` (the next ARM-state instruction of `cpu`), compiling it first if needed. Returns RUN_DONE
@@ -100,12 +108,12 @@ public:
     static int classify(uint32_t op, int &cost);
 
 private:
-    struct Entry { uint32_t addr = 0xFFFFFFFF; uint32_t gen = 0; uint32_t *code = nullptr; uint32_t count = 0; uint32_t maxCost = 0; uint32_t regMask = 0;
+    struct Entry { uint32_t addr = 0xFFFFFFFF; uint32_t gen = 0; uint32_t *code = nullptr; uint32_t *link = nullptr; uint32_t count = 0; uint32_t maxCost = 0; uint32_t regMask = 0;
                    uint8_t *page = nullptr; int pageIndex = -1; uint32_t version = 0; };
     static const int TABLE_BITS = 15;
     uint8_t lru[1 << (TABLE_BITS - 1)] = {};   // per set: 1 = way 0 was used last
     Entry table[1 << TABLE_BITS];
-    Entry *lookup(Interpreter *cpu, uint32_t addr);
+    Entry *lookup(Interpreter *cpu, uint32_t addr, bool force = false);
     static void compileCalls(Interpreter *cpu, uint32_t addr, Entry *e);
     static void translate(const uint32_t *words, uint32_t n, uint32_t addr, Entry *e);
     static bool execute(Interpreter *cpu, Entry *e, uint32_t budget);   // true when the block left before a slow access

@@ -1,4 +1,4 @@
-# NooDS-3DS: ARM9/ARM7 JIT, milestone M2 design (revision 2)
+# NooDS-3DS: ARM9/ARM7 JIT, milestone M2 design (revision 4)
 
 Status: proposal. Labels as in `JIT_M1_DESIGN.md`: FACT = read in this tree or measured; INFERENCE = derived, not measured; CHOICE = a
 parameter picked here. Scope: make `jit=2` faster than `jit=0` on the console while keeping J(Q) = B(Q) (M1 section 3.2). This
@@ -101,16 +101,19 @@ addresses; the translated fraction one by one (92 %) is not the limit.
 ### 3.3 M2c: linking
 - L0 Registers: with M2c `Jit::execute` copies r0-r14 into `JitCtx` and back for every block (15 words each way), so every block of a
   chain sees and leaves the current guest registers in `JitCtx` and the host r0-r8; `regMask` is no longer used for the copy.
-- L1 Slots: every exit with a static target (the taken branch of B/BL, the fall-through, the self-loop exit) ends, after the
-  epilogue's register and flag stores, in: store the slot's address into `JitCtx::lastSlot`, then `ldr pc, [pc, #off]` reading the
-  slot's first word. A slot is two words in the block's literal area: the jump target (initially the block's common exit, the return
-  to `execute`) and the guest target address. The words are only read by `ldr`, so writing them needs no instruction-cache
-  maintenance (M1 2.8). Indirect exits (C2), slow exits and the self-loop exit's budget failure take the common exit with
-  `lastSlot = 0`.
-- L2 Link entry: a second entry of every block, after the host `push`: it reloads `r11` (the units of the chain so far) from
-  `JitCtx::cost`, loads r0-r8 and the flags from `JitCtx`, and compares `JitCtx::budget - r11` with its maximum cost (bracketed when
-  the flags are live). When the budget does not suffice it stores `next` = its own address, `lastSlot = 0` and takes the common
-  exit, so the dispatcher interprets the rest as B(Q) does. A linked jump stores `r11` into `JitCtx::cost` before jumping.
+- L1 Slots: every exit with a static target (the taken branch of B/BL, the fall-through) ends, after the epilogue's register, flag
+  and cost stores, in: `ldr s2, =slot`, `str s2, [JitCtx::lastSlot]`, `ldr pc, [s2]`. A block has two slots of three words at its
+  start, before its code: the jump target (initially the block's return stub, `pop {r4-r11, pc}`), the guest target address and the
+  exit value (the return stub address, kept for the link conditions and the unlinking). The words are only read by `ldr`, so writing
+  them needs no instruction-cache maintenance (M1 2.8). Indirect exits (C2), slow exits, the self-loop budget failure (a slot to the
+  block itself would link to its own link entry) and the link-entry budget failure leave with `lastSlot = 0`.
+- L2 Link entry: a second entry of every block, after the slots and before the normal entry (which does the host `push`): a linked
+  jump arrives with the host r0-r8 (the guest r0-r8, also stored), r10 and r11 (the units of the chain so far, also stored in
+  `JitCtx::cost`) live. It compares `JitCtx::budget - r11` with its maximum cost; when the budget does not suffice it leaves through
+  its own exit (`next` = its own address, `lastSlot = 0`, `cost` = r11, `pop`), so the dispatcher interprets the rest as B(Q) does;
+  this exit does not store r0-r8 and the flags (the previous block stored them, and the compare has clobbered the host flags).
+  Otherwise it counts the entry (`JitCtx::chained`), reloads the guest flags from `JitCtx` and runs the block. Because the slots and
+  the link entry lie before the normal entry, the data cache is flushed from the block start.
 - L3 Linking protocol: `execute` zeroes `lastSlot`, `thumb` and `slow` before the call. After a block returns, `run` links the slot
   `lastSlot` to block Y when all hold: `lastSlot != 0`; `!slow`; `next` equals the slot's guest target; the slot's jump word still
   holds its exit value (not yet linked); Y is a valid translated block of the same CPU at `next`; the generation did not change
@@ -123,8 +126,8 @@ addresses; the translated fraction one by one (92 %) is not the limit.
 - L5 Unlinking: every event that can make a linked target invalid restores the jump word of every slot in both CPUs' link lists to
   its exit value and empties the lists before the next block runs: a page version bump (`jitUnprotect`, save-state load), a
   protection restore, any `updateMap9`, a flush. `flushAll` unlinks and empties the lists before it sets `used = 0`, so no list entry
-  can point into reused buffer space. Each list entry keeps the slot's address and its exit value (the slot itself holds only the
-  jump word and the guest target). The unlink on every `updateMap9` is coarse (VRAM-range updates cannot hold blocks); V3's linked
+  can point into reused buffer space. Each list entry keeps the slot's address and its exit value (also the slot's third word). The
+unlink on every `updateMap9` is coarse (VRAM-range updates cannot hold blocks); V3's linked
   share shows whether a range filter is needed later. Capacity: 16,384 slots per CPU (CHOICE); a link that would exceed it first
 unlinks everything
   and empties the list (blocks that are evicted from the table keep their code and slots, so the buffer, not the table, bounds the
@@ -138,21 +141,26 @@ unlinks everything
   `blx`, targets with bit 0 set and clear; C3 with operands that have bits 27-24 set. Loop test extended with a two-block loop whose
   blocks use disjoint registers (linked through L3) against `runSlice` with `jit=1`; C2 targets include one with bit 1 set and
   bit 0 clear. Mutations, each must fail V1: the condition flip
-  and the shift-type flip (as before); a C2 exit ignoring bit 0; `blx` writing R14 before reading Rm; a link entry without the budget
-  check; L0 reverted to the `regMask` copy.
+  and the shift-type flip (as before); a C2 exit ignoring bit 0; `blx` writing R14 before reading Rm; a link entry without the
+budget check; L0 reverted to the `regMask` copy; the remap case of V2 (b) also checks mutation 7 of V4.
 - V2 T-J: the console trace of `jit=2` equals the PC trace of `jit=1` at Q = 256 for 600 frames of SM64DS from boot, the SM64DS
   state, the transition state, NSMB, `tools/banktests` and `tools/jittests` extended by:
-  (a) a linking block in a page that is never written, jumping into a block in another page that a store rewrites three
-      instructions ahead of execution, both in a loop;
-  (b) a remap: a loop in main RAM calls code in shared WRAM at 0x03000000 and switches WRAMCNT between 1 and 2 (ARM9 sees the other
-      16 KB half, holding different code at the same address);
+  (a) a linking block in a page that is never written (a loop tail: the target page lies below it), jumping into a short block in
+      another page that `main` rewrites between calls;
   (c) a `bx lr` call loop and an `ldr pc` / `ldm {..., pc}` return with a Thumb target.
+  (b) is a case of the V1 loop test instead of the ROM (revision 3): the default ARM7 of the toolchain (calico `ds7_maine`) keeps
+  its code in shared WRAM (`.wram` at 0x037F8000, 39 KB), so a ROM cannot switch WRAMCNT. Every third loop-test case: X in main RAM
+  (15 bodies on r1-r3, then `b W`, a translated block) links into W in a shared WRAM mirror away from the DTCM (0x03F00000; a ROM
+  may place the DTCM at 0x03000000), which holds `add r5, r5, #1` in the half the ARM9 sees with WRAMCNT 1 and `add r5, r5, #2` in
+  the other, then `subs r0, r0, #1`, `bne X`, `b .`; the slice runs with WRAMCNT 1, then with WRAMCNT 2, each part with a budget of
+30-229 units (the first part runs X, cost 18, and links it to W; an iteration costs 23 units, so with at least 100 iterations both
+parts run inside the loop), against `jit=1`.
   And one run of SM64DS from boot, 600 frames, with a 256 KB code buffer (CHOICE; option `jitbuf=`) so the buffer wraps with live
   links; the run must log at least one flush.
 - V3 Speed on the console after each milestone: SM64DS state, transition, `sliceprof=1` counters including negative-table hits,
   compiles and table conflicts per second (not above today's 102 and 179 after M2a), and the linked share of static exits (M2c).
-- V4 Mutations of L5, each must fail V2: no unlink on a version bump (fails jittests (a)); no unlink on `updateMap9` (fails jittests
-  (b)); `flushAll` without unlink (fails the 256 KB buffer run).
+- V4 Mutations of L5, each must fail its check: 7, no unlink on `updateMap9` (the remap case of the V1 loop test); 8, no unlink on
+  a version bump (V2 jittests (a)); 9, `flushAll` without unlink (the 256 KB buffer run).
 
 Status of M2a (FACT, 2026-12-03, console): implemented as designed (`jit.h`, `jit.cpp`, `Interpreter::runSlice`, the counters in
 `main_3ds.cpp`). V2: the console trace of `jit=2` matches the PC trace of `jit=1` (Q = 256) by CPU state (CPU hashes and cycles of
@@ -192,6 +200,38 @@ translated units 499,057 -> 613,988, compiles 162 and conflicts 304 per second (
 loops/s, transition 117.9 -> 126.3 ms (q=4096: 116.7 ms); `jit=1` 16.11 loops/s, 102.8 ms. INFERENCE: the gain of the wider
 coverage is eaten by the round trips of the now shorter blocks; M2c links them.
 
+Status of M2c (FACT, 2026-12-03, console): implemented as designed in revision 4 (`jit.h`: `JitCtx::lastSlot`, `chained`,
+`Entry::link`,
+`Jit::unlinkAll`, `bufferLimit`, counters; `jit.cpp`: two slots of three words at each block start, the link entry with the budget
+check, `slotExit`, the common exit with `lastSlot = 0`, the self-loop budget failure through the common exit, linking in `run`,
+`lookup(force)` for short link targets, the unlink list and `unlinkAll` (before the buffer restarts in `flushAll`), L0 in
+`execute`; `memory.cpp`: unlink in `jitUnprotect`, the save-state load and `updateMap9`; the loop test with the two-block and the
+remap cases, mutations 5-9; `main_3ds.cpp`: `jitbuf=`, the jittest loop over mutations 1-7, the link counters; `tools/jittests`:
+cases (a) and (c)). Defects found on the way: the data cache was flushed from the normal entry, so the slots and the link entry of a
+new block could stay in the data cache while the instruction cache fetched older code at the reused address (a console crash in
+the mutation 6 loop test, not visible in Azahar, which has no caches; now flushed from the block start); the self-loop budget
+failure went through a slot that linked to the block itself (an endless chain under mutation 5; now the common exit, as L1 says);
+in the test, the remap case refetches the two prefetched words after the switch (the excluded pipeline case of M1 2.2), cases start
+with r0 >= 1, the test pages are kept translatable, and W lies at 0x03F00000 (with SM64DS loaded the DTCM covers 0x03000000).
+V1 (`jittest=50000`, 162.6 s): 50,000 cases with 0 mismatches; mutations 1-4: 950, 346, 140, 41 mismatches in 5,000 cases; loop
+test mutations 5, 6, 7: 2,086, 3,060, 1,623 mismatches in 5,000 cases; loop test without mutation: 5,000 cases, 0 mismatches; PASS,
+7 of 7. V2: the console trace of `jit=2` matches the PC trace of `jit=1` (Q = 256) by CPU state on every console line for SM64DS from
+boot (600 frames), NSMB from boot (600), `tools/banktests` (468), `tools/jittests` with cases (a) and (c) (330), the SM64DS state
+(309), Pokemon B2 (289), SM64DS from boot in the state set (359); the transition state against the console `jit=1` trace of M2a:
+equal on all 307 common lines; SM64DS from boot with `jitbuf=256`: 600 frames equal, 1,156 flushes. V4: mutation 7 fails the loop
+test (above); mutation 8 makes jittests diverge (1 of 600 lines matched); mutation 9 with `jitbuf=256` crashed the console (a linked
+slot into reused buffer space), so the run fails. V3 (speed, seconds 10-38): SM64DS state `jit=0` 16.09, `jit=1` 15.95, `jit=2`
+13.88 (q=4096: 14.38) loops/s; transition, dark core time `jit=0` 100.1, `jit=1` 108.3, `jit=2` 92.1 (q=4096: 91.0) ms per loop.
+Compiles and table conflicts per second (mean of seconds 10-38 of the same run): 115 and 177, so the compiles exceed the bound of
+102 that V3 names after M2a and the conflicts stay at its 179 (INFERENCE: short link targets are now translated, L4, and about 100
+new links per second come with recompiles of evicted blocks). `jit=2` on the SM64DS state per second: chained entries 75,382, slot
+exits 3,604 (95 % of the static exits linked), translated units
+1,135,176 (M2b: 613,988), block entries 31,877, short-block dispatches 50,464, negative-table hits 7,503, slow exits 6,176, ARM9
+instructions interpreted 429,663, ARM7 instructions interpreted 366,200 (the ARM7 is not translated). The M2c target (15 % faster
+than `jit=0` on the SM64DS state) is not met: `jit=2` is 14 % slower there and 8 % faster in the transition. INFERENCE for the next
+step: the ARM7 (all interpreted, about as many instructions as the interpreted ARM9 rest), the short blocks entered from the
+dispatcher (50,464 per second, interpreted under `minCost`) and the slow exits are the remaining losses.
+
 ## 5. Later milestones (outline)
 - M2d Superblocks: a conditional branch does not end the block; its taken side is a side exit (a slot as in L1).
 - M1e ARM7 translation (ARMv4T rules: no BLX, no interworking on LDR/LDM to R15; ARM7 maps; costs doubled).
@@ -202,3 +242,7 @@ Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (10: regi
 non-slot exits, flush between exit and link, MRS/MSR bits 27-24 and costs, BLX order and the LDR-to-PC forms, negative entries in
 the block table, the link-list bound, tests that could not fail, counter facts, short link targets), revision 2 PASS (notes applied:
 ARM targets with bit 1 set, the coarse `updateMap9` unlink, the flush assertion of the 256 KB run, the exit value kept in the list).
+Revision 4 (during M2c, after the implementation review): L1, L2 and L5 describe the slots and the link entry as implemented
+(three-word slots at the block start, the link entry before the normal entry with its own budget-failure exit). Revision 3 (during
+M2c): V2 (b) moved into the V1 loop test (the ROM cannot switch WRAMCNT under the default ARM7) and the mutations
+of V4 numbered; revision 3 PASS (notes applied: the part budgets, the V1 cross-reference).
