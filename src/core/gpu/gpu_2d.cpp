@@ -232,6 +232,9 @@ void Gpu2D::markChanged(bool ahead) {
     if ((int32_t)(stamp - lastChange) > 0) lastChange = stamp;
 }
 
+// Design 12m: the candidate set of GBA mode (every object)
+static const uint32_t allObjects[4] = { ~0u, ~0u, ~0u, ~0u };
+
 void Gpu2D::drawScanline(int line) {
     // Engine B with no input change since this line was last drawn (263 scanlines ago, or earlier): its framebuffer line is still
     // that drawing; only the affine reference points advance, as the BG functions below would advance them. Signed: a stamp made
@@ -246,6 +249,7 @@ void Gpu2D::drawScanline(int line) {
         return;
     }
     PROF_SCOPE(P_2D);
+    objSeen = false;
     // Clear layers with the backdrop (first palette index)
     uint32_t backdrop = U8TO16(palette, 0) & ~BIT(15);
     for (int i = 0; i < 256; i++) layers[0][i] = backdrop;
@@ -320,6 +324,8 @@ void Gpu2D::drawScanline(int line) {
     struct BlendTimer { uint64_t t; ~BlendTimer() { Prof::ticks[P_2D_BLEND] += Prof::now() - t; } } blendTimer = { pt2 };
     // Blend the layers to form the final image
     for (int mode = (bldCnt >> 6) & 0x3, i = 0; i < 256; i++) {
+        // Design 12m: an opaque 3D pixel (alpha 31) stays as it is unless a brightness mode applies
+        if (mode < 2 && (layers[0][i] & 0x4FC0000) == 0x4FC0000) continue;
         // Check if blending can/should be performed
         if (layers[0][i] & BIT(26)) { // 3D pixel
             if (bldCnt & BIT(8 + blendBits[1][i])) { // Below pixel is blendable
@@ -529,6 +535,17 @@ template <bool gbaMode> void Gpu2D::drawText(int bg, int line) {
         // In high-res 3D mode, skip every other pixel
         uint32_t *data = core->gpu3DRenderer.getLine(line);
         bool resShift = Settings::highRes3D;
+
+        // Design 12m: nothing drawn yet on this line (no object passed the line test, BG1-3 off, no windows): the second layer
+        // keeps the backdrop, so only the top layer changes
+        if (!objSeen && !(dispCnt & 0xEE00)) {
+            uint8_t prio = bgCnt[0] & 0x3;
+            for (int i = 0; i < 256; i++) {
+                uint32_t p = data[i << resShift];
+                if (p & 0xFC0000) { layers[0][i] = p; priorities[0][i] = prio; blendBits[0][i] = 0; }
+            }
+            return;
+        }
 
         // Draw a scanline of 3D pixels
         for (int i = 0; i < 256; i++)
@@ -868,8 +885,34 @@ void Gpu2D::drawLarge(int bg, int line) {
 }
 
 template <bool gbaMode> void Gpu2D::drawObjects(int line, bool window) {
-    // Loop through and draw the 128 sprites in OAM
-    for (int i = 0; i < 128; i++) {
+    // Design 12m: the candidate objects of the line (every object in GBA mode); the loop body still applies every test
+    const uint32_t *cand = allObjects;
+    if (!gbaMode && line < 192) {
+        if (!objValid || memcmp(objOam, oam, 0x400)) {
+            memcpy(objOam, oam, 0x400);
+            memset(objLines, 0, sizeof(objLines));
+            memset(objAny, 0, sizeof(objAny));
+            static const uint8_t heights[] = { 8, 16, 32, 64, 8, 8, 16, 32, 16, 32, 32, 64, 0, 0, 0, 0 };   // by shape and size
+            for (int i = 0; i < 128; i++) {
+                uint8_t byte = objOam[i * 8 + 1];   // from the copy: the sets always match what memcmp compares
+                if ((byte & 0x3) == 2) continue;
+                uint16_t a0 = U8TO16(objOam, i * 8 + 0), a1 = U8TO16(objOam, i * 8 + 2);
+                int height = heights[((a0 >> 12) & 0xC) | ((a1 >> 14) & 0x3)];
+                int height2 = height << ((a0 & 0x300) == 0x300);
+                int y = a0 & 0xFF; if (y >= 192) y -= 256;
+                // With vertical mosaic the line test uses line - line % m (m <= 16): the object can show up to 15 lines below its box
+                int y1 = y + height2 + ((a0 & BIT(12)) ? 15 : 0);
+                for (int l = std::max(y, 0); l < std::min(y1, 192); l++) { objLines[l][i >> 5] |= BIT(i & 31); objAny[l] = true; }
+            }
+            objValid = true;
+        }
+        if (!objAny[line]) return;
+        cand = objLines[line];
+    }
+    // Loop through and draw the candidate sprites in OAM order
+    for (int w = 0; w < 4; w++)
+    for (uint32_t bits = cand[w]; bits; bits &= bits - 1) {
+        int i = w * 32 + __builtin_ctz(bits);
         // Skip objects that are disabled or are/aren't window type
         uint8_t byte = oam[i * 8 + 1];
         uint8_t type = (byte >> 2) & 0x3;
@@ -903,6 +946,7 @@ template <bool gbaMode> void Gpu2D::drawObjects(int line, bool window) {
         int spriteY = ((object[0] & BIT(12)) ? (line - (line % (((mosaic >> 12) & 0xF) + 1))) : line) - y;
         if (spriteY < 0 || spriteY >= height2)
             continue;
+        objSeen = true;
 
         // Get the X coordinate and wrap it around if it exceeds the screen bounds
         int x = object[1] & 0x1FF;

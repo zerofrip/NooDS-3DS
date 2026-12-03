@@ -980,6 +980,90 @@ the three cache mutations abort the check build; X3 (console) 0 differing lines 
 mutations detected, SM64DS state 15.66 -> 16.46 loops/s, dark part of the transition 104.0 -> 101.3 ms core time per loop, cycles
 82.2 M -> 77.3 M, instructions 42.2 M -> 40.1 M, data-dependency stalls 23.5 M -> 20.3 M per loop.
 
+## 12m. Speed: 2D fast paths for objects and the 3D layer (2026-12-04, design revision 7)
+Problem: in the SM64DS gameplay state the emulation waits 4.45 ms per frame for the 2D thread (console, `jit=0`, 16.27 loops/s). The wait
+happens on lines 64..191, where both CPUs are halted, so the frame time there is the 2D thread's time per line. Engine A (engine B
+is skipped as unchanged, 12b) costs per frame: objects 1.97 ms, backgrounds 2.59 ms, blending and output 1.80 ms, the layer clear
+0.57 ms (console counters; each section includes its timer reads). Measured on the console (scratch counters): DISPCNT A = 0x08011108
+(mode 0, BG0 = 3D, OBJ on, no BG1-3, no windows), no object passes the line test on any line, and all 49152 pixels per frame are 3D
+pixels with alpha 31 (the 6-bit alpha field bits 18-23 = 63). BG0's time is mostly the conversion of the 3D frame on line 0 (pica3d `convert` 2.61 ms per frame), not changed
+here. So the objects cost is the scan of 128 OAM entries per line, and blending is the per-pixel rule chain for pixels that never
+blend.
+
+Reference behaviour that must not change: every pixel of both engines' framebuffers in every line, in every mode (DS and GBA),
+including the object window bits.
+
+Facts (`gpu_2d.cpp`): `drawObjects<gbaMode>(line, window)` loops over the 128 entries; it skips an entry whose attribute 0 bits 8-9 are
+2 (disabled) or whose type does not match `window`, then the line test `spriteY = (mosaic ? line - line % (V + 1) : line) - y`,
+`0 <= spriteY < height2` (y = bits 0-7, minus 256 when >= 192; height2 = the height, doubled for rotscale with double size, bits 8-9
+= 3; the mosaic V size is at most 15). Objects are drawn in OAM order and the first one drawn wins at equal priority. `drawScanline`
+(DS) clears both layers to the backdrop, priorities to 4 and blend bits to 5, draws the objects (window first), then the BGs from 3 to
+0 (BG0 is always drawn last; mode 6 has none), then blends. BG0 with 3D (`drawText`, `dispCnt` bit 3) puts every 3D pixel with alpha
+> 0 through `drawBgPixel`, which applies the windows and the two-layer priority rule. Blending: a 3D pixel whose second layer is a
+second target and whose alpha is 31 is not changed; one whose second layer is not a second target is not changed in modes 0 and 1.
+
+Design:
+- O1 Object candidates (DS mode): `Gpu2D` keeps a copy of its OAM (`objOam`) and per line a 128-bit set of the entries whose Y range
+  `[y, y + height2 + (mosaic ? 15 : 0))` contains the line (`objLines`, `objAny`), built from the copy (never from the live OAM, which
+  the emulation thread may write meanwhile: the sets always match what the compare checks) for entries that are not disabled.
+  `drawObjects` builds them on its first call (`objValid` false: the zero-initialised copy may equal a zero OAM) and on every later
+  call compares the OAM with the copy (1 KB `memcmp`) and rebuilds when it differs, so any OAM write,
+  also mid-frame, a state load or a reset, is seen before the line is drawn. It returns when the line has no candidate, else runs the
+  unchanged loop body for the candidates in ascending OAM order. The range is a superset of the lines where the line test can pass
+  (with mosaic, `line - line % m` lies in `[line - 15, line]`), and the body still applies every test, so the drawn pixels are the
+  same. GBA mode loops over all 128 entries as before.
+- O2 BG0 3D copy: when no object passed the line test on this line (`objSeen`, set by the body after the line test, also for window
+  objects; reset at the start of `drawScanline`), BG1-3 and all windows are off (`dispCnt & 0xEE00` = 0), every pixel of both layers
+  still holds the clear values; `drawBgPixel` would then move the backdrop to the second layer (no change) and store the pixel, BG0's
+  priority and blend bit 0 in the top layer. O2 does exactly these three stores per pixel with alpha > 0. The OBJ-window bit 15 belongs
+  to the condition although a window object sets `objSeen` on its own lines: `drawBgPixel` reads bit 24 of the framebuffer line, which
+  on a line without objects still holds the previous output there (display mode 0 fills it with 0xFF, bit 24 included).
+- O3 Blend skip: in blend modes 0 and 1 a pixel of the top layer with bit 26 (3D) and alpha 31 (`& 0x4FC0000 == 0x4FC0000`) is left as
+  it is, before the rule chain (which leaves it unchanged in both modes, see the facts).
+
+Verification:
+- X1 PC traces (screen CRCs and CPU state per frame) equal to the 3ds-port head (51c42b7) for the nine runs of `traces.sh` (six ROMs from
+  boot, three game states, 600 frames), `skiptests`, `spectests` and the new `tools/objtests` (600 frames).
+- `tools/objtests` (engine A, 3D on BG0 at priority 1 with an opaque and a translucent quad, 28 sprites; five more 3D quads over the backdrop with polygon alpha 30, 29, 27, 23 and 15, 6-bit fields 61, 59, 55, 47 and 31,
+  each clearing one of alpha bits 19..23): before the cycle three
+  frames with the OAM all zero and sprites on (the sets must be built although the OAM equals the initial zero copy); two overlapping
+  priority-0 sprites in OAM word 0 and two overlapping across words 0 and 2 (entries 2 and 64), a priority-2 sprite under the translucent quad, a sprite at Y 240 (wraps to lines 0..15), a rotscale
+  sprite with double size, an 8x8 sprite at Y 153 with vertical mosaic 16 (its row 7 on lines 160..175: needs the full widening of
+  15), a 32x8, an 8x32 and a 64x64 sprite (the last on lines 176..191); the sprites use OAM entries in all four 32-entry words (0-2,
+  33, 40-43, 64, 70, 71, 100-102, 110, 127; 10..21 in phase 13), an 8x8 sprite at Y 191 (the highest Y that does not wrap), a
+  rotscale sprite without double size (entry 43). 14 phases of 30 frames: BG1 on, BG2 on, BG3 on, window 0 and window 1 (each alone) without BG0
+  inside, brightness increase and decrease on BG0, the base scene (phase 0), all twelve shape/size combinations alone and fully on
+  the screen (phase 13, entries 10..21), alpha blending of sprites, an OAM write at line 100 to entry 127 that moves it below
+  that line, only the wrapping sprite and a double-size 64x64 rotscale sprite at Y 192 (wraps to -64, drawn on lines 0..31), OBJ off, and an OBJ-window phase (only a type-2 sprite, WINOUT's OBJ-window byte without BG0,
+  display mode 0 on even frames).
+- X2 Mutations, each must change the objtests trace against the head: A no mosaic widening; A14 widening 14; B height instead of
+  height2; C no wrap of Y >= 192; C2 the wrap at Y >= 193; C3 the wrap at Y >= 191; D the OAM compared on line 0 only; D2 only its first 256 bytes compared; E candidates in descending
+  order; E2 the words in descending order (bits ascending); V without `objValid`; W1 only the first word of the sets; N the heights table holding the widths; P the range cut at line 191; F O2 without
+  `objSeen`; G9/G10/G11 O2 without BG1/BG2/BG3's bit; H13/H14/H15 O2 without window 0/window 1/OBJ window's bit; I O3 also in mode 2;
+  T0..T11 one entry of the heights table reduced by 8 (each); I3 O3 in every mode but 2; I4 O3 without the alpha test (bit 26 only); I5 O3 for alpha fields >= 60; I6/I7/I8/I9 O3's mask without bit 23/20/21/22; Q O2 without the alpha > 0 test; J bits 8-9 & 2 taken as disabled (drops double size); J2 bits 8-9 = 1 taken as disabled (drops plain rotscale); L O2 storing blend bit 5.
+  Equivalent (no output change, not tests): a missing `objSeen` reset (only disables O2 on later lines); O2 without the priority
+  store (nothing reads priorities after BG0).
+  Same-line race (threaded 2D, the class accepted in 12b): O2 reads DISPCNT when BG0 is drawn; a DISPCNT write that clears a BG1-3 or
+  window bit while the 2D thread draws that line can let O2 draw BG0 over a BG drawn earlier on the line (one line, next frame
+  correct). The same holds for an OAM write between the compare and the loop body (one line with old candidates and new attributes).
+  Not mutation-tested: the `!gbaMode` guard (no GBA ROM with sprites among the traced runs; GBA mode keeps all 128 entries by code); O3's mask without bit 18
+  (field 62, the only value that separates it, needs fog or anti-aliasing); O2's `data[i << resShift]` index (differs only with
+  `highRes3D` on).
+- X3 Console: traces of the head and the 12m build equal line by line (screens and CPU state) for the SM64DS state, the transition
+  state and objtests (`jit=0`, 50 s); speed and the 2D wait, two rounds.
+
+Prototype (scratch, revision 1 logic with file-scope state and the first objtests): X1 the nine runs and objtests equal; X2 eleven
+mutations changed 60..539 of 600 frames;
+console SM64DS state 16.27 -> 16.75 loops/s, wait 4.45 -> 2.69 ms, objects 1.97 -> 0.90 ms, BG 2.59 -> 1.67 ms, blend 1.80 ->
+1.34 ms per frame (timer reads included); the transition state 14.8-15.2 -> 15.6 loops/s.
+
+Status of 12m (2026-12-04): implemented as designed (`gpu_2d.h`, `gpu_2d.cpp`, `tools/objtests`). On this source: X1 the twelve runs
+equal to the head (51c42b7); X2 all 45 mutations change the objtests trace (3..536 of 600 frames; V only the three zero-OAM frames; T3, T4, T6, T7, T8, T10, T11 the 30 frames of phase 13). X3 (console, this source and ROM): 0
+differing lines between the head and the 12m build (SM64DS state 343, transition 327, objtests 417 lines, screens and CPU state);
+speed with this source's code (two rounds each): SM64DS state 16.26 / 16.29 -> 16.65 / 16.65 loops/s, 2D wait 4.45 / 4.46 -> 2.63 ms,
+objects 1.97 -> 0.83 ms, BG 2.59 -> 1.66 / 1.67 ms, blending and output 1.80 -> 1.31 ms per frame; transition state 15.24 / 15.23 ->
+15.23 / 15.21 loops/s (no change: its CPUs are busy on most lines, so the 2D thread is rarely the critical path).
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
@@ -1034,6 +1118,12 @@ stopped at the first entry), revision 3 PASS; implementation revision 1 PASS.
 Section 12j (run loop), Fable reviews: design revision 1 FAIL (3: the check did not see a cache that was too low, four of six erase
 refreshes untested, the readers incomplete; revision 2 sets the cache before each inner loop instead), revision 2 PASS;
 implementation revision 1 PASS.
+Section 12m (2D fast paths), Fable reviews of design and implementation together: revision 1 FAIL (5: the sets built from the live
+OAM instead of the copy, sprites only in OAM word 0, the mosaic widening not pinned, no OBJ window, untested shape heights), revision 2
+FAIL (3: a stale phase count, the order between words, `objValid`), revision 3 FAIL (3: six heights-table entries, the O1 text on
+`objValid`, the revision number), revision 4 FAIL (2: the phase count text, the wrap threshold from above), revision 5 FAIL (3: the
+wrap threshold from below, O3's alpha test from 31 to 62, the entry list), revision 6 FAIL (2: O3's mask bits 20-22, plain rotscale),
+revision 7 PASS (note applied: the bit-18 reason).
 
 ## 14. M3c addendum A: shadow polygons (2026-12-01)
 Reference semantics (the software renderer, `gpu_3d_renderer.cpp`, mask group tracking and the shadow pixel tests in `drawPolygon`):

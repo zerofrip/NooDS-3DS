@@ -85,6 +85,15 @@ private:
     int8_t priorities[2][256] = {};
     int8_t blendBits[2][256] = {};
 
+    // Design 12m: per line a bit per object whose Y range (widened by 15 lines for vertical mosaic) contains the line, built from the
+    // copy of the OAM in objOam (built on the first call, objValid, and again whenever the OAM differs from the copy); objSeen: an
+    // object passed the line test on the current line
+    uint8_t objOam[0x400] = {};
+    uint32_t objLines[192][4] = {};
+    bool objAny[192] = {};
+    bool objValid = false;
+    bool objSeen = false;
+
     int internalX[2] = {};
     int internalY[2] = {};
     bool winHFlip[2] = {};
