@@ -1,9 +1,9 @@
-# NooDS-3DS: ARM9/ARM7 JIT, milestone M2 design (revision 4)
+# NooDS-3DS: ARM9/ARM7 JIT, milestone M2 design (revision 7)
 
 Status: proposal. Labels as in `JIT_M1_DESIGN.md`: FACT = read in this tree or measured; INFERENCE = derived, not measured; CHOICE = a
-parameter picked here. Scope: make `jit=2` faster than `jit=0` on the console while keeping J(Q) = B(Q) (M1 section 3.2). This
-revision designs M2a-M2c in detail; M2d (superblocks), M1e (ARM7) and M2t (Thumb) are outlined in section 5 and get their own
-revisions. Revision 2 answers the first review (section 6).
+parameter picked here. Scope: make `jit=2` faster than `jit=0` on the console while keeping J(Q) = B(Q) (M1 section 3.2). Sections 3
+and 4 design and verify M2a-M2c, section 5 M1e (ARM7 translation); M2d (superblocks) and M2t (Thumb) are outlined in section 6;
+section 7 is the review log.
 
 ## 1. Facts
 
@@ -125,7 +125,8 @@ addresses; the translated fraction one by one (92 %) is not the limit.
   of static exits that are linked.
 - L5 Unlinking: every event that can make a linked target invalid restores the jump word of every slot in both CPUs' link lists to
   its exit value and empties the lists before the next block runs: a page version bump (`jitUnprotect`, save-state load), a
-  protection restore, any `updateMap9`, a flush. `flushAll` unlinks and empties the lists before it sets `used = 0`, so no list entry
+  protection restore, any `updateMap9` (since M1e: the ARM9 links; `updateMap7` the ARM7 links), a flush. `flushAll` unlinks and
+empties the lists before it sets `used = 0`, so no list entry
   can point into reused buffer space. Each list entry keeps the slot's address and its exit value (also the slot's third word). The
 unlink on every `updateMap9` is coarse (VRAM-range updates cannot hold blocks); V3's linked
   share shows whether a range filter is needed later. Capacity: 16,384 slots per CPU (CHOICE); a link that would exceed it first
@@ -232,17 +233,84 @@ than `jit=0` on the SM64DS state) is not met: `jit=2` is 14 % slower there and 8
 step: the ARM7 (all interpreted, about as many instructions as the interpreted ARM9 rest), the short blocks entered from the
 dispatcher (50,464 per second, interpreted under `minCost`) and the slow exits are the remaining losses.
 
-## 5. Later milestones (outline)
+## 5. M1e: ARM7 translation (revision 7)
+
+Facts (FACT, 2026-12-03):
+- After M2c the console's SM64DS state runs `jit=2` at 13.88 loops/s against 16.09 for `jit=0`; per second the ARM9 slice takes 288
+  ms and the ARM7 slice 95 ms, and the ARM7 executes all its 366,200 instructions in the interpreter (`Jit::run` returns `RUN_REST`
+  for the ARM7).
+- Dynamic mix (PC bench, `jit=0`, 300 frames, `Jit::classify` with the ARM9 rules): SM64DS state, ARM7 7.86 M instructions in ARM
+  state, 1.9 % untranslatable (MSR 1.15, data processing reading R15 0.25, writing R15 0.21, LDM/STM with `^` 0.10, MRS 0.09);
+  Pokemon B2, ARM7 6.46 M, 1.4 % (MSR 0.88). Thumb on the ARM7 below 0.2 %.
+- The interpreter's ARM7 differences in the translated classes (`interpreter_alu.cpp`, `interpreter_transfer.cpp`,
+  `interpreter_branch.cpp`): loads cost `(arm7 << 1) + 1` = 3, stores `arm7 + 1` = 2, LDM `m + 2` (with R15 `m + 4`), STM `m + 1`,
+  MRS `2 - arm7` = 1; the multiplies cost by the magnitude of Rs on the ARM7 (m = its significant bytes): MUL `m + 1`, MLA `m + 2`,
+  UMULL and SMULL `m + 2`, UMLAL and SMLAL `m + 3`; LDRH at an odd address rotates the value by 8 (`(v << 24) | (v >> 8)`), LDRSH at
+an
+  odd address returns the sign-extended high byte (`(int16_t)v >> 8`); LDR and LDM to R15 do not interwork
+  (`cpsr |= (value & !arm7) << 5`), BX does; BLX, CLZ, the DSP multiplies and LDRD/STRD are ARM9 only (the ARM7 handlers return cost 1
+  without effect). The ARM7 runs with `sliceShift` 1 (units doubled; at Q = 256 its slice budget is at most 128 units), the ARM7 maps
+  are `readMap7`/`writeMap7` (no TCM), and `Memory::jitProtect` already nulls `writeMap7` entries.
+- Today every map read of the JIT uses the ARM9 maps: the negative-table probe and store in `Jit::run`, the validity check, the miss
+  path and the translation reads in `Jit::lookup`, `JitCtx::readMap/writeMap` and the pipeline refill in `Jit::execute`.
+  `Memory::updateMap7` does not unlink (L5 names `updateMap9` only), and `Jit::unlinkAll` undoes the links of both CPUs. The callers
+  of `updateMap7` (`grep` of `src/core`): `Memory::writeWramCnt`, `writeMbk1`, `writeMbk23`, `writeMbk45` (each also calls
+  `updateMap9`), `writeMbk6/7/8` (`updateMap7` or `updateMap9` by CPU), `Memory::updateVram` (also calls `updateMap9`,
+0x06000000-0x07000000), `Memory::loadState` (also calls
+`updateMap9`, whole range), `Rtc::writeGpControl` (GBA cartridge RTC, `updateMap7` only), `CartridgeGba::loadRom` (also calls
+`updateMap9`), the `Core` constructor (also calls `updateMap9`, whole range) and `Core::enterGbaMode` (`updateMap7` only, whole
+range).
+
+Design:
+- E1 `Jit::run` translates for the ARM7 as for the ARM9. Every map read listed above uses the CPU's map (`readMap7`/`writeMap7` for
+  the ARM7, `readMap9A`/`writeMap9A` for the ARM9): the negative-table probe and store in `run`, the validity check, the miss path and
+  the translation reads in `lookup`, `JitCtx::readMap/writeMap` and the refill in `execute`. `classify(op, cost, arm7)` and
+  `translate(..., arm7)` take the CPU.
+- E2 `classify` for the ARM7: not translatable are BLX, CLZ, the DSP multiplies, LDRD/STRD (ARM9 only) and MUL, MLA, UMULL, UMLAL,
+  SMULL, SMLAL (data-dependent cost; CHOICE: left interpreted, their share is reported by W3); costs as listed above.
+- E3 Translation for the ARM7: LDR and LDM to R15 exit without interworking (`emitIndirect(..., false)`); BX as on the ARM9; LDRH and
+  LDRSH rotate or shift the loaded value by `8 * (address & 1)` without touching the flags, with s2 (the free scratch after the load;
+  s1 holds the address for the writeback, s3 the value when Rd is r9-r14): `and s2, s1, #1`, `mov s2, s2, lsl #3`, `mov dst, dst, ror
+  s2` (LDRH) or `asr s2` (LDRSH), before the value is stored to `JitCtx`.
+- E4 The table, `ctx`, the slots and the link list are already per CPU. Unlinking becomes per CPU where the event belongs to one CPU:
+  `Jit::unlink(cpu)` undoes one CPU's links; `updateMap9` unlinks the ARM9 list and `updateMap7` the ARM7 list (a map of one CPU
+  cannot change the other CPU's targets); a version bump (`jitUnprotect`), the save-state load and a flush still unlink both (L5 is
+  changed accordingly).
+
+Verification:
+- W1 `jittest=N` also runs the opcode test and the loop test on the ARM7 (`interpreter[1]`; the loop test calls `runSlice(..., 1)`),
+  once with code and data in main RAM and once in ARM7 WRAM (0x03800000 region) with WRAMCNT 0 during that variant (the ARM9 then
+  maps shared WRAM at 0x03800000, so the ARM9 maps hold other contents there; WRAMCNT is restored afterwards). The ARM7 WRAM variant
+  must show translated execution: ARM7 block entries above 0 in its loop test and no slow exit for its in-window loads and stores in
+  its opcode test. The ARM7 cases include halfword loads at odd addresses with Rd in r0-r8 and in r9-r14, LDR/LDM to R15 with bit 0
+set,
+  and the ARM9-only forms (`classify` must reject them). The ARM7 loop test has a remap case: a main-RAM block linked into
+  0x03000000, which the ARM7 sees as a shared WRAM half chosen by WRAMCNT (1 and 2 give the ARM7 different halves), switched between
+  the two parts as in V2 (b). Mutations, each must fail its ARM7 test: 10, ARM7 LDR to R15 with interworking (opcode test); 11, no
+  rotation of an ARM7 LDRH at an odd address (opcode test); 12, the ARM7 uses the ARM9 maps (judged on the ARM7 WRAM variant alone);
+13, no ARM7 unlink in `updateMap7` (the ARM7 remap case).
+  With the per-CPU unlink of E4 each of mutations 7 (ARM9, `updateMap9`) and 13 (ARM7, `updateMap7`) is checked by its own CPU's
+  remap case, and the other function's unlink cannot hide it.
+- W2 T-J as V2 of M2 (SM64DS and NSMB from boot, `tools/banktests`, `tools/jittests`, the SM64DS and B2 states, the transition
+  against the console `jit=1`).
+- W3 Speed and counters on the console (SM64DS state, transition): ARM7 block entries, ARM7 budget skips (`noBudget` of the ARM7,
+  which shows whether the 128-unit slice budget matters), interpreted ARM7 instructions and the share of interpreted ARM7
+  multiplies.
+
+## 6. Later milestones (outline)
 - M2d Superblocks: a conditional branch does not end the block; its taken side is a side exit (a slot as in L1).
-- M1e ARM7 translation (ARMv4T rules: no BLX, no interworking on LDR/LDM to R15; ARM7 maps; costs doubled).
 - M2t Thumb translation (Pokemon B2: 50 % of ARM9 instructions).
 
-## 6. Review log
+## 7. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (10: register copy mask in chains, the slot protocol for
 non-slot exits, flush between exit and link, MRS/MSR bits 27-24 and costs, BLX order and the LDR-to-PC forms, negative entries in
 the block table, the link-list bound, tests that could not fail, counter facts, short link targets), revision 2 PASS (notes applied:
 ARM targets with bit 1 set, the coarse `updateMap9` unlink, the flush assertion of the 256 KB run, the exit value kept in the list).
-Revision 4 (during M2c, after the implementation review): L1, L2 and L5 describe the slots and the link entry as implemented
+Revision 5-7 (M1e): section 5; revision 5 FAIL (6: the scratch register of E3, ARM7 maps not exercised, map reads of the negative
+table, no unlink in `updateMap7`, multiply costs, cross-references), revision 6 FAIL (3: mutation 7 masked by an unlink of both CPUs,
+the ARM7 WRAM variant could not fail mutation 12 under WRAMCNT 3, the caller list), revision 7 FAIL (1: the caller marks). Revision
+4 (during M2c, after the implementation
+review): L1, L2 and L5 describe the slots and the link entry as implemented
 (three-word slots at the block start, the link entry before the normal entry with its own budget-failure exit). Revision 3 (during
 M2c): V2 (b) moved into the V1 loop test (the ROM cannot switch WRAMCNT under the default ARM7) and the mutations
 of V4 numbered; revision 3 PASS (notes applied: the part budgets, the V1 cross-reference).
