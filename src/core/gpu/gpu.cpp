@@ -777,6 +777,30 @@ bool Gpu::getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *
     framebuffers.pop();
     ready.store(!framebuffers.empty());
     mutex.unlock();
+    if (!buffers.full) {
+        // A GBA frame (the GBA push queues 256 x 160 RGB5 words): build both screens the way getFrame does without cropping (the
+        // picture centred in its VRAM border on the displayed screen, the other screen black), as RGB6 words in a full-size buffer.
+        // Its key stays 0, so the key skip never applies (the word compare still does).
+        uint32_t *full = nullptr;
+        mutex.lock();
+        if (!pool.empty()) { full = pool.back(); pool.pop_back(); }
+        mutex.unlock();
+        if (!full) full = new uint32_t[256 * 192 * 2];
+        int offset = (powCnt1 & BIT(15)) ? 0 : (256 * 192); // Display swap
+        uint32_t base = 0x6800000 + gbaBlock * 0x20000;
+        gbaBlock = !gbaBlock;
+        for (int y = 0; y < 192; y++) {
+            for (int x = 0; x < 256; x++) {
+                uint32_t c = (x >= 8 && x < 248 && y >= 16 && y < 176) ? buffers.framebuffer[(y - 16) * 256 + x - 8] :
+                    core->memory.read<uint16_t>(0, base + (y * 256 + x) * 2);
+                full[offset + y * 256 + x] = ((c << 1) & 0x3E) | (((c >> 4) & 0x3E) << 6) | (((c >> 9) & 0x3E) << 12);
+            }
+        }
+        memset(&full[256 * 192 - offset], 0, 256 * 192 * sizeof(uint32_t));
+        delete[] buffers.framebuffer;
+        buffers.framebuffer = full;
+        buffers.full = true;
+    }
     // Per screen: the raw frame of the previous call is kept; an equal half keeps the outputs of that call (with changed given).
     // rgb6ToRgb8 through a table of its 64 values
     // Design 12o: the previous raw frame and its keys are members (a new Gpu starts without one)
@@ -809,7 +833,7 @@ bool Gpu::getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *
     *id3D = buffers.id3D;
     *top3D = buffers.top3D;
     mutex.lock();   // design 12o: recycle the buffer (at most 4 kept)
-    if (buffers.full && pool.size() < 4) pool.push_back(buffers.framebuffer); else delete[] buffers.framebuffer;   // the GBA push's buffer is smaller
+    if (pool.size() < 4) pool.push_back(buffers.framebuffer); else delete[] buffers.framebuffer;   // always full size here
     mutex.unlock();
     delete[] buffers.hiRes3D;
     return true;

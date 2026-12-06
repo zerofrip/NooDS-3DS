@@ -1093,7 +1093,8 @@ Design:
   equal half takes the new key. The previous raw frame, its validity and keys are members of `Gpu` (a new core starts without one).
 - F4 Buffers: `getFrameNative` returns a 256 x 384 buffer of the NDS push (`Buffers::full`) to a pool of at most four (under the
   queue mutex) and deletes others (the GBA push's buffer is 256 x 160); the NDS push takes one from it. Every word of a pushed
-  buffer is written (two engine copies or the zero fill).
+  buffer is written (two engine copies or the zero fill). (Since the GBA addendum below, a GBA frame is expanded into a full
+  buffer first, so every fetched buffer is full size.)
 
 Verification:
 - X1 PC (noods-bench option `NATIVE=1`: frames through `getFrameNative` with `changed`, the 3DS frontend's call): traces of 12o equal to
@@ -1108,7 +1109,7 @@ Verification:
   line 144; C2 the compare starts at line 48; L LCDs-off halves keyed like lit ones (needs the line-191 switch: a `POWCNT1` write in
   V-blank makes engine B draw before the next push, so its key changes anyway).
   Equivalent: the key update after an equal compare (it only saves a later compare). Not mutation-tested:
-  the GBA rules (key 0 never skipped, the increment in `drawGbaScanline`): no GBA ROM is traced; the key update together with the
+  the GBA rules (key 0 never skipped, the increment in `drawGbaScanline`): no GBA ROM is traced (the GBA addendum below tests the GBA fetch, not these rules); the key update together with the
   copy (it matters only for LCDs off, then a top screen changing every frame, then LCDs off again, which fetchtests does not do); the
   engine-id bits of the key (they matter only for a swap written in the H-blank of line 191 of the first frame engine B is skipped);
   the `fetchValid` reset for calls without `changed` (the bench always passes it). Accepted output change: the first fetch of a
@@ -1122,6 +1123,23 @@ B skipped on 102210 of 115200 lines). X2: V 324, H 204, L 4, P 50, C1 105, C2 99
 (SM64DS gameplay 348, transition 319, objtests 426, fetchtests 600 lines); SM64DS gameplay (the gameplay state of 2026-12-06: the
 transition state run past the door into the castle, saved at frame 400) 18.30 / 18.25 -> 18.87 / 18.91 loops/s, transition
 16.52 / 16.41 -> 17.01 / 16.98 loops/s (profiling off).
+
+12o addendum, GBA frames (2026-12-06): the GBA push queues 256 x 160 RGB5 words, but `getFrameNative` read and converted 256 x 384
+RGB6 words from it (a heap over-read since before 12o; the 3DS frontend reaches it with `renderer3D=1` and a GBA ROM, and the PC
+bench crashed on the first frame). Now a GBA frame is first built into a full-size pool buffer the way `getFrame` builds it without
+cropping (the picture centred in the current VRAM border on the displayed screen, the other screen black, `gbaBlock` toggled), as
+RGB6 words with key 0, so the rest of the fetch is unchanged. Test ROM `tools/gbatests` (mode 3, a moving bar, three 33-frame static
+stretches in 300 frames, a drawing pass taking two frames; it sets BG2PA/PD itself because NooDS's direct GBA boot leaves them 0).
+Checks: GBA mode (bench `GBA=1 GBAVRAM=1`: VRAM A and B, the border blocks, preloaded with two different non-zero patterns, since
+nothing writes them in GBA mode), every frame's RGB screens through `getFrame` and `getFrameNative` equal (300 of 300 frames, 207
+distinct; before the fix the native run crashed within the first frames, depending on the heap layout), no AddressSanitizer error (120 frames); the twelve plain traces
+equal to d60b8f2 and the `NATIVE=1` fetchtests and objtests traces equal to 70a2bdc. Mutations (in `getFrameNative` only), frames
+differing of 300: G1 red channel `(c << 1)` -> `(c << 0)` 300; G2 picture index `x - 8` -> `x` 299; G3 picture rows `y < 176` ->
+`y < 175` 300; G4 no GBA branch: the native run crashes (exit 139) after 5 frames; G5 no `gbaBlock` toggle 150; G6 border index
+`y * 256 + x` -> `y * 256 + x + 1` 300; G7 border block always 0 150; G8 no other-screen clear 300 (the comparison runs with `MALLOC_PERTURB_=165`: a new buffer is
+uninitialised, and glibc otherwise hands back zero pages for this size; on the 3DS heap the clear matters in every GBA run). Not
+tested: the displayed half when `POWCNT1` bit 15 is set (direct GBA boot leaves it 0, so the picture is always on the second half;
+a forced offset would go unseen); the line is the same as in `getFrame`.
 
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
@@ -1186,6 +1204,9 @@ revision 7 PASS (note applied: the bit-18 reason).
 Section 12o (frame fetch), Fable reviews of design and implementation together: revision 1 FAIL (2: the 256 x 160 GBA buffer
 recycled into the pool, a heap overflow; L wrongly called equivalent, a POWCNT1 write in line 191's H-blank needs the key-3 rule),
 revision 2 PASS (notes applied: the untested conditions listed, the 526 line counts, the second-core output change, the units).
+12o addendum (GBA frames), Fable reviews: revision 1 FAIL (2: the border reason false, the VRAM blocks are all zero in the bench;
+the mutations not named and partly inconsistent: the script also mutated `getFrame`, the reference), revision 2 PASS (notes applied:
+G8 detected with `MALLOC_PERTURB_`, the crash timing, the untested swap half, stale wording in F4, X2 and `gpu.h`).
 
 ## 14. M3c addendum A: shadow polygons (2026-12-01)
 Reference semantics (the software renderer, `gpu_3d_renderer.cpp`, mask group tracking and the shadow pixel tests in `drawPolygon`):
