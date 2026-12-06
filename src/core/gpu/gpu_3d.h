@@ -218,6 +218,9 @@ private:
     static uint32_t rgb5ToRgb6(uint16_t color);
     static Vertex intersection(Vertex *vtx1, Vertex *vtx2, int32_t val1, int32_t val2);
     static bool clipPolygon(Vertex *unclipped, Vertex *clipped, uint8_t *size);
+    static bool clipPolygonSlow(Vertex *unclipped, Vertex *clipped, uint8_t *size);
+    static uint32_t clipEarly;   // design 12p G1: polygons emptied early (tools/cliptest counts them)
+    Vertex clipOut[10];   // design 12p G2: addPolygon's clipped vertices (a local Vertex array is zero-filled on every call)
 
     void processVertices();
     void transformVertices(Vertex *vertices, int first, int end);

@@ -1141,6 +1141,65 @@ uninitialised, and glibc otherwise hands back zero pages for this size; on the 3
 tested: the displayed half when `POWCNT1` bit 15 is set (direct GBA boot leaves it 0, so the picture is always on the second half;
 a forced offset would go unseen); the line is the same as in `getFrame`.
 
+## 12p. Speed: geometry engine polygon clipping (2026-12-07, design revision 2)
+
+Facts (console, SM64DS gameplay state, 261d57e, a scratch build timing each GX command with the timer-pair cost of 85 ticks
+subtracted): per frame 6012 commands take 4.45 ms and 9043 GXFIFO writes 1.8 ms. Vertices (VTX_*) are about 1950 at 1.6 us each,
+and the polygon set-up (`addPolygon`) takes about 2.5 ms of this (976 calls timed: triangles and triangle strips only). By clip
+category per frame (all 1014 polygons of `addPolygon`): 164 polygons inside
+(0.04 ms, the existing all-inside path), 408 with every vertex outside one plane (0.8 ms, 1.95 us each: all six Sutherland-Hodgman
+passes with their 64-bit-division intersections, ending empty), 32 partly clipped (0.38 ms), 410 culled. The vertex matrix product
+is 0.46 ms, the viewport divisions at BEGIN_VTXS 0.45 ms. `addPolygon` also zero-fills a local `Vertex clipped[10]` per polygon
+(`Vertex` has member initialisers). `clipPolygon` is also used by BOX_TEST (size only).
+
+- G1 Early empty result (`clipPolygon`, after the all-inside test): if every coordinate of every vertex is within +-(2^30 - 1) and
+  for one plane every vertex has value + w <= -6 (value: x, -x, y, -y, z or -z), the result is size 0, clip false, without the
+  passes. Proof: before that plane's pass at most five passes run. Each output vertex of a pass is an input vertex or an
+  intersection of an inside vertex (d1 >= 0) and an outside one (d2 < 0); its exact coordinates are the convex combination with
+  weights d2 / (d2 - d1) and -d1 / (d2 - d1), so value + w of the plane is at most the larger of the two endpoints'; truncation
+  toward zero moves each of value and w by less than 1, so value + w rises by less than 2, i.e. by at most 1 (integers). After at
+  most five passes every vertex has value + w <= -1 < 0 for the plane, its pass outputs nothing, and the later passes keep 0. The
+  bound keeps value + w below 2^31 in the passes' 32-bit sums, the negations within range, and the intersection products (|d| < 2^31,
+  |coordinate| < 2^30) within 64 bits; truncated combinations stay between their endpoints, so the bound holds for every pass. For
+  size 0 the callers do not use clip or the output vertices (`addPolygon` discards, BOX_TEST tests the size).
+- G2 `addPolygon`'s clipped vertices are a member array `clipOut[10]` (written before read; the geometry engine runs on the
+  emulation thread only), so no per-polygon zero fill.
+- G3 Array bound (`clipPolygonSlow`, the old passes): a non-convex quad (four vertices not in one plane) can make a pass output more
+  than 10 vertices; the old code then wrote past `clipped[10]` / `vertices[10]` (a stack overflow, found by tools/cliptest under
+  AddressSanitizer). Before a write that would exceed 10 the result becomes size 0, clip false. Behaviour changes only where the old
+  code wrote past its arrays. For a BOX_TEST face (planar, convex) G3 can fire only through rounding pathologies; the face then
+  counts as not visible, where the old undefined behaviour in practice reported it visible.
+
+Verification:
+- X1 PC: the twelve standard traces equal to d60b8f2 (SM64DS, NSMB and B2 states, gx3dtests, jittests, objtests, skiptests,
+  spectests and the others). Host test `tools/cliptest` (built against the core sources like the PC bench, with AddressSanitizer):
+  2^24 random triangles and quads with one chosen plane whose value + w is -12 .. +2 (a quarter -40 .. +2) for every vertex; w
+  signed including 0 (mixed signs within a polygon, vertices behind the camera), large (2^1 .. 2^30) or small (|.| <= 8); the
+  first review's seed polygon (1,0,0,0) (0,0,0,-1) (2,0,0,1) on plane -x, where a margin of 1 is wrong; boundary values
+  +-(2^30 - 2), +-(2^30 - 1), +-2^30, INT32_MIN and INT32_MAX on random components (beyond 32 bits wrapped). Checks: (1) an early
+  empty result implies an empty result of the full passes; (2) otherwise the same size and clip flag and, with the flag, the same
+  vertices; (3) the full passes equal the original passes with 64-entry arrays when no pass holds more than 10 vertices, and give
+  the empty polygon when one does; (4) `Gpu3D::clipEarly` (the count of early results; a static counter, one increment on the
+  emulation thread) changes exactly when a test-side predicate of G1's condition holds. Result: 0 wrong of 16777216 (13003559 in
+  G1's range; 3500328 early results; 6609 with a pass above 10 vertices; built with `-fwrapv`, so out-of-range inputs wrap
+  alike in both copies). Polygons in range that are not empty after the full passes
+  although every vertex has value + w <= -m on the chosen plane: 1178849 for m = 1, none for m = 2 .. 6; the margin of 6 is from
+  the proof.
+- X2 Mutations (tools/cliptest, 2^22 polygons, AddressSanitizer, without `-fwrapv`; wrong results by check): C1 margin -6 -> 0: 2071978 (check 1
+  332158, check 4 1739820); C2 no coordinate range check: 408363 (check 1 61926); C4 plane coordinate `i < 2` -> `i < 3`: 116242
+  (check 4 only: fewer early results, the output stays right); C5 bound 10 -> 11 and C6 no bound: AddressSanitizer aborts on the
+  write past the arrays; C7 margin -6 -> -1: 1750466 (check 1 293806); C8 range `lim = 1 << 30`: 57412 (check 1 1070).
+  Equivalent: C3 the plane sign swapped (the six planes are the same set in another order).
+- X3 Console: traces of 261d57e and 12p equal line by line for the SM64DS gameplay and transition states, objtests and gx3dtests
+  (`jit=0`); speed with profiling off, two rounds (figures in the status below).
+
+Status of 12p (2026-12-07, revision 2): implemented as designed (`gpu_3d.cpp`, `gpu_3d.h`, `tools/cliptest`). X1 and X2 as above.
+X3: 0 differing lines (SM64DS gameplay 352, transition 330, objtests 432, gx3dtests 461 lines); SM64DS gameplay 18.71 / 18.66 ->
+19.29 / 19.29 loops/s, transition 17.08 / 16.74 -> 17.72 / 17.70 loops/s (profiling off). The gain (about 1.7 ms per loop) is more
+than the 0.8 ms of the early-empty polygons in the Facts; G2's zero fill (1014 x 280 bytes per frame) and the timed build's own
+overhead are not in that figure, and the parts were not measured separately. Margins 2 .. 5 are not told apart from 6 by check 1
+(only check 4 pins the constant); the proof gives 6.
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
@@ -1207,6 +1266,10 @@ revision 2 PASS (notes applied: the untested conditions listed, the 526 line cou
 12o addendum (GBA frames), Fable reviews: revision 1 FAIL (2: the border reason false, the VRAM blocks are all zero in the bench;
 the mutations not named and partly inconsistent: the script also mutated `getFrame`, the reference), revision 2 PASS (notes applied:
 G8 detected with `MALLOC_PERTURB_`, the crash timing, the untested swap half, stale wording in F4, X2 and `gpu.h`).
+Section 12p (geometry clipping), Fable reviews of design and implementation together: revision 1 FAIL (6, all in the test and
+the doc: w never <= 0 in the generator, so a margin of 1 passed; margin and range mutations caught only by the copied predicate; the
+range boundary untested; two figures and a polygon count wrong), revision 2 PASS (notes applied: `%lld`, `-fwrapv`, the speed
+figure and the margins 2 .. 5).
 
 ## 14. M3c addendum A: shadow polygons (2026-12-01)
 Reference semantics (the software renderer, `gpu_3d_renderer.cpp`, mask group tracking and the shadow pixel tests in `drawPolygon`):

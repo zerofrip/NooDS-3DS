@@ -194,6 +194,8 @@ uint32_t Gpu3D::rgb5ToRgb6(uint16_t color) {
     return (b << 12) | (g << 6) | r;
 }
 
+uint32_t Gpu3D::clipEarly = 0;
+
 Vertex Gpu3D::intersection(Vertex *vtx1, Vertex *vtx2, int32_t val1, int32_t val2) {
     // Calculate the interpolation coefficients
     int64_t d1 = val1 + vtx1->w;
@@ -228,6 +230,30 @@ bool Gpu3D::clipPolygon(Vertex *unclipped, Vertex *clipped, uint8_t *size) {
     }
     if (inside) return false;
 
+    // Design 12p G1: every vertex outside one plane by a margin (value + w <= -6) and every coordinate within +-(2^30 - 1): the passes
+    // would end with no vertex (an intersection is a convex combination of an inside and an outside vertex, truncated per
+    // coordinate, so value + w of that plane rises by less than 2, i.e. by at most 1, per earlier pass, and at most five passes come
+    // first; the bound keeps the intersection products within 64 bits and the negations within 32), so the result is the empty
+    // polygon without the intersections
+    const int32_t lim = (1 << 30) - 1;   // value + w then stays below 2^31 in the passes' 32-bit sums
+    for (int j = 0; j < *size; j++) {
+        const Vertex *v = &unclipped[j];
+        if (v->x < -lim || v->x > lim || v->y < -lim || v->y > lim || v->z < -lim || v->z > lim || v->w < -lim || v->w > lim)
+            return clipPolygonSlow(unclipped, clipped, size);
+    }
+    for (int i = 0; i < 6; i++) {
+        bool out = true;
+        for (int j = 0; j < *size && out; j++) {
+            const Vertex *v = &unclipped[j];
+            int32_t c = (i < 2) ? v->x : (i < 4) ? v->y : v->z;
+            out = ((i & 1) ? -c : c) + v->w <= -6;
+        }
+        if (out) { *size = 0; clipEarly++; return false; }
+    }
+    return clipPolygonSlow(unclipped, clipped, size);
+}
+
+bool Gpu3D::clipPolygonSlow(Vertex *unclipped, Vertex *clipped, uint8_t *size) {
     // Start with the original unclipped vertices
     bool clip = false;
     Vertex vertices[10];
@@ -254,6 +280,10 @@ bool Gpu3D::clipPolygon(Vertex *unclipped, Vertex *clipped, uint8_t *size) {
             }
 
             // Add the clipped vertices
+            // Design 12p G3: a non-convex quad (four vertices not in one plane) can exceed the 10 vertices of the arrays here and in
+            // the callers, which were written past their ends before; such a polygon is now the empty one
+            int need = (currentVal >= -current->w) ? 1 + (previousVal < -previous->w) : (previousVal >= -previous->w);
+            if (*size + need > 10) { *size = 0; return false; }
             if (currentVal >= -current->w) { // Current vertex in bounds
                 if (previousVal < -previous->w) { // Previous vertex not in bounds
                     clipped[(*size)++] = intersection(current, previous, currentVal, previousVal);
@@ -578,7 +608,7 @@ void Gpu3D::addPolygon() {
     }
 
     // Check if the polygon should be culled, and clip it if not
-    Vertex clipped[10];
+    Vertex *clipped = clipOut;   // design 12p G2
     bool cull = (!renderFront && dot > 0) || (!renderBack && dot < 0);
     bool clip = cull ? false : clipPolygon(unclipped, clipped, &savedPolygon.size);
 
