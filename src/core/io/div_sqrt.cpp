@@ -17,7 +17,6 @@
     along with NooDS. If not, see <https://www.gnu.org/licenses/>.
 */
 
-#include <cmath>
 #include "../core.h"
 
 void DivSqrt::saveState(FILE *file) {
@@ -101,11 +100,11 @@ void DivSqrt::squareRoot() {
     // Calculate the square root result
     switch (sqrtCnt & 0x1) { // Square root mode
     case 0: // 32-bit
-        sqrtResult = sqrt((uint32_t)sqrtParam);
+        sqrtResult = isqrt64((uint32_t)sqrtParam);
         break;
 
     case 1: // 64-bit
-        sqrtResult = sqrtl(sqrtParam);
+        sqrtResult = isqrt64(sqrtParam);
         break;
     }
 }

@@ -44,6 +44,19 @@ public:
     uint32_t readSqrtParamL() { return sqrtParam; }
     uint32_t readSqrtParamH() { return sqrtParam >> 32; }
 
+    // Exact floor(sqrt(value)) for the whole 64-bit range, bit by bit in integers. The hardware result is the floor of the square
+    // root; a floating-point sqrt is not exact for large values (sqrtl is a 53-bit double on the 3DS's ARM11).
+    static uint32_t isqrt64(uint64_t value) {
+        uint64_t root = 0, bit = 1ULL << 62;
+        while (bit > value) bit >>= 2;
+        while (bit) {
+            if (value >= root + bit) { value -= root + bit; root = (root >> 1) + bit; }
+            else root >>= 1;
+            bit >>= 2;
+        }
+        return root;
+    }
+
     void writeDivCnt(uint16_t mask, uint16_t value);
     void writeDivNumerL(uint32_t mask, uint32_t value);
     void writeDivNumerH(uint32_t mask, uint32_t value);
