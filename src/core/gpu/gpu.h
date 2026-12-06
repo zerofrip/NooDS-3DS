@@ -24,6 +24,7 @@
 #include <thread>
 #include <mutex>
 #include <queue>
+#include <vector>
 
 #include "../defines.h"
 
@@ -69,7 +70,13 @@ private:
         uint32_t *hiRes3D = nullptr;
         bool top3D = false;
         uint32_t id3D = 0;                  // backend image of the 3D layer (docs/PICA3D_M3_DESIGN.md section 7)
+        uint64_t key[2] = {};               // design 12o: per half (engine + 1) | draw version << 2, 3 = LCDs off, 0 = unknown
+        bool full = false;                  // design 12o: a 256 x 384 buffer of the NDS push (only these are recycled)
     };
+    std::vector<uint32_t *> pool;           // design 12o: recycled 256 x 384 frame buffers (under mutex)
+    uint32_t *fetchPrev = nullptr;          // design 12o: getFrameNative's previous raw frame, its validity and keys per half
+    bool fetchValid[2] = {};
+    uint64_t fetchKey[2] = {};
 
     std::queue<Buffers> framebuffers;
     std::atomic<bool> ready;

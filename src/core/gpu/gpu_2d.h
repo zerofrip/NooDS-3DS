@@ -42,6 +42,8 @@ public:
     void drawScanline(int line);
 
     uint32_t *getFramebuffer() { return framebuffer; }
+    // Design 12o: scanlines drawn into the framebuffer since construction (only drawScanline and drawGbaScanline write it)
+    uint32_t drawVersion = 0;
     uint32_t *getRawLine() { return layers[0]; }
 
     uint32_t readDispCnt() { return dispCnt; }

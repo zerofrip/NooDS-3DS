@@ -113,6 +113,7 @@ void Gpu2D::updateWindows(int line) {
 }
 
 void Gpu2D::drawGbaScanline(int line) {
+    drawVersion++;   // design 12o
     // Clear layers with the backdrop (first palette index)
     uint32_t backdrop = U8TO16(palette, 0) & ~BIT(15);
     for (int i = 0; i < 240; i++) layers[0][i] = backdrop;
@@ -249,6 +250,7 @@ void Gpu2D::drawScanline(int line) {
         return;
     }
     PROF_SCOPE(P_2D);
+    drawVersion++;   // design 12o: this scanline is drawn (the engine B skip above returns before)
     objSeen = false;
     // Clear layers with the backdrop (first palette index)
     uint32_t backdrop = U8TO16(palette, 0) & ~BIT(15);

@@ -81,6 +81,8 @@ Gpu::~Gpu() {
         delete[] buffers.hiRes3D;
         framebuffers.pop();
     }
+    for (uint32_t *p : pool) delete[] p;   // design 12o
+    delete[] fetchPrev;
 }
 
 void Gpu::init() {
@@ -583,7 +585,20 @@ void Gpu::scanline355() {
         if (frames == 0 && framebuffers.size() < 2) {
             // Copy the completed sub-framebuffers to a new framebuffer
             Buffers buffers;
-            buffers.framebuffer = new uint32_t[256 * 192 * 2];
+            // Design 12o: a recycled buffer (every word is written below) and per half the source with its draw version
+            mutex.lock();
+            if (!pool.empty()) { buffers.framebuffer = pool.back(); pool.pop_back(); }
+            mutex.unlock();
+            if (!buffers.framebuffer) buffers.framebuffer = new uint32_t[256 * 192 * 2];
+            buffers.full = true;
+            if (powCnt1 & BIT(0)) {
+                int top = (powCnt1 & BIT(15)) ? 0 : 1;   // the engine whose framebuffer is copied to the first half
+                buffers.key[0] = ((uint64_t)core->gpu2D[top].drawVersion << 2) | (top + 1);
+                buffers.key[1] = ((uint64_t)core->gpu2D[!top].drawVersion << 2) | (!top + 1);
+            }
+            else {
+                buffers.key[0] = buffers.key[1] = 3;
+            }
             if (powCnt1 & BIT(0)) { // LCDs enabled
                 if (powCnt1 & BIT(15)) { // Display swap
                     memcpy(&buffers.framebuffer[0], core->gpu2D[0].getFramebuffer(), 256 * 192 * sizeof(uint32_t));
@@ -764,16 +779,25 @@ bool Gpu::getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *
     mutex.unlock();
     // Per screen: the raw frame of the previous call is kept; an equal half keeps the outputs of that call (with changed given).
     // rgb6ToRgb8 through a table of its 64 values
-    static uint32_t *prevRaw = nullptr;
-    static bool prevValid[2] = {};
+    // Design 12o: the previous raw frame and its keys are members (a new Gpu starts without one)
     static uint8_t lut[64];
-    if (!prevRaw) { prevRaw = new uint32_t[256 * 192 * 2]; for (int c = 0; c < 64; c++) lut[c] = c * 255 / 63; }
+    static bool lutReady = false;
+    if (!lutReady) { for (int c = 0; c < 64; c++) lut[c] = c * 255 / 63; lutReady = true; }
+    if (!fetchPrev) fetchPrev = new uint32_t[256 * 192 * 2];
     if (changed) *changed = 0;
-    else prevValid[0] = prevValid[1] = false;   // a call without changed does not keep the raw frames: the next comparison must not use them
+    else fetchValid[0] = fetchValid[1] = false;   // a call without changed does not keep the raw frames: the next comparison must not use them
     for (int half = 0; half < 2; half++) {
         const uint32_t *src = &buffers.framebuffer[half * 256 * 192];
-        if (changed && prevValid[half] && !memcmp(src, &prevRaw[half * 256 * 192], 256 * 192 * 4)) continue;
-        if (changed) { *changed |= 1 << half; memcpy(&prevRaw[half * 256 * 192], src, 256 * 192 * 4); prevValid[half] = true; }
+        uint32_t *prev = &fetchPrev[half * 256 * 192];
+        // Design 12o: the same known source with the same draw version holds the same pixels (key 0: unknown, never skipped)
+        if (changed && fetchValid[half] && buffers.key[half] && fetchKey[half] == buffers.key[half]) continue;
+        if (changed && fetchValid[half]) {
+            bool same = true;
+            for (int i = 0; i < 256 * 192 && same; i += 4)
+                same = !((src[i] ^ prev[i]) | (src[i + 1] ^ prev[i + 1]) | (src[i + 2] ^ prev[i + 2]) | (src[i + 3] ^ prev[i + 3]));
+            if (same) { fetchKey[half] = buffers.key[half]; continue; }
+        }
+        if (changed) { *changed |= 1 << half; memcpy(prev, src, 256 * 192 * 4); fetchValid[half] = true; fetchKey[half] = buffers.key[half]; }
         for (int i = half * 256 * 192, end = i + 256 * 192; i < end; i++) {
             uint32_t v = buffers.framebuffer[i];
             uint32_t c = 0xFF000000 | (lut[(v >> 12) & 0x3F] << 16) | (lut[(v >> 6) & 0x3F] << 8) | lut[v & 0x3F];
@@ -784,7 +808,9 @@ bool Gpu::getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *
     }
     *id3D = buffers.id3D;
     *top3D = buffers.top3D;
-    delete[] buffers.framebuffer;
+    mutex.lock();   // design 12o: recycle the buffer (at most 4 kept)
+    if (buffers.full && pool.size() < 4) pool.push_back(buffers.framebuffer); else delete[] buffers.framebuffer;   // the GBA push's buffer is smaller
+    mutex.unlock();
     delete[] buffers.hiRes3D;
     return true;
 }

@@ -1064,6 +1064,65 @@ speed with this source's code (two rounds each): SM64DS state 16.26 / 16.29 -> 1
 objects 1.97 -> 0.83 ms, BG 2.59 -> 1.66 / 1.67 ms, blending and output 1.80 -> 1.31 ms per frame; transition state 15.24 / 15.23 ->
 15.23 / 15.21 loops/s (no change: its CPUs are busy on most lines, so the 2D thread is rarely the critical path).
 
+## 12o. Speed: frame fetch of the 3DS frontend (2026-12-06, design revision 2)
+Problem: in SM64DS gameplay the frame handover costs about 5 ms per loop on the console (scratch timers, profiling on, per second at
+17.4 loops/s: compare 30 ms, copy 5.5 ms, convert 22 ms, push 29 ms). `Gpu::getFrameNative` compares each half of every fetched frame
+with the previous one by `memcmp` (192 KiB; the static bottom screen is always equal, so it is always read to the end) and the V-blank
+push allocates a new 384 KiB frame buffer per frame. With the measured fetch work removed (a scratch build) SM64DS gameplay ran
+17.76 -> 18.29 loops/s and the transition 16.7 -> 17.0 (profiling off, the old gameplay state).
+
+Reference behaviour that must not change: the outputs of `getFrameNative` (`rgb8`, `mask3D`, `texOrder`, `changed`) for every fetched
+frame, and everything else of the core.
+
+Facts: `Gpu2D::framebuffer` is private; it is written only by `drawScanline` (the final copy, display modes 0-2, master brightness,
+the OBJ-window bit 24 set by `drawObjects` inside it) and `drawGbaScanline`; the engine B skip of 12b returns from `drawScanline`
+before anything is written; `loadState` does not touch it. The push (`scanline355` at V-blank, `frames == 0`, fewer than two queued)
+copies the engine shown on each half (`POWCNT1` bit 15) or fills both halves with 0 (LCDs off, bit 0 = 0); the GBA push builds a
+frame of its own. `getFrameNative` keeps the previous raw frame per half in function statics and skips an equal half (`changed` bit
+0: the caller keeps its previous outputs). A `POWCNT1` byte change marks engine B changed (memory.cpp, 12b's register shadow), so
+engine B draws its next 526 line counts (`noteIoB` marks it changed ahead); engine A draws every scanline.
+
+Design:
+- F1 Draw version: `Gpu2D::drawVersion` counts the scanlines drawn into the framebuffer (incremented in `drawScanline` after the 12b
+  skip and in `drawGbaScanline`).
+- F2 Key: the push records per half `(drawVersion << 2) | (engine + 1)` of the engine it copies, or 3 for a half filled because the
+  LCDs are off; the GBA push leaves 0 (unknown). Two frames whose half has the same non-zero key hold the same pixels there: no
+  scanline of that engine was drawn in between (F1), so its framebuffer is unchanged.
+- F3 Fetch: a half whose key is non-zero and equals the key of the previous raw frame kept for that half is skipped without reading
+  it; otherwise the halves are compared word by word (four words per step, stopping at the first difference) instead of `memcmp`; an
+  equal half takes the new key. The previous raw frame, its validity and keys are members of `Gpu` (a new core starts without one).
+- F4 Buffers: `getFrameNative` returns a 256 x 384 buffer of the NDS push (`Buffers::full`) to a pool of at most four (under the
+  queue mutex) and deletes others (the GBA push's buffer is 256 x 160); the NDS push takes one from it. Every word of a pushed
+  buffer is written (two engine copies or the zero fill).
+
+Verification:
+- X1 PC (noods-bench option `NATIVE=1`: frames through `getFrameNative` with `changed`, the 3DS frontend's call): traces of 12o equal to
+  d60b8f2 for `tools/fetchtests` with the engine B skip on and off, objtests, skiptests, spectests, SM64DS and NSMB from boot, the
+  SM64DS gameplay state and the B2 scene (600 frames); the twelve plain traces of 12m's X1 (`getFrame`) unchanged.
+- `tools/fetchtests` (new): engine A changes only on its last tile row (lines 184..191) and only on its first one in two phases,
+  `POWCNT1` display swap toggled every six frames while engine B is static, the LCDs off for ten frames after the swap state settled,
+  engine B's palette changed every eight frames, and the LCDs switched off and on in the H-blank of line 191 (after the last
+  scanline, before the V-blank push: engine B is marked changed by the write but draws no line before the push).
+- X2 Mutations (fetchtests through getFrameNative, skip on), each must change the trace: V no increment in `drawScanline`; H the halves
+  keyed with the other engine's version; P no zero fill for LCDs off (a recycled buffer keeps an old frame); C1 the compare stops at
+  line 144; C2 the compare starts at line 48; L LCDs-off halves keyed like lit ones (needs the line-191 switch: a `POWCNT1` write in
+  V-blank makes engine B draw before the next push, so its key changes anyway).
+  Equivalent: the key update after an equal compare (it only saves a later compare). Not mutation-tested:
+  the GBA rules (key 0 never skipped, the increment in `drawGbaScanline`): no GBA ROM is traced; the key update together with the
+  copy (it matters only for LCDs off, then a top screen changing every frame, then LCDs off again, which fetchtests does not do); the
+  engine-id bits of the key (they matter only for a swap written in the H-blank of line 191 of the first frame engine B is skipped);
+  the `fetchValid` reset for calls without `changed` (the bench always passes it). Accepted output change: the first fetch of a
+  second `Core` in one process now reports both halves changed (the draw counters restart with the core); the pixels are the same.
+- X3 Console: traces of d60b8f2 and 12o equal line by line (screens and CPU state) for the SM64DS gameplay and transition states,
+  objtests and fetchtests (`jit=0`); speed with profiling off, two rounds.
+
+Status of 12o (2026-12-06, revision 2): implemented as designed (`gpu_2d.h`, `gpu_2d.cpp`, `gpu.h`, `gpu.cpp`, `tools/fetchtests`).
+X1: the nine `NATIVE=1` traces and the twelve plain traces equal to d60b8f2 (fetchtests: 54 distinct top and 18 bottom screens, engine
+B skipped on 102210 of 115200 lines). X2: V 324, H 204, L 4, P 50, C1 105, C2 99 of 600 frames changed. X3: 0 differing lines
+(SM64DS gameplay 348, transition 319, objtests 426, fetchtests 600 lines); SM64DS gameplay (the gameplay state of 2026-12-06: the
+transition state run past the door into the castle, saved at frame 400) 18.30 / 18.25 -> 18.87 / 18.91 loops/s, transition
+16.52 / 16.41 -> 17.01 / 16.98 loops/s (profiling off).
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
@@ -1124,6 +1183,9 @@ FAIL (3: a stale phase count, the order between words, `objValid`), revision 3 F
 `objValid`, the revision number), revision 4 FAIL (2: the phase count text, the wrap threshold from above), revision 5 FAIL (3: the
 wrap threshold from below, O3's alpha test from 31 to 62, the entry list), revision 6 FAIL (2: O3's mask bits 20-22, plain rotscale),
 revision 7 PASS (note applied: the bit-18 reason).
+Section 12o (frame fetch), Fable reviews of design and implementation together: revision 1 FAIL (2: the 256 x 160 GBA buffer
+recycled into the pool, a heap overflow; L wrongly called equivalent, a POWCNT1 write in line 191's H-blank needs the key-3 rule),
+revision 2 PASS (notes applied: the untested conditions listed, the 526 line counts, the second-core output change, the units).
 
 ## 14. M3c addendum A: shadow polygons (2026-12-01)
 Reference semantics (the software renderer, `gpu_3d_renderer.cpp`, mask group tracking and the shadow pixel tests in `drawPolygon`):
