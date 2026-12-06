@@ -1200,6 +1200,48 @@ than the 0.8 ms of the early-empty polygons in the Facts; G2's zero fill (1014 x
 overhead are not in that figure, and the parts were not measured separately. Margins 2 .. 5 are not told apart from 6 by check 1
 (only check 4 pins the constant); the proof gives 6.
 
+## 12q. Speed: DMA of any start mode into the GXFIFO window (2026-12-07, design revision 2)
+
+Facts (console, SM64DS gameplay state, aaefd1a, a scratch build timing each DMA transfer by kind with one timer pair per transfer):
+per loop the ARM9 DMA into the I/O region moves 7804.5 words in 76.5 transfers and takes 4.69 ms (0.60 us per word, about 480
+ARM11 cycles at 804 MHz); no transfer runs in GXFIFO start mode (7). The transition state's gameplay seconds show 6508 words, 3.88 ms. PC
+bench (same state, every DMA into the I/O region logged for 120 frames): all are ARM9 channel 3, start mode 0 (immediate), 32-bit,
+destination 0x4000400 fixed, source incrementing, 25 .. 118 words. `Dma::transfer` calls `Gpu3D::writeGxFifo` directly only in
+GXFIFO start mode (13aecc5), so every SM64DS display-list word takes the generic path: `Memory::write` (write map miss, the JIT
+protection check), `writeFallback`, `ioWrite9` (`noteIoB` with `skipStatic2D`, the byte loop over the register switch) and then
+`writeGxFifo(0xFFFFFFFF, value)`.
+
+- Q1 `Dma::transfer`, whole-word branch: the direct call is taken for an ARM9 DMA (outside GBA mode) of every start mode whose
+  destination word lies in 0x4000400 .. 0x400043F, not only start mode 7. Equivalence, for such a word at address a with value v:
+  `Memory::write<uint32_t>(0, a, v, false)` finds no write pointer (`updateMap9` maps no I/O page, read and write stay null), so
+  `jitWriteHit` returns false (null read pointer) and `writeFallback` aligns a and calls `ioWrite9<uint32_t>`; `noteIoB` acts only
+  on 0x4001000 .. 0x400107F, 0x4000240 .. 0x4000249 and 0x4000304 .. 0x4000305; the loop's first and only step matches one of the
+  sixteen `DEF_IO32` entries 0x4000400 .. 0x400043C (all `writeGxFifo`) with base 0 and size 4, i.e. `writeGxFifo(0xFFFFFFFF, v)`, the
+  call Q1 makes. The start mode does not enter the write path; its other effects (the 112-word limit and rescheduling of mode 7,
+  repeat, the end interrupt) are unchanged. ARM7 DMA (0x4000400 is SOUND0CNT there), GBA mode and half-word transfers keep the
+  generic path.
+
+Verification:
+- X1 PC: the twelve standard traces equal to aaefd1a. New test ROM `tools/dmagxtests` (immediate-start DMA, channel 3): T1 one
+  triangle per frame through a fixed destination 0x4000400 (x and colour change per frame), T2 four words with an incrementing
+  destination from 0x4000438 (a packed COLOR and its parameter inside the window, then MTX_MODE and MTX_PUSH at 0x4000440 and
+  0x4000444 outside it); the position stack level read from GXSTAT sets the backdrop colour (level 1 on the PC bench). Its trace
+  (600 frames) equal to aaefd1a.
+- X2 Mutations (PC bench, traces of dmagxtests and the SM64DS gameplay state against the unmutated 12q, 600 frames each): M1 mask
+  0xFFFF in the direct call: 598 and 600 differing lines; M2 window 0x4000400 .. 0x400047F: 600 differing lines in dmagxtests, 0 in
+  SM64DS (only T2 crosses the window's end); M3 the direct call also for the ARM7: 0 and 0, not detected (no test DMAs from the ARM7
+  into 0x4000400; the ARM7 condition is the one 13aecc5 had). Not observable in dmagxtests: the value of T2's COLOR (T1 sets the
+  colour again before any vertex), so T2 detects only a lost or extra word in the window and the window's end. Covered by Q1's
+  reasoning only, not by a test: unaligned and decrementing destinations, start modes 1 .. 6, DSi mode, `skipStatic2D` on.
+- X3 Console: traces of aaefd1a and 12q equal line by line for the SM64DS gameplay and transition states, objtests, gx3dtests and
+  dmagxtests (`jit=0`); speed with profiling off, two rounds.
+
+Status of 12q (2026-12-07, revision 2): implemented as designed (`dma.cpp`, `tools/dmagxtests`). X1 and X2 as above. X3: 0
+differing lines (SM64DS gameplay 355, transition 336, objtests 443, gx3dtests 471, dmagxtests 456 lines); SM64DS gameplay 19.28 /
+19.32 -> 20.49 / 20.47 loops/s, transition 17.49 / 17.40 -> 18.52 / 18.49 loops/s (profiling off). The gain (about 3.0 ms per
+gameplay loop, 2.9 .. 3.1 by round) is most of the 4.69 ms the Facts give for these transfers; the remaining per-word cost (`writeGxFifo`, `addEntry`)
+was not measured separately.
+
 ## 13. Review log
 Fable reviews (claude-review, model claude-fable-5-2): revision 1 FAIL (13 defects: the reviewer could not read the sources; contradictions in coverage,
 blending, display, conversion, mapping, interfaces, labels, verification), revision 2 FAIL (alpha scale, translucency test, runnable final-image check,
@@ -1270,6 +1312,9 @@ Section 12p (geometry clipping), Fable reviews of design and implementation toge
 the doc: w never <= 0 in the generator, so a margin of 1 passed; margin and range mutations caught only by the copied predicate; the
 range boundary untested; two figures and a polygon count wrong), revision 2 PASS (notes applied: `%lld`, `-fwrapv`, the speed
 figure and the margins 2 .. 5).
+Section 12q (DMA into the GXFIFO window), Fable reviews of design and implementation together: revision 1 FAIL (1: the cycle
+figure used 268 MHz instead of the console's 804 MHz), revision 2 PASS (notes applied: the gain per round; the transition figures
+are session-noisy and not quoted as a gain).
 
 ## 14. M3c addendum A: shadow polygons (2026-12-01)
 Reference semantics (the software renderer, `gpu_3d_renderer.cpp`, mask group tracking and the shadow pixel tests in `drawPolygon`):

@@ -65,8 +65,9 @@ void Dma::transfer(int channel) {
     else if (dmaCnt[channel] & BIT(26)) { // Whole word transfer
         LOG_INFO("ARM%d DMA channel %d transferring %d words from 0x%X to 0x%X in mode %d\n",
             cpu ? 7 : 9, channel, wordCounts[channel], srcAddrs[channel], dstAddrs[channel], mode);
-        // ARM9 GXFIFO DMA into the GXFIFO window (0x4000400-0x400043F, all writeGxFifo): the I/O write path's own call, made directly
-        bool toGxFifo = !cpu && !core->gbaMode && mode == 7;
+        // ARM9 DMA of any start mode into the GXFIFO window (0x4000400-0x400043F, all writeGxFifo): the I/O write path's own call,
+        // made directly (design 12q: SM64DS sends its display lists by immediate-start DMA, not in GXFIFO mode)
+        bool toGxFifo = !cpu && !core->gbaMode;
         for (unsigned int i = 0; i < wordCounts[channel]; i++) {
             // Transfer a word
             uint32_t value = core->memory.read<uint32_t>(cpu, srcAddrs[channel], false);
