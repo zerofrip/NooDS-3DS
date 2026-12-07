@@ -18,7 +18,9 @@ behaviour does not change (the same source, the same results); only the generate
 - The makefile hands sources and include directories to the compiler relative to the build directory (`../src/...`). GCC hashes
   the source path into each function's line checksum and into the id of static functions, so with absolute paths the profile
   matched only the checkout it was taken in (another path: 3067 `coverage-mismatch` warnings and different code). With relative
-  paths a `PGO=use` build at another path prints no warning and produces identical code (checked).
+  paths a `PGO=use` build at another path prints no warning and produces identical code (checked, same devkitPro install path;
+  inline code from the libctru and libstdc++ headers still carries the toolchain's absolute path, so another install path may
+  print harmless `source locations` warnings).
 - A stale profile never fails the build (`-Wno-error=coverage-mismatch`). Two warnings, both `-Wcoverage-mismatch`:
   - `source locations for function '...' have changed, the profile data may be out of date`: lines moved (any edit above the
     function in its file); the profile is still used.
@@ -28,9 +30,12 @@ behaviour does not change (the same source, the same results); only the generate
   functions and therefore no `.gcda`. Code without a profile is not compiled exactly like `PGO=off` (`-fprofile-use` also enables
   unrolling, peeling and tracer).
 - In `PGO=use` every object depends on the `.gcda` files, so a new or changed profile rebuilds everything; after deleting a
-  profile file, `make -f Makefile.ctr clean` first.
-- `-fprofile-correction` accepts the small inconsistencies of a profile from one run that was cut at exit.
-- `-fprofile-partial-training`: code the training never ran is optimised as in `PGO=off` instead of for size. Without it, the
+  profile file, `make -f Makefile.ctr clean` first. The rule goes by modification time: `.gcda` files copied with older
+  timestamps do not trigger it, hence the `clean` in the regeneration procedure. `clean` cleans one mode only
+  (`make -f Makefile.ctr PGO=gen clean` / `PGO=off clean` for the others).
+- `-fprofile-correction` smooths counters made inconsistent by unsynchronised updates (`-fprofile-update=single` with more
+  than one thread running profiled code, here the watchdog).
+- `-fprofile-partial-training`: code the training never ran is optimised as without a profile instead of for size. Without it, the
   untrained paths (another game's hot code, the JIT, `trace=1`) were compiled small and slow; with it every measured scene is
   faster, the untrained ones most (see the measurements).
 - The makefile is not a dependency of the objects: after changing flags in `Makefile.ctr`, `make -f Makefile.ctr clean` first.
@@ -58,7 +63,8 @@ behaviour does not change (the same source, the same results); only the generate
 ## Regenerating the profile
 
 Regenerate it when `does not match its profile data` warnings appear for hot code (the interpreter, memory, the GPU), when a
-speed measurement against `PGO=off` shows the gain shrinking, and before a release. `source locations ... have changed` warnings
+speed measurement against `PGO=off` shows the gain shrinking, after a devkitARM (GCC) update (`.gcda` files are tied to the
+GCC version; another version ignores them file by file without failing the build), and before a release. `source locations ... have changed` warnings
 alone are harmless.
 
 1. `make -f Makefile.ctr PGO=gen`
