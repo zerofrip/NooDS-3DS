@@ -9,8 +9,9 @@ and with the option off the renderer does exactly what it did before (same image
 | `texscale=0\|1` | 0 | 1: xBRZ 2x copies of the textures |
 | `texscalems=N` | 3 | scaling time per 3D frame in ms (at least one slice per frame) |
 
-Both are read by `Pica3D::init` (not by `readOptions` in `main_3ds.cpp`, whose new branches would land in `main()` and cost it its
-PGO profile).
+Both are read by `Pica3D::init`, not by `readOptions` in `main_3ds.cpp`: `readOptions` is inlined into `main()`, and the new
+option branches would change its control flow far more than the one call `main()` gains for the log line (see PGO). `texscalems`
+is clamped to 0..1000.
 
 ## How it works
 
@@ -32,7 +33,8 @@ PGO profile).
   thresholded at 128 back to 0 or 255, so the opaque/translucent passes are the same as without scaling. A3I5 and A5I3 keep
   the scaled alpha levels.
 - Not scaled: a texture larger than 512 texels on a side (the 2x copy would exceed the PICA's 1024) or larger than 256 x 256
-  texels (time), and a texture that changed again within 30 frames (animated: left unscaled for the next 300 frames).
+  texels (time), and a texture that changed again within 30 frames (animated: not scaled by decodes in the next 300 frames). A job is only queued by a decode, so an animated texture that
+  then stays unchanged keeps its plain copy until it changes again or is evicted and decoded anew.
 - Memory: the 2x copy is 4 times the decode and counts towards the cache budget (16 MB); eviction frees both.
 
 ## xBRZ
@@ -40,7 +42,7 @@ PGO profile).
 `src/ui/ctr/xbrz/` is xBRZ 1.8 from the xbrzscale project (GPLv3, like NooDS), with one change, marked in `xbrz.cpp`: the
 colour-distance table. The original builds a 256^3 float table (64 MB) on first use, which does not fit the 3DS (the app stops
 there). DS colours are RGB555, so the channel differences are taken in steps of 8: a 64^3 table (1 MB), built on first use
-(about 3 ms). `xbrz.cpp` reads a 4x4 pixel kernel through a 3x3 kernel reference, so it is compiled with
+(measured: the first 32 x 32 job took 2.9 ms including the build). `xbrz.cpp` reads a 4x4 pixel kernel through a 3x3 kernel reference, so it is compiled with
 `-fno-strict-aliasing` (`Makefile.ctr`).
 
 Cost on a New 3DS (core 0, synthetic RGB555 textures, 2x): 64 x 64 1.6 ms (RGB) / 2.7 ms (ARGB), 128 x 128 4.1 / 6.3 ms,

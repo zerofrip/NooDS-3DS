@@ -1258,7 +1258,7 @@ bool Pica3D::init() {
         int v;
         while (fgets(line, sizeof line, of)) {
             if (sscanf(line, "texscale=%d", &v) == 1) texScale = v;
-            else if (sscanf(line, "texscalems=%d", &v) == 1) texScaleBudgetUs = v * 1000;
+            else if (sscanf(line, "texscalems=%d", &v) == 1) texScaleBudgetUs = (v < 0 ? 0 : v > 1000 ? 1000 : v) * 1000;
         }
         fclose(of);
     }
