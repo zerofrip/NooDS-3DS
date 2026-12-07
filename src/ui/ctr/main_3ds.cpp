@@ -683,8 +683,9 @@ int main() {
                 sc = SpecCounters();
                 logf("engine B lines skipped per loop: %.1f\n", Gpu2D::skippedLines / (double)frames);
                 Gpu2D::skippedLines = 0;
-                logf("pica3d textures per second: decoded %lu cached %lu | ms per frame: hash %.2f decode %.2f | cache %lu KB\n", (unsigned long)ps.texDecoded,
-                     (unsigned long)ps.texCached, ps.hashTicks / tpm / nf3, ps.decodeTicks / tpm / nf3, (unsigned long)(ps.texBytes >> 10));
+                logf("pica3d textures per second: decoded %lu cached %lu | ms per frame: hash %.2f decode %.2f | cache %lu KB\n%s", (unsigned long)ps.texDecoded,
+                     (unsigned long)ps.texCached, ps.hashTicks / tpm / nf3, ps.decodeTicks / tpm / nf3, (unsigned long)(ps.texBytes >> 10),
+                     Pica3D::texScaleLine(tpm, nf3));   // the texscale line follows ("" when off)
                 ps = Pica3DStats();
             }
             if (Prof::taskTimer) {

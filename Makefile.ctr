@@ -29,7 +29,7 @@ include $(DEVKITARM)/3ds_rules
 #---------------------------------------------------------------------------------
 TARGET		:=	noods-3ds
 BUILD		:=	build-3ds
-SOURCES		:=	src/ui/ctr src/core src/core/arm src/core/gpu src/core/hle \
+SOURCES		:=	src/ui/ctr src/ui/ctr/xbrz src/core src/core/arm src/core/gpu src/core/hle \
 			src/core/io src/core/memory
 DATA		:=	data
 SHADERS		:=	shaders
@@ -173,6 +173,10 @@ $(OUTPUT).3dsx	:	$(OUTPUT).elf
 $(OUTPUT).elf	:	$(OFILES)
 
 $(OFILES_SRC)	:	$(HFILES_BIN)
+
+# xBRZ (src/ui/ctr/xbrz, texscale=1) reads a 4x4 pixel kernel through a 3x3 kernel reference ("The Things We Do for Perf"):
+# compiled without strict aliasing so -O3 cannot reorder those loads
+xbrz.o	:	CXXFLAGS += -fno-strict-aliasing
 
 # PGO=use: a new or changed profile rebuilds every object (an object does not otherwise depend on its .gcda); after deleting a
 # profile file, make clean

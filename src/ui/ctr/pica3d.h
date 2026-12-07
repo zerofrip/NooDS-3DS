@@ -28,6 +28,10 @@ struct Pica3DStats {
     uint32_t frames = 0, polygons = 0, triangles = 0, drawCalls = 0;
     uint32_t texDecoded = 0, texCached = 0, texBytes = 0;
     uint64_t hashTicks = 0, decodeTicks = 0;
+    // texscale=1 (docs/TEXSCALE_3DS.md): 2x copies completed, decodes left unscaled (animated), jobs dropped (content changed or
+    // evicted first), copies without memory, draws whose wrap mode differs from the one the border was built with; scaling time
+    uint32_t texScaled = 0, texScaleSkipped = 0, texScaleDropped = 0, texScaleNoMem = 0, texScaleWrapDiff = 0;
+    uint64_t texScaleTicks = 0;
     uint32_t textured = 0, shadow = 0, wireframe = 0, wbuffer = 0, depthEqual = 0, skippedW = 0;   // per second, features not (yet) handled
     uint32_t shadowD1 = 0, shadowD2 = 0, shadowD3 = 0, shadowD5 = 0, shadowD6 = 0;   // per second, shadow deviations D1-D6 (design 14)
     uint32_t fogFrames = 0, fogDF1 = 0, fogDF2 = 0, fogDF3 = 0, fogDF4a = 0, fogDF4b = 0, fogDF5 = 0, fogDF7 = 0;   // design 16; DF2: max of 128
@@ -55,5 +59,8 @@ namespace Pica3D {
     int probe(FILE *log);
     uint32_t imageCrc(uint32_t id);                   // CRC-32 of the 512 x 384 part of the high-resolution image `id` (console traces, 12c V4)
     extern int debug;
+    const char *texScaleLine(double ticksPerMs, double frames);   // the per-second texscale log line ("" when off)
+    extern int texScale;                              // options.txt texscale=1 (read by init): xBRZ 2x copies of the textures (default 0: off)
+    extern int texScaleBudgetUs;                      // options.txt texscalems=N: scaling time per 3D frame (default 3 ms)
     extern volatile int stage;                        // last step reached (watchdog log)                                 // bit 0: depth test always; bit 1: viewport 512 x 512; bit 2: z = -w / 2
 }

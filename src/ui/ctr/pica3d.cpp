@@ -27,6 +27,9 @@
 #include <cstring>
 #include <unordered_map>
 #include "pica3d.h"
+#include "xbrz/xbrz.h"
+#include <deque>
+#include <vector>
 #include "../../core/settings.h"
 #include "pica3d_shbin.h"
 #include "display3d_shbin.h"
@@ -35,6 +38,8 @@
 
 Pica3DStats Pica3D::stats;
 int Pica3D::debug = 0;
+int Pica3D::texScale = 0;
+int Pica3D::texScaleBudgetUs = 3000;
 volatile int Pica3D::stage = 0;
 
 namespace {
@@ -151,10 +156,31 @@ namespace {
     }
 
     // Texture cache (design 6): key from the polygon's texture parameters, value the PICA texture and a hash of its source bytes
-    struct TexEntry { C3D_Tex tex; uint64_t hash = 0; uint32_t seenFrame = 0, lastUse = 0, bytes = 0; bool ok = false; };
+    // Texture scaling (options.txt texscale=1, docs/TEXSCALE_3DS.md): `hi` is the xBRZ 2x copy of `tex`, used once complete (hiOk);
+    // hiWrap the wrap mode its border was built with; lastDecode / noScaleUntil keep textures that change every few frames unscaled
+    struct TexEntry { C3D_Tex tex; uint64_t hash = 0; uint32_t seenFrame = 0, lastUse = 0, bytes = 0; bool ok = false;
+                      C3D_Tex hi; bool hiAlloc = false, hiOk = false; uint32_t hiWrap = 0, lastDecode = 0, noScaleUntil = 0; };
     std::unordered_map<uint64_t, TexEntry> texCache;
     uint32_t frameCounter = 0, texBytesTotal = 0;
     const uint32_t TEX_BUDGET = 16 << 20;
+
+    // Scale jobs: the decoded texture with a 2-texel border (ARGB, row-major), scaled in slices of about SCALE_TEXELS source texels
+    // (at least 4 rows) within the per-frame time budget, then, as a step of its own, swizzled into the entry's `hi` texture if
+    // the entry still holds the same content
+    const int SCALE_PAD = 2, SCALE_TEXELS = 2048;
+    struct ScaleJob { uint64_t key, hash; int w, h; uint32_t wrap; bool argb, binaryAlpha; int row = 0;
+                      std::vector<uint32_t> src, dst; };
+    std::deque<ScaleJob> scaleQueue;
+    ScaleJob pendingScale;            // set by decode(), queued by texture() with the key and hash
+    bool hasPendingScale = false;
+
+    // Border texel index for coordinate x of a size-n axis: repeat, mirrored repeat (DS flip) or clamp, as the polygon samples it
+    inline int wrapIndex(int x, int n, bool repeat, bool flip) {
+        if (!repeat) return x < 0 ? 0 : x >= n ? n - 1 : x;
+        if (!flip) return ((x % n) + n) % n;
+        int m = ((x % (2 * n)) + 2 * n) % (2 * n);
+        return m < n ? m : 2 * n - 1 - m;
+    }
     C3D_Tex toonTex;
     uint16_t toonLast[32]; bool toonValid = false;
 
@@ -223,6 +249,17 @@ namespace {
         }
         uint32_t *dst = (uint32_t *)e.tex.data;
         int w = p.sizeS, hgt = p.sizeT;
+        // Texture scaling: a texture that changed within the last 30 frames (animated) stays unscaled for 300 frames; one larger
+        // than 512 per side (2x above the PICA's 1024) or 256 x 256 texels is never scaled
+        bool scale = Pica3D::texScale && w <= 512 && hgt <= 512 && w * hgt <= 256 * 256;
+        if (scale && e.lastDecode && frameCounter - e.lastDecode < 30) e.noScaleUntil = frameCounter + 300;
+        e.lastDecode = frameCounter;
+        e.hiOk = false;                                   // the old 2x copy no longer matches
+        if (scale && frameCounter < e.noScaleUntil) { scale = false; Pica3D::stats.texScaleSkipped++; }
+        ScaleJob job;
+        if (scale) { job.w = w; job.h = hgt; job.src.resize((w + 2 * SCALE_PAD) * (hgt + 2 * SCALE_PAD)); }
+        const int pw = w + 2 * SCALE_PAD;
+        bool anyAlpha = false;
         for (int t = 0; t < hgt; t++) {
             for (int s = 0; s < w; s++) {
                 uint32_t c = r->texel(&p, s, t);
@@ -231,10 +268,83 @@ namespace {
                 int ix = s & 7, iy = t & 7;
                 int morton = (ix & 1) | ((iy & 1) << 1) | ((ix & 2) << 1) | ((iy & 2) << 2) | ((ix & 4) << 2) | ((iy & 4) << 3);
                 dst[tile * 64 + morton] = rgba;
+                if (scale) {
+                    job.src[(t + SCALE_PAD) * pw + s + SCALE_PAD] = (rgba << 24) | (rgba >> 8);   // RGBA -> ARGB
+                    anyAlpha |= (rgba & 0xFF) != 0xFF;
+                }
             }
         }
         C3D_TexFlush(&e.tex);
+        if (scale) {
+            // The border repeats the texture as this polygon wraps it, so the scaled edges match the neighbouring tile
+            for (int t = -SCALE_PAD; t < hgt + SCALE_PAD; t++)
+                for (int s = -SCALE_PAD; s < w + SCALE_PAD; s++) {
+                    if (s >= 0 && s < w && t >= 0 && t < hgt) continue;
+                    int ss = wrapIndex(s, w, p.repeatS, p.flipS), tt = wrapIndex(t, hgt, p.repeatT, p.flipT);
+                    job.src[(t + SCALE_PAD) * pw + s + SCALE_PAD] = job.src[(tt + SCALE_PAD) * pw + ss + SCALE_PAD];
+                }
+            job.wrap = p.repeatS | (p.flipS << 1) | (p.repeatT << 2) | (p.flipT << 3);
+            job.argb = anyAlpha;
+            job.binaryAlpha = p.textureFmt != 1 && p.textureFmt != 6;   // A3I5 and A5I3 keep their alpha levels
+            pendingScale = std::move(job);
+            hasPendingScale = true;
+        }
         return true;
+    }
+
+    // Runs queued scale jobs for at most Pica3D::texScaleBudgetUs (at least one slice per frame), completing them into `hi`
+    __attribute__((noinline)) void runScaleJobs() {
+        Pica3DStats &st = Pica3D::stats;
+        if (scaleQueue.empty()) return;
+        uint64_t t0 = svcGetSystemTick(), limit = (uint64_t)Pica3D::texScaleBudgetUs * (SYSCLOCK_ARM11 / 1000000);
+        Pica3D::stage = 106;
+        while (!scaleQueue.empty()) {
+            ScaleJob &j = scaleQueue.front();
+            auto it = texCache.find(j.key);
+            if (it == texCache.end() || it->second.hash != j.hash) { scaleQueue.pop_front(); st.texScaleDropped++; continue; }
+            const int pw = j.w + 2 * SCALE_PAD, ph = j.h + 2 * SCALE_PAD;
+            if (j.dst.empty()) j.dst.resize(4 * pw * ph);
+            if (j.row < ph) {
+                int last = std::min(j.row + std::max(4, SCALE_TEXELS / pw), ph);
+                xbrz::scale(2, j.src.data(), j.dst.data(), pw, ph, j.argb ? xbrz::ColorFormat::ARGB : xbrz::ColorFormat::RGB,
+                            xbrz::ScalerCfg(), j.row, last);
+                j.row = last;
+            }
+            else {
+                TexEntry &e = it->second;
+                int W = 2 * j.w, H = 2 * j.h;
+                bool ok = e.hiAlloc;
+                if (!ok && C3D_TexInit(&e.hi, W, H, GPU_RGBA8)) {
+                    C3D_TexSetFilter(&e.hi, GPU_NEAREST, GPU_NEAREST);
+                    e.hiAlloc = ok = true;
+                    e.bytes += W * H * 4;
+                    texBytesTotal += W * H * 4;
+                }
+                if (ok) {
+                    uint32_t *d = (uint32_t *)e.hi.data;
+                    const int dw = 2 * pw;
+                    for (int t = 0; t < H; t++)
+                        for (int s = 0; s < W; s++) {
+                            uint32_t c = j.dst[(t + 2 * SCALE_PAD) * dw + s + 2 * SCALE_PAD];   // ARGB
+                            // RGB mode (no texel below alpha 255) leaves alpha 0 in the pixels it blends: opaque. ARGB mode:
+                            // the scaled alpha, thresholded back to 0 / 255 for the transparent-or-opaque formats
+                            uint32_t a = !j.argb ? 0xFF : j.binaryAlpha ? ((c >> 24) >= 0x80 ? 0xFF : 0) : c >> 24;
+                            int tile = (t >> 3) * (W >> 3) + (s >> 3);
+                            int ix = s & 7, iy = t & 7;
+                            int morton = (ix & 1) | ((iy & 1) << 1) | ((ix & 2) << 1) | ((iy & 2) << 2) | ((ix & 4) << 2) | ((iy & 4) << 3);
+                            d[tile * 64 + morton] = (c << 8) | a;                            // ARGB -> RGBA
+                        }
+                    C3D_TexFlush(&e.hi);
+                    e.hiOk = true;
+                    e.hiWrap = j.wrap;
+                    st.texScaled++;
+                }
+                else st.texScaleNoMem++;
+                scaleQueue.pop_front();
+            }
+            if (svcGetSystemTick() - t0 >= limit) break;
+        }
+        st.texScaleTicks += svcGetSystemTick() - t0;
     }
 
     TexEntry *texture(Gpu3DRenderer *r, const _Polygon &p) {
@@ -252,12 +362,27 @@ namespace {
                 Pica3D::stage = 105;
                 if (!decode(r, p, e)) return nullptr;
                 e.hash = h;
+                if (hasPendingScale) {
+                    hasPendingScale = false;
+                    pendingScale.key = key; pendingScale.hash = h;
+                    for (auto q = scaleQueue.begin(); q != scaleQueue.end(); ) q = (q->key == key) ? scaleQueue.erase(q) : q + 1;
+                    scaleQueue.push_back(std::move(pendingScale));
+                }
                 st.texDecoded++;
                 st.decodeTicks += svcGetSystemTick() - t1;
             }
             else st.texCached++;
         }
+        if (e.hiOk && e.hiWrap != (uint32_t)(p.repeatS | (p.flipS << 1) | (p.repeatT << 2) | (p.flipT << 3))) st.texScaleWrapDiff++;
         return &e;
+    }
+
+    // Binds an entry's texture with the batch's wrap mode: the xBRZ 2x copy once complete (texscale=1), else the decode.
+    // Not inlined, so the draw loop's control flow (and its PGO profile) is the one it had with the plain bind
+    __attribute__((noinline)) void bindTexture(TexEntry *e, uint32_t wrap) {
+        C3D_Tex *t = e->hiOk ? &e->hi : &e->tex;
+        t->param = (t->param & ~(GPU_TEXTURE_WRAP_S(3) | GPU_TEXTURE_WRAP_T(3))) | wrap;
+        C3D_TexBind(0, t);
     }
 
     void evictTextures() {
@@ -265,6 +390,7 @@ namespace {
         for (auto it = texCache.begin(); it != texCache.end() && texBytesTotal > TEX_BUDGET * 3 / 4; ) {
             if (frameCounter - it->second.lastUse > 60 && it->second.ok) {
                 C3D_TexDelete(&it->second.tex);
+                if (it->second.hiAlloc) C3D_TexDelete(&it->second.hi);
                 texBytesTotal -= it->second.bytes;
                 it = texCache.erase(it);
             }
@@ -273,6 +399,9 @@ namespace {
     }
 
     void updateToon(const uint16_t *table) {
+        // Once per frame at the start of renderFrame: the queued texture scaling (texscale=1). Called from here, not from
+        // renderFrame, so that function's control flow (and its PGO profile) stays as it was
+        runScaleJobs();
         if (toonValid && !memcmp(toonLast, table, sizeof(toonLast))) return;
         memcpy(toonLast, table, sizeof(toonLast));
         toonValid = true;
@@ -601,7 +730,7 @@ namespace {
         // Batch state: depth mode, texture, texture environment (smaller depth is nearer, F5; depth-equal approximated, TEST T3)
         auto setup = [&](const Batch &bt) {
             C3D_DepthMap(!bt.wbuf, -1.0f, 0.0f);
-            if (bt.tex) { bt.tex->tex.param = (bt.tex->tex.param & ~(GPU_TEXTURE_WRAP_S(3) | GPU_TEXTURE_WRAP_T(3))) | bt.wrap; C3D_TexBind(0, &bt.tex->tex); }
+            if (bt.tex) bindTexture(bt.tex, bt.wrap);
             setTexEnv(bt.tex != nullptr, bt.mode, highlight);
         };
         auto keepColour = []() { C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ZERO, GPU_ONE, GPU_ZERO, GPU_ONE); };
@@ -1035,6 +1164,8 @@ namespace {
     void addStats(Pica3DStats &a, const Pica3DStats &d) {
         a.frames += d.frames; a.polygons += d.polygons; a.triangles += d.triangles; a.drawCalls += d.drawCalls;
         a.texDecoded += d.texDecoded; a.texCached += d.texCached; a.hashTicks += d.hashTicks; a.decodeTicks += d.decodeTicks;
+        a.texScaled += d.texScaled; a.texScaleSkipped += d.texScaleSkipped; a.texScaleDropped += d.texScaleDropped;
+        a.texScaleNoMem += d.texScaleNoMem; a.texScaleWrapDiff += d.texScaleWrapDiff; a.texScaleTicks += d.texScaleTicks;
         a.textured += d.textured; a.shadow += d.shadow; a.wireframe += d.wireframe; a.wbuffer += d.wbuffer; a.depthEqual += d.depthEqual;
         a.skippedW += d.skippedW;
         a.shadowD1 += d.shadowD1; a.shadowD2 += d.shadowD2; a.shadowD3 += d.shadowD3; a.shadowD5 += d.shadowD5; a.shadowD6 += d.shadowD6;
@@ -1120,6 +1251,17 @@ namespace {
 }
 
 bool Pica3D::init() {
+    // options.txt texscale=0|1 and texscalems=N (docs/TEXSCALE_3DS.md), read here rather than in main_3ds's readOptions: that
+    // function is inlined into main(), and new branches there would cost main() its PGO profile
+    if (FILE *of = fopen("sdmc:/noods/options.txt", "r")) {
+        char line[128];
+        int v;
+        while (fgets(line, sizeof line, of)) {
+            if (sscanf(line, "texscale=%d", &v) == 1) texScale = v;
+            else if (sscanf(line, "texscalems=%d", &v) == 1) texScaleBudgetUs = v * 1000;
+        }
+        fclose(of);
+    }
     dvlb = DVLB_ParseFile((u32 *)pica3d_shbin, pica3d_shbin_size);
     if (!dvlb) return false;
     shaderProgramInit(&program);
@@ -1337,6 +1479,17 @@ int Pica3D::probe(FILE *log) {
 Render3DBackend *Pica3D::backend() { return &be; }
 C3D_Tex *Pica3D::image(uint32_t id) { return (id == 1 || id == 2) ? &copies[id - 1] : nullptr; }
 void Pica3D::setClipFix(const float m[16]) { memcpy(clipFix, m, sizeof(clipFix)); }
+
+const char *Pica3D::texScaleLine(double ticksPerMs, double frames) {
+    static char line[192];
+    line[0] = 0;
+    if (!Pica3D::texScale) return line;
+    const Pica3DStats &ps = Pica3D::stats;
+    snprintf(line, sizeof line, "pica3d texscale per second: scaled %lu unscaled (animated) %lu dropped %lu no memory %lu wrap differs %lu | ms per frame %.2f\n",
+             (unsigned long)ps.texScaled, (unsigned long)ps.texScaleSkipped, (unsigned long)ps.texScaleDropped, (unsigned long)ps.texScaleNoMem,
+             (unsigned long)ps.texScaleWrapDiff, ps.texScaleTicks / ticksPerMs / frames);
+    return line;
+}
 
 uint32_t Pica3D::imageCrc(uint32_t id) {
     if (id < 1 || id > 2) return 0;
