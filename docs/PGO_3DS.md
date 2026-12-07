@@ -10,16 +10,30 @@ behaviour does not change (the same source, the same results); only the generate
 
 | Mode | Output | Build directory | What it does |
 |---|---|---|---|
-| `use` (default) | `noods-3ds.3dsx` | `build-3ds` | `-fprofile-use` with `pgo/3ds` |
+| `use` (default) | `noods-3ds.3dsx` | `build-3ds` | `-fprofile-use` with `pgo/3ds`, `-fprofile-partial-training` |
 | `gen` | `noods-3ds-pgogen.3dsx` | `build-3ds-pgogen` | instrumented build that writes the profile to `sdmc:/pgo` |
 | `off` | `noods-3ds-nopgo.3dsx` | `build-3ds-nopgo` | no profile (the build before PGO) |
 
-- `-fprofile-prefix-path=<build directory>` makes the profile names the object names (`main_3ds.gcda`), independent of where the
-  repository is checked out.
-- A function that changed since the profile was taken no longer matches its profile: GCC prints a `coverage-mismatch` warning
-  (`-Wno-error=coverage-mismatch`) and compiles that function without the profile. A new source file has no profile at all
-  (`-Wno-missing-profile`). The build always succeeds; it only loses the gain where the code changed.
+- `-fprofile-prefix-path=<build directory>` makes the profile names the object names (`main_3ds.gcda`).
+- The makefile hands sources and include directories to the compiler relative to the build directory (`../src/...`). GCC hashes
+  the source path into each function's line checksum and into the id of static functions, so with absolute paths the profile
+  matched only the checkout it was taken in (another path: 3067 `coverage-mismatch` warnings and different code). With relative
+  paths a `PGO=use` build at another path prints no warning and produces identical code (checked).
+- A stale profile never fails the build (`-Wno-error=coverage-mismatch`). Two warnings, both `-Wcoverage-mismatch`:
+  - `source locations for function '...' have changed, the profile data may be out of date`: lines moved (any edit above the
+    function in its file); the profile is still used.
+  - `number of counters ... does not match` / `the control flow of function '...' does not match its profile data`: the function's
+    code changed; it is compiled without its profile.
+  A source file without a profile is compiled without one, silently (`-Wno-missing-profile`): `src/core/profile.cpp` has no
+  functions and therefore no `.gcda`. Code without a profile is not compiled exactly like `PGO=off` (`-fprofile-use` also enables
+  unrolling, peeling and tracer).
+- In `PGO=use` every object depends on the `.gcda` files, so a new or changed profile rebuilds everything; after deleting a
+  profile file, `make -f Makefile.ctr clean` first.
 - `-fprofile-correction` accepts the small inconsistencies of a profile from one run that was cut at exit.
+- `-fprofile-partial-training`: code the training never ran is optimised as in `PGO=off` instead of for size. Without it, the
+  untrained paths (another game's hot code, the JIT, `trace=1`) were compiled small and slow; with it every measured scene is
+  faster, the untrained ones most (see the measurements).
+- The makefile is not a dependency of the objects: after changing flags in `Makefile.ctr`, `make -f Makefile.ctr clean` first.
 
 ## The instrumented build (`PGO=gen`)
 
@@ -29,17 +43,23 @@ behaviour does not change (the same source, the same results); only the generate
   `noodsPgoDump()` after the `exit` log line (log `PGO profile written` when done). It makes `sdmc:/pgo` and calls `__gcov_dump()`.
   Writing and merging the 36 files takes longer than 5 s, so the watchdog is paused around it (without that it ended the process
   mid-dump on the console, leaving a 0-byte `.gcda` and an error screen).
-- The gen build forces `thread2d=0` (the 2D scanlines on the main thread): libgcov's indirect-call profiler keeps its state in
-  thread-local storage and faults on the core 2 worker (data abort in `__gcov_indirect_call_profiler_body`, seen on the console).
-  The profiled functions are the same; only the thread they run on differs.
+- The gen build forces `thread2d=0` (the 2D scanlines on the main thread): with the core 2 worker the instrumented build took a
+  data abort in `__gcov_indirect_call_profiler_body` on that core (seen on the console). The indirect-call profiler keeps its
+  state in thread-local storage, which is the likely cause; two threads updating the same counters (`-fprofile-update=single`)
+  is not ruled out. The scanline functions are profiled on the main thread instead, but the worker's own entry and hand-off code
+  (used by every `use` build, which defaults to `thread2d=1`) is not trained.
 - Successive runs add up: libgcov merges each run's counters into the `.gcda` files already on the SD card.
 - On the console the gen build does not return to the Homebrew Launcher after the dump: it ends on the HOME menu (no Luma crash
   dump, the profile complete: `PGO profile written` in the log). Not reproduced in Azahar; the cause is open. It affects the gen
   build only (the `use` and `off` builds exit normally), so each training run ends with a manual restart of the console.
+  During one of those restarts Rosalina itself took a data abort (Luma dump, process rosalina, core 1); whether it is related is
+  not known.
 
 ## Regenerating the profile
 
-Regenerate it when many `coverage-mismatch` warnings appear in a `PGO=use` build (the hot code changed), and before a release.
+Regenerate it when `does not match its profile data` warnings appear for hot code (the interpreter, memory, the GPU), when a
+speed measurement against `PGO=off` shows the gain shrinking, and before a release. `source locations ... have changed` warnings
+alone are harmless.
 
 1. `make -f Makefile.ctr PGO=gen`
 2. On the console, with the profile directory `sdmc:/pgo` emptied first, one restart after each run, run `noods-3ds-pgogen.3dsx` on each training scene with
@@ -49,7 +69,8 @@ Regenerate it when many `coverage-mismatch` warnings appear in a `PGO=use` build
    - Super Mario 64 DS, state before a level transition with the key script `1-130:6`, 40 s
    - New Super Mario Bros., gameplay state, 60 s
    - Pokemon Black 2, scene state, 60 s
-3. Copy every `sdmc:/pgo/*.gcda` except `pgo_gen.gcda` into `pgo/3ds/`, then `make -f Makefile.ctr` (the default `use` mode).
+3. Replace `pgo/3ds/*.gcda` with every `sdmc:/pgo/*.gcda` except `pgo_gen.gcda`, then `make -f Makefile.ctr clean` and
+   `make -f Makefile.ctr` (the default `use` mode); it must print no `coverage-mismatch` warning.
 4. Verify before committing: traces equal to the `off` build, the CPU test ROMs, and speed against the `off` build on every game.
 
 The profile files hold counters of the emulator's own code (branch and call counts, indirect-call targets as function ids, a few
@@ -57,21 +78,24 @@ sampled operand values such as divisors); no ROM, save or state content.
 
 ## Training set and measurements
 
-Training set: the four scenes above (three games; no other game is available on the test console). Measured on a New 3DS, the
-`use` build with this profile against the `off` build of the same tree (2026-12-07; loops per second, two rounds, jit=0, profiling
-off):
+Training set: the four scenes above (three games; no other game is available on the test console). Measured on a New 3DS
+(2026-12-08; loops per second, mean of two rounds, profiling off): `off`, the profile without `-fprofile-partial-training`, and the
+default `use` build (with it), all from the same tree and profile:
 
-| Scene | off | use | Gain |
-|---|---|---|---|
-| Super Mario 64 DS gameplay | 20.36 | 21.47 | +5.4 % |
-| Super Mario 64 DS level transition | 18.43 | 19.72 | +7.0 % |
-| New Super Mario Bros. | 32.95 | 34.15 | +3.6 % |
-| Pokemon Black 2 scene | 15.56 | 16.78 | +7.8 % |
-| Pokemon Black 2, another scene (not trained) | 14.44 | 14.58 | +1.0 % |
+| Scene | off | profile only | use (default) | Gain of `use` |
+|---|---|---|---|---|
+| Super Mario 64 DS gameplay, jit=0 | 20.37 | 21.53 | 21.83 | +7.2 % |
+| Super Mario 64 DS level transition, jit=0 | 18.39 | 19.79 | 20.28 | +10.3 % |
+| New Super Mario Bros., jit=0 | 32.89 | 34.31 | 34.52 | +5.0 % |
+| Pokemon Black 2 scene, jit=0 | 15.63 | 16.88 | 16.97 | +8.6 % |
+| Pokemon Black 2, another scene (not trained), jit=0 | 14.54 | 14.68 | 15.28 | +5.1 % |
+| Super Mario 64 DS gameplay, jit=2 (not trained) | 18.35 | 18.74 | 18.91 | +3.1 % |
 
 - A first profile from Super Mario 64 DS alone gave +5 % there but made New Super Mario Bros. 2.5 % slower; the four-scene profile
   has no loss in any measured scene.
-- Behaviour: the traces (`trace=1`) of SM64DS gameplay and transition, objtests, gx3dtests and dmagxtests are equal to the `off`
-  build line by line, and the CPU test ROMs (armwrestler, rockwrestler; jit=0 and jit=2) are equal to the PC baseline (34 of 34).
-- `trace=1` runs about 30 % slower in the `use` build than in `off` (the trace code is cold in the profile, which was taken with
-  tracing off), so a time-limited trace run covers fewer frames. For long trace work use `PGO=off`.
+- Behaviour, for both profiled builds: the traces (`trace=1`) of SM64DS gameplay and transition, objtests, gx3dtests and
+  dmagxtests are equal to the `off` build line by line, and the CPU test ROMs (armwrestler, rockwrestler; jit=0 and jit=2) are
+  equal to the PC baseline (34 of 34).
+- `trace=1` is slower in the profiled builds than in `off` (the trace code is cold: the profile was taken with tracing off): a
+  50 s trace run covers about 70 % of the `off` build's frames without `-fprofile-partial-training` and 83-89 % with it, so a
+  time-limited trace run covers fewer frames. For long trace work use `PGO=off`.

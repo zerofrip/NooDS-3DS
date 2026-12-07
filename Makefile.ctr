@@ -47,15 +47,18 @@ ARCH	:=	-march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft
 
 #---------------------------------------------------------------------------------
 # profile-guided optimisation (docs/PGO_3DS.md), make -f Makefile.ctr PGO=<mode>:
-#   use (default): the profile in pgo/3ds; a function changed since the profile was taken is compiled without it (warning
-#        coverage-mismatch), a file without a profile likewise
+#   use (default): the profile in pgo/3ds. A stale profile never fails the build: moved lines only warn ("source locations ...
+#        have changed", profile still used); a function whose control flow changed warns ("does not match its profile data")
+#        and is compiled without its profile; a file without a profile is compiled without one
+#        -fprofile-partial-training: code the training never ran is optimised as without a profile, not for size
 #   gen: the instrumented build noods-3ds-pgogen.3dsx (adds tools/pgo), which writes its counters to sdmc:/pgo when it exits
 #   off: no profile, noods-3ds-nopgo.3dsx
 # Each mode has its own build directory; -fprofile-prefix-path makes the profile names the object names (main_3ds.gcda)
+# Objects do not depend on this makefile: after changing flags here, make -f Makefile.ctr clean
 #---------------------------------------------------------------------------------
 PGO		?=	use
 ifeq ($(PGO),use)
-PGOFLAGS	:=	-fprofile-use=$(TOPDIR)/pgo/3ds -fprofile-prefix-path=$(TOPDIR)/$(BUILD) -fprofile-correction \
+PGOFLAGS	:=	-fprofile-use=$(TOPDIR)/pgo/3ds -fprofile-prefix-path=$(TOPDIR)/$(BUILD) -fprofile-correction -fprofile-partial-training \
 			-Wno-missing-profile -Wno-error=coverage-mismatch
 else ifeq ($(PGO),gen)
 TARGET		:=	noods-3ds-pgogen
@@ -97,7 +100,9 @@ ifneq ($(BUILD),$(notdir $(CURDIR)))
 export OUTPUT	:=	$(CURDIR)/$(TARGET)
 export TOPDIR	:=	$(CURDIR)
 
-export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
+# sources and include directories reach the compiler relative to the build directory (one level down): GCC hashes the source
+# path into the profile's line checksums, so absolute paths would tie pgo/3ds to one checkout path (docs/PGO_3DS.md)
+export VPATH	:=	$(foreach dir,$(SOURCES),../$(dir)) \
 			$(foreach dir,$(DATA),$(CURDIR)/$(dir)) \
 			$(foreach dir,$(GRAPHICS),$(CURDIR)/$(dir)) \
 			$(foreach dir,$(SHADERS),$(CURDIR)/$(dir))
@@ -135,9 +140,9 @@ export OFILES		:=	$(OFILES_BIN) $(OFILES_SRC)
 export HFILES_BIN	:=	$(addsuffix .h,$(subst .,_,$(BINFILES))) \
 			$(PICAFILES:.v.pica=_shbin.h)
 
-export INCLUDE		:=	$(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
+export INCLUDE		:=	$(foreach dir,$(INCLUDES),-I../$(dir)) \
 			$(foreach dir,$(LIBDIRS),-I$(dir)/include) \
-			-I$(CURDIR)/$(BUILD)
+			-I.
 
 export LIBPATHS		:=	$(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 
@@ -168,6 +173,12 @@ $(OUTPUT).3dsx	:	$(OUTPUT).elf
 $(OUTPUT).elf	:	$(OFILES)
 
 $(OFILES_SRC)	:	$(HFILES_BIN)
+
+# PGO=use: a new or changed profile rebuilds every object (an object does not otherwise depend on its .gcda); after deleting a
+# profile file, make clean
+ifeq ($(PGO),use)
+$(OFILES_SRC)	:	$(wildcard $(TOPDIR)/pgo/3ds/*.gcda)
+endif
 
 #---------------------------------------------------------------------------------
 # you need a rule like this for each extension you use as binary data
