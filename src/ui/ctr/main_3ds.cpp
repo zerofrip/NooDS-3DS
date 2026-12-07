@@ -96,6 +96,9 @@ static const char *const kViewName[5] = { "", "  [1 vsync]", "  [2 cpu merge]", 
 static int g_gpuMerge = 1;   // options.txt merge=0: the CPU alpha pass instead of the GPU merge (mask texture + alpha test; 1.8 ms against 10.3 ms on the console)
 static char g_rom[256] = "";   // options.txt rom=<path>: load this ROM without the chooser (automated tests)
 static int g_exitAfter = 0;    // options.txt exitafter=<s>: leave the app after this many seconds (automated tests)
+// tools/pgo/pgo_gen.cpp, linked into PGO=gen builds only (Makefile.ctr, docs/PGO_3DS.md): writes the profile counters; null in
+// every other build
+extern "C" void noodsPgoDump(void) __attribute__((weak));
 static void readOptions() {
     FILE *f = fopen("sdmc:/noods/options.txt", "r");
     if (!f) return;
@@ -315,6 +318,8 @@ int main() {
     g_textBuf = C2D_TextBufNew(4096);
 
     readOptions();
+    // PGO=gen: the 2D scanlines on the main thread (libgcov's indirect-call profiler faults on core 2: its thread-local state)
+    if (noodsPgoDump) { g_thread2D = 0; logf("PGO=gen build: profile to sdmc:/pgo at exit, thread2d=0\n"); }
     std::string rom = g_rom[0] ? std::string(g_rom) : chooseRom();
     if (rom.empty()) { C2D_Fini(); C3D_Fini(); gfxExit(); return 0; }
     logf("rom %s\n", rom.c_str());
@@ -769,6 +774,8 @@ int main() {
     }
 
     logf("exit\n");
+    // PGO=gen: writing and merging the profile takes longer than the watchdog's 5 s (it killed the process mid-dump on the console)
+    if (noodsPgoDump) { g_wdPause = true; noodsPgoDump(); logf("PGO profile written\n"); }
     if (g_log) fclose(g_log);
     C2D_TextBufDelete(g_textBuf);
     C2D_Fini();

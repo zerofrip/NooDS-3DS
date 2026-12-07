@@ -29,6 +29,8 @@ firmware.bin
 gba_bios.bin
 sd.img
 build-3ds/
+build-3ds-pgogen/
+build-3ds-nopgo/
 *.3dsx
 *.elf
 *.smdh

@@ -45,7 +45,32 @@ APP_AUTHOR	:=	Hydr8gon and contributors
 #---------------------------------------------------------------------------------
 ARCH	:=	-march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft
 
-CFLAGS	:=	-g -Wall -O3 -mword-relocations \
+#---------------------------------------------------------------------------------
+# profile-guided optimisation (docs/PGO_3DS.md), make -f Makefile.ctr PGO=<mode>:
+#   use (default): the profile in pgo/3ds; a function changed since the profile was taken is compiled without it (warning
+#        coverage-mismatch), a file without a profile likewise
+#   gen: the instrumented build noods-3ds-pgogen.3dsx (adds tools/pgo), which writes its counters to sdmc:/pgo when it exits
+#   off: no profile, noods-3ds-nopgo.3dsx
+# Each mode has its own build directory; -fprofile-prefix-path makes the profile names the object names (main_3ds.gcda)
+#---------------------------------------------------------------------------------
+PGO		?=	use
+ifeq ($(PGO),use)
+PGOFLAGS	:=	-fprofile-use=$(TOPDIR)/pgo/3ds -fprofile-prefix-path=$(TOPDIR)/$(BUILD) -fprofile-correction \
+			-Wno-missing-profile -Wno-error=coverage-mismatch
+else ifeq ($(PGO),gen)
+TARGET		:=	noods-3ds-pgogen
+BUILD		:=	build-3ds-pgogen
+SOURCES		+=	tools/pgo
+PGOFLAGS	:=	-fprofile-generate=sdmc:/pgo -fprofile-prefix-path=$(TOPDIR)/$(BUILD) -fprofile-update=single
+else ifeq ($(PGO),off)
+TARGET		:=	noods-3ds-nopgo
+BUILD		:=	build-3ds-nopgo
+PGOFLAGS	:=
+else
+$(error PGO must be use, gen or off)
+endif
+
+CFLAGS	:=	-g -Wall -O3 $(PGOFLAGS) -mword-relocations \
 		-ffunction-sections \
 		$(ARCH)
 
@@ -54,7 +79,7 @@ CFLAGS		+=	$(INCLUDE) -D__3DS__
 CXXFLAGS	:=	$(CFLAGS) -fno-rtti -std=gnu++17 -DLOG_LEVEL=0
 
 ASFLAGS		:=	-g $(ARCH)
-LDFLAGS		=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+LDFLAGS		=	-specs=3dsx.specs -g $(PGOFLAGS) $(ARCH) -Wl,-Map,$(notdir $*.map)
 
 LIBS		:=	-lcitro2d -lcitro3d -lctru -lm
 LIBDIRS		:=	$(CTRULIB)
