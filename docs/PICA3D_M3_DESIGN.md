@@ -1517,8 +1517,16 @@ Status of section 16 (2026-12-01): implemented as designed (`pica3d.cpp`, log li
   channel difference 2 with DF2 maximum 3/128 (allowed 3 * 63 / 128 + 1 = 2.5). Mutation check on T8: leaving out the fog-0 marks
   (`p3ddebug=2048`) fogs the translucent fog-0 quad (1.6 % of the pixels differ), the clear rectangle (4096) leaves the clear plane and the
   translucent quad over it unfogged (38.9 %), the once-only code (8192) fogs the fog-1 decal twice (2.1 %).
-- V2: T1-T7 unchanged (0 differing pixels); the SM64DS and Pokemon B2 states unchanged. V2b (a game scene with fog) is open.
-- V3: 16.8 frames per second in the SM64DS state check.
+- V2: T1-T7 unchanged (0 differing pixels); the SM64DS and Pokemon B2 states unchanged.
+- V2b (2026-12-08, console, `3ds-port` 2c958a9): SM64DS EUR state saved by the owner, DISP3DCNT 0x0699 (fog on, shift 6), 685 polygons, 668
+  of them with the fog bit. The game draws one 3D frame after the state load and no further one (the same in the software renderer), so
+  the comparison is that first frame (`dump3d=1`). 9.3 against the software renderer: coverage mismatch 0, colour difference above 4
+  2.1-2.2 % per sample class (pass). Counters: DF1 1 (alpha not fogged), DF2 max 3/128, DF3-DF7 0. Fog pass off (`p3ddebug=16384`):
+  5.2-5.5 %. Fog alone: of the 11.1 % of the samples that fog changes in the reference, those whose unfogged colours agree (reference
+  and console both with fog off, 14182 samples) differ by at most 2 per channel after fogging (0 above 4; DF2 bound 2.5); the rest
+  differ already without fog (edges and textures, 2.4 % of the samples with fog off).
+- V3: 16.8 frames per second in the SM64DS state check. The frames per second with the post-pass on and off are still open: the V2b
+  state draws a single 3D frame.
 
 ## 17. M3c addendum C: edge marking (2026-12-01, revision 3)
 Reference semantics (the software renderer, `finishScanline` edge block, the attribute writes in `drawPolygon`, the clear in `drawScanline1`):
