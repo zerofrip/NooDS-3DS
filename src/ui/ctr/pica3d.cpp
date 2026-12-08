@@ -395,9 +395,10 @@ namespace {
     // polygon) was several texels off at the near end of a polygon whose w changes a lot (SM64DS, ground beside the camera:
     // w 13296 to 107000, 3 texels). dS/dT receive s - s', t - t' (1/16 texels). If P - d lies near or beyond the polygon's
     // horizon at a vertex (q - grad(q).d <= q / 2; not reached in the scenes seen) the denominator is held at q / 2 and no
-    // vertex is scaled. The scaled weights apply to every interpolated output, so vertex colours are taken at P - d too
-    // (NooDS's position; the deviation from before is about grad(1 / w).d * w times the polygon's colour span, well under one
-    // 6-bit level). W-buffer polygons (noScale) are never scaled: their depth is clip z = -w / 2^24 taken without the divide
+    // vertex is scaled. The scaled weights apply to every interpolated output: vertex colours keep their vertex values and
+    // are only interpolated with the weights of P - d, so they stay the colour at the sample centre P (as unscaled), changed
+    // by about grad(1 / w).d * w times (perspective minus screen-linear colour), well under one 6-bit level; they are not
+    // moved to NooDS's position. W-buffer polygons (noScale) are never scaled: their depth is clip z = -w / 2^24 taken without the divide
     // and interpolated with the same weights, so scaling would move the depth inside the polygon by a polygon-dependent
     // amount (coplanar polygons with different vertices, or next to unscaled ones, would no longer agree: decal order); they
     // keep the per-vertex values, exact at the vertices only. The 1/16 nudge grows with the w spread (below). debug 1048576:

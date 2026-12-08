@@ -1725,8 +1725,10 @@ front of the camera, w 13296 to 107000 across one polygon) the near side was abo
   alone are exact only at the vertices (Fable review of revision 1: at a polygon's middle the old error stays). Each vertex's clip
   position (x, y, z, w) is therefore scaled by q / (q - grad(q).d): the screen position and z / w stay the same, and the PICA's weights
   become those of P - d, which makes the interpolated coordinates exact inside the polygon. The scaled weights apply to every
-  interpolated output: vertex colours are taken at P - d too (NooDS's position; the change is about grad(1 / w).d * w times the
-  polygon's colour span, well under one 6-bit level). If P - d lies near or beyond the polygon's horizon at a vertex (q - grad(q).d
+  interpolated output. Vertex colours keep their vertex values and are only interpolated with the weights of P - d: they stay the
+  colour at the sample centre P, as in unscaled polygons, changed by grad(1 / w).d * w / (1 - grad(1 / w).d * w) times (perspective
+  minus screen-linear colour), at most about grad(1 / w).d * w times the polygon's colour span, well under one 6-bit level; they are
+  not moved to NooDS's position. If P - d lies near or beyond the polygon's horizon at a vertex (q - grad(q).d
   <= q / 2; not reached in the scenes seen) the denominator is held at q / 2 and no vertex is scaled.
 - W-buffer polygons are never scaled (revision 3, Fable review of revision 2). Their depth is clip z = -w / 2^24 taken without the
   divide and interpolated with the same weights, so with scaled weights the depth inside the polygon would move by an amount that
