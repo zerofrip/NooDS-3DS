@@ -385,6 +385,66 @@ namespace {
         C3D_TexBind(0, t);
     }
 
+    // Texture-coordinate offsets per vertex (design 18): the vertex's texture coordinates become the ones at its
+    // screen position minus d = (0.5, yc), so the PICA, sampling at sample centres, takes NooDS's texel at the integer position.
+    // s / w and 1 / w are planes in screen space (through the first three vertices): with q = w0 / w and r = s * q the value
+    // at P - d is (r - grad(r).d) / (q - grad(q).d), exact at each vertex. Between the vertices the PICA interpolates with
+    // its own 1 / w weights, which belong to P, not P - d; so wk receives per vertex the factor q / (q - grad(q).d) by which
+    // the caller scales the whole clip position (x, y, z, w: same screen position and z / w), which makes the weights those
+    // of P - d and the interpolated coordinates exact everywhere. The affine gradient used before (one offset for the whole
+    // polygon) was several texels off at the near end of a polygon whose w changes a lot (SM64DS, ground beside the camera:
+    // w 13296 to 107000, 3 texels). dS/dT receive s - s', t - t' (1/16 texels). If P - d lies near or beyond the polygon's
+    // horizon at a vertex (q - grad(q).d <= q / 2; not reached in the scenes seen) the denominator is held at q / 2 and no
+    // vertex is scaled. The scaled weights apply to every interpolated output: vertex colours keep their vertex values and
+    // are only interpolated with the weights of P - d, so they stay the colour at the sample centre P (as unscaled), changed
+    // by about grad(1 / w).d * w times (perspective minus screen-linear colour), well under one 6-bit level; they are not
+    // moved to NooDS's position. W-buffer polygons (noScale) are never scaled: their depth is clip z = -w / 2^24 taken without the divide
+    // and interpolated with the same weights, so scaling would move the depth inside the polygon by a polygon-dependent
+    // amount (coplanar polygons with different vertices, or next to unscaled ones, would no longer agree: decal order); they
+    // keep the per-vertex values, exact at the vertices only. The 1/16 nudge grows with the w spread (below). debug 1048576:
+    // the affine offset (the old rule, no extra nudge); debug 2097152: no clip scaling (wk = 1) for any polygon.
+    // Out of line to keep renderFrame small; renderFrame still loses its PGO profile until the next regeneration (docs/PGO_3DS.md)
+    __attribute__((noinline)) void texOffsets(const Vertex *const *v, int n, float yc, float *dS, float *dT, float *wk, bool noScale) {
+        double x0 = v[0]->x, y0 = v[0]->y, x1 = v[1]->x - x0, y1 = v[1]->y - y0, x2 = v[2]->x - x0, y2 = v[2]->y - y0;
+        // Only grad(a) . d is used, d = (0.5, yc): one reciprocal of the determinant for all planes (the divides are this
+        // function's cost: 29 cycles each on the VFP11, about 23 per quad before)
+        double id = 1.0 / (x1 * y2 - x2 * y1), dx = 0.5 * id, dy = yc * id;
+        auto gd = [&](double a1, double a2) { return (a1 * y2 - a2 * y1) * dx + (x1 * a2 - x2 * a1) * dy; };
+        bool flat = true;
+        for (int k = 1; k < n; k++) flat &= v[k]->w == v[0]->w;
+        if (flat || (Pica3D::debug & 1048576)) {
+            // Affine: with all w equal the rule below gives this (q = 1, no clip scaling, no nudge). debug 1048576: for every polygon
+            float gs = (float)gd(v[1]->s - v[0]->s, v[2]->s - v[0]->s), gt = (float)gd(v[1]->t - v[0]->t, v[2]->t - v[0]->t);
+            for (int k = 0; k < n; k++) { dS[k] = gs; dT[k] = gt; wk[k] = 1.0f; }
+            return;
+        }
+        // q = w0 / w (relative, so the planes stay well scaled for any w), r = s * q, u = t * q
+        double q[10], qmin, qmax;
+        for (int k = 0; k < n; k++) q[k] = (double)v[0]->w / v[k]->w;
+        qmin = qmax = q[0];
+        for (int k = 1; k < n; k++) { qmin = q[k] < qmin ? q[k] : qmin; qmax = q[k] > qmax ? q[k] : qmax; }
+        double gq = gd(q[1] - q[0], q[2] - q[0]);
+        double gr = gd(v[1]->s * q[1] - v[0]->s * q[0], v[2]->s * q[2] - v[0]->s * q[0]);
+        double gu = gd(v[1]->t * q[1] - v[0]->t * q[0], v[2]->t * q[2] - v[0]->t * q[0]);
+        // Plus 0.25 unit (1/64 texel) per unit of w spread (max / min - 1, at most 1): with the exact offset a sample on an edge
+        // whose coordinate is a texel boundary (tiled ground) is decided by the 1/256-texel nudge alone, and the PICA's error
+        // in its perspective interpolation is larger (Pokemon B2 state v1: a dark row along a ground edge at t = 64 texels, w
+        // spread 2). A larger nudge for every polygon (1/64 or 1/32 texel) made the Pokemon B2
+        // overworld state 3-6 % different instead of 0.33 %: there NooDS's own values lie just below texel boundaries
+        double spread = qmax / qmin - 1, e = 0.25 * (spread < 1 ? spread : 1);
+        // s - s' = (grad(r).d - s * grad(q).d) / (q - grad(q).d), the same as s - (r - grad(r).d) / (q - grad(q).d)
+        bool scale = !noScale && !(Pica3D::debug & 2097152);
+        for (int k = 0; k < n; k++) {
+            double qq = q[k] - gq, den = qq > 0.5 * q[k] ? qq : 0.5 * q[k], r = 1.0 / den;
+            if (qq <= 0.5 * q[k]) scale = false;
+            dS[k] = (float)((gr - v[k]->s * gq) * r - e);
+            dT[k] = (float)((gu - v[k]->t * gq) * r - e);
+            wk[k] = (float)(q[k] * r);
+        }
+        if (!scale)
+            for (int k = 0; k < n; k++) wk[k] = 1.0f;
+    }
+
     void evictTextures() {
         if (texBytesTotal <= TEX_BUDGET) return;
         for (auto it = texCache.begin(); it != texCache.end() && texBytesTotal > TEX_BUDGET * 3 / 4; ) {
@@ -555,8 +615,8 @@ namespace {
                 float a = p.alpha / 63.0f;
                 // Texture coordinates half a sample back along the polygon's screen gradient: the PICA samples them at sample
                 // centres, NooDS at integer positions (coverage already matches; Pokemon B2 battle sprites: every other row
-                // one texel off). Gradient of the plane through the first three vertices (affine; small error with perspective)
-                float sOff = 0, tOff = 0;
+                // one texel off). Per vertex, perspective-correct (texOffsets)
+                float sOff = 0, tOff = 0, dS[10] = {}, dT[10] = {}, wk[10] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
                 // Geometry moved down by 7/16 row: the PICA tests coverage at sample centres (y + 0.5), NooDS at the row (y). Without it
                 // the PICA covered an extra row under nearly horizontal top edges, with texture coordinates outside the polygon (Pokemon B2
                 // state of 2026-12-01: a dark one-row line, the texture's opposite edge). Not a full half row: a centre exactly on an
@@ -566,12 +626,9 @@ namespace {
                     float x0 = v[0]->x, y0 = v[0]->y, x1 = v[1]->x - x0, y1 = v[1]->y - y0, x2 = v[2]->x - x0, y2 = v[2]->y - y0;
                     float det = x1 * y2 - x2 * y1;
                     if (det > 0.5f || det < -0.5f) {
-                        float s1 = v[1]->s - v[0]->s, s2 = v[2]->s - v[0]->s, t1 = v[1]->t - v[0]->t, t2 = v[2]->t - v[0]->t;
-                        // 0.5 * ds/dx + (0.5 - ys) * ds/dy: the geometry is moved down by ys rows (below), so the sample centre lies
+                        // (0.5, 0.5 - ys): the geometry is moved down by ys rows (below), so the sample centre lies
                         // (0.5, 0.5 - ys) from NooDS's sample position
-                        float yc = 0.5f - ys;
-                        sOff = (0.5f * (s1 * y2 - s2 * y1) + yc * (x1 * s2 - x2 * s1)) / det;
-                        tOff = (0.5f * (t1 * y2 - t2 * y1) + yc * (x1 * t2 - x2 * t1)) / det;
+                        texOffsets(v, p.size, 0.5f - ys, dS, dT, wk, p.wBuffer);
                     }
                     // Plus 1/256 texel: NooDS lands exactly on texel edges at exact scales (2x sprites) and takes that texel;
                     // the PICA's interpolation error could fall just below it
@@ -580,13 +637,16 @@ namespace {
                 }
                 for (int k = 1; k + 1 < p.size; k++) {
                     const Vertex *tri[3] = { v[0], v[k], v[k + 1] };
+                    const int ti[3] = { 0, k, k + 1 };
                     for (int j = 0; j < 3; j++) {
                         const Vertex *s = tri[j];
                         // Clip w is the DS w scaled by 2^-12 (x, y and z-buffer z with it, so the projection and the perspective
                         // weights are unchanged): DS w reaches 2^24, and with it the PICA dropped pixels in ragged patches of large
                         // far polygons (SM64DS state of 2026-12-01, P1 and P3; not a depth-test effect). W-buffer z = -w / 2^24 is
                         // taken without the divide, so it keeps the unscaled w; it stays inside [-w', 0] because 2^-24 <= 2^-12
-                        float w = (float)s->w * (1.0f / 4096.0f);
+                        // (W-buffer polygons are never scaled by wk, so w' is the 2^-12 one there)
+                        // Times wk (design 18): the same screen position and z / w, the texture weights of the NooDS position
+                        float w = (float)s->w * (1.0f / 4096.0f) * wk[ti[j]];
                         VtxTc &oc = tbuf[nv];
                         Vtx &o = vbuf[nv++];
                         o.x = (s->x / 256.0f - 1.0f) * w;
@@ -605,8 +665,8 @@ namespace {
                         o.g = ((s->color >> 6) & 0x3F) / 63.0f;
                         o.b = ((s->color >> 12) & 0x3F) / 63.0f;
                         o.a = a;
-                        oc.s = te ? (s->s - sOff) / (16.0f * p.sizeS) : 0;
-                        oc.t = te ? 1.0f - (s->t - tOff) / (16.0f * p.sizeT) : 0;
+                        oc.s = te ? (s->s - sOff - dS[ti[j]]) / (16.0f * p.sizeS) : 0;
+                        oc.t = te ? 1.0f - (s->t - tOff - dT[ti[j]]) / (16.0f * p.sizeT) : 0;
                     }
                     st.triangles++;
                 }
