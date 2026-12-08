@@ -1406,7 +1406,8 @@ Status (2026-12-01): implemented as designed (`pica3d.cpp`; counters in the log 
   (`p3ddebug=896`: P1, a and b left out): T6 differs in 12.5 % of the pixels, at the ID-5 object (a), the translucent ID-5 quad (b) and the
   strip (P1); the deviation counters stay 0 in T6.
 - V2: the two states of 2026-12-01 give the same numbers as before (SM64DS 2.7 %, Pokemon B2 0.2-0.6 %, no coverage mismatch in SM64DS);
-  game scenes with shadows are open (states from the owner).
+  game scenes with shadows: the SM64DS fog state of section 16 V2b (2026-12-08) has 50 shadow polygons; its single 3D frame passes 9.3
+  (coverage mismatch 0, colour difference above 4 2.1-2.2 %), deviations D1 0 D2 3 D3 0 D5 0 D6 0.
 - V3: 16.5-17.0 frames per second in the SM64DS state check (16.7 before).
 
 ## 15. Row sampling offset (2026-12-01)
