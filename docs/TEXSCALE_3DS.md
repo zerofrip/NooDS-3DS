@@ -25,7 +25,7 @@ is clamped to 0..1000.
 - A job is dropped when its entry was evicted or its content changed before the job finished (the new content has its own job).
 - The border is filled the way the polygon that caused the decode samples the texture (repeat, mirrored repeat for DS flip, or
   clamp), so the scaled edges of a repeating texture continue into the next tile. A later polygon that wraps the same texture
-  differently still gets this copy (counted as "wrap differs").
+  differently still gets this copy (counted as "wrap differs"; flip counts only with repeat, as the DS ignores it otherwise).
 - Alpha: xBRZ in ARGB mode when the texture has a texel with alpha below 255, RGB mode otherwise. In RGB mode xBRZ writes
   alpha 0 into the pixels it blends, so the swizzle sets alpha 255 for every texel of an RGB-mode job (without this, the
   alpha test discarded the blended texels and opaque textures were drawn with holes along every edge). For formats whose texels are
@@ -33,9 +33,13 @@ is clamped to 0..1000.
   thresholded at 128 back to 0 or 255, so the opaque/translucent passes are the same as without scaling. A3I5 and A5I3 keep
   the scaled alpha levels.
 - Not scaled: a texture larger than 512 texels on a side (the 2x copy would exceed the PICA's 1024) or larger than 256 x 256
-  texels (time), and a texture that changed again within 30 frames (animated: not scaled by decodes in the next 300 frames). A job is only queued by a decode, so an animated texture that
-  then stays unchanged keeps its plain copy until it changes again or is evicted and decoded anew.
-- Memory: the 2x copy is 4 times the decode and counts towards the cache budget (16 MB); eviction frees both.
+  texels (time), and a texture that changed again within 30 frames (animated: not scaled by decodes in the next 300 frames). A job is
+  only queued by a decode, so a texture that then stays unchanged gets one re-decode once the 300 frames have passed, which queues
+  its job (counted as "rescan").
+- Memory: the 2x copy is 4 times the decode and counts towards the cache budget (16 MB); eviction frees both. The queued jobs hold
+  their source with border and, once started, the 2x result (20 bytes per padded source texel, 1.35 MB for 256 x 256); a decode
+  whose job would take the queue above 4 MB is left unscaled ("queue full") and retried by one re-decode 60 frames later. A failed
+  allocation of a job's buffers leaves the texture unscaled ("no memory") instead of ending the app (`std::bad_alloc` is caught).
 
 ## xBRZ
 
@@ -69,7 +73,7 @@ profile regeneration. With `texscale=1` SM64DS loses about 4% more (scaling time
 ## Log
 
 With `texscale=1` the per-second log has a line after the texture line:
-`pica3d texscale per second: scaled N unscaled (animated) N dropped N no memory N wrap differs N | ms per frame X`.
+`pica3d texscale per second: scaled N unscaled (animated) N dropped N no memory N wrap differs N queue full N rescan N | ms per frame X`.
 
 ## PGO
 

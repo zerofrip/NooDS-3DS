@@ -30,6 +30,7 @@
 #include "xbrz/xbrz.h"
 #include <deque>
 #include <vector>
+#include <new>
 #include "../../core/settings.h"
 #include "pica3d_shbin.h"
 #include "display3d_shbin.h"
@@ -171,6 +172,16 @@ namespace {
     struct ScaleJob { uint64_t key, hash; int w, h; uint32_t wrap; bool argb, binaryAlpha; int row = 0;
                       std::vector<uint32_t> src, dst; };
     std::deque<ScaleJob> scaleQueue;
+    // Bytes the queued jobs hold or will hold (source with border, and the 2x result: 20 bytes per padded source texel); a
+    // decode is left unscaled while that would exceed SCALE_QUEUE_CAP, so the queue cannot exhaust the heap
+    uint32_t scaleQueuedBytes = 0;
+    const uint32_t SCALE_QUEUE_CAP = 4 << 20;
+    inline uint32_t jobBytes(int w, int h) { return 20u * (w + 2 * SCALE_PAD) * (h + 2 * SCALE_PAD); }
+    void popScaleJob() { scaleQueuedBytes -= jobBytes(scaleQueue.front().w, scaleQueue.front().h); scaleQueue.pop_front(); }
+    // The wrap mode a border is built for: the DS ignores flip without repeat (wrapIndex clamps), so flip only counts with repeat
+    inline uint32_t borderWrap(const _Polygon &p) {
+        return p.repeatS | ((p.repeatS && p.flipS) << 1) | (p.repeatT << 2) | ((p.repeatT && p.flipT) << 3);
+    }
     ScaleJob pendingScale;            // set by decode(), queued by texture() with the key and hash
     bool hasPendingScale = false;
 
@@ -256,8 +267,27 @@ namespace {
         e.lastDecode = frameCounter;
         e.hiOk = false;                                   // the old 2x copy no longer matches
         if (scale && frameCounter < e.noScaleUntil) { scale = false; Pica3D::stats.texScaleSkipped++; }
+        // The queue's byte cap (a job queued for this key is replaced in texture(), so its bytes do not count)
+        if (scale) {
+            uint32_t own = 0;
+            for (const ScaleJob &q : scaleQueue) {
+                auto f = texCache.find(q.key);
+                if (f != texCache.end() && &f->second == &e) own += jobBytes(q.w, q.h);
+            }
+            // Over the cap: retried by one re-decode after 60 frames (the rescan in texture()), like a once-animated texture
+            if (scaleQueuedBytes - own + jobBytes(w, hgt) > SCALE_QUEUE_CAP) {
+                scale = false;
+                e.noScaleUntil = frameCounter + 60;
+                Pica3D::stats.texScaleQueueFull++;
+            }
+        }
         ScaleJob job;
-        if (scale) { job.w = w; job.h = hgt; job.src.resize((w + 2 * SCALE_PAD) * (hgt + 2 * SCALE_PAD)); }
+        if (scale) {
+            // A failed allocation leaves the texture unscaled (counted as no memory) instead of ending the app
+            try { job.src.resize((w + 2 * SCALE_PAD) * (hgt + 2 * SCALE_PAD)); }
+            catch (const std::bad_alloc &) { scale = false; job.src = std::vector<uint32_t>(); Pica3D::stats.texScaleNoMem++; }
+            if (scale) { job.w = w; job.h = hgt; }
+        }
         const int pw = w + 2 * SCALE_PAD;
         bool anyAlpha = false;
         for (int t = 0; t < hgt; t++) {
@@ -283,7 +313,7 @@ namespace {
                     int ss = wrapIndex(s, w, p.repeatS, p.flipS), tt = wrapIndex(t, hgt, p.repeatT, p.flipT);
                     job.src[(t + SCALE_PAD) * pw + s + SCALE_PAD] = job.src[(tt + SCALE_PAD) * pw + ss + SCALE_PAD];
                 }
-            job.wrap = p.repeatS | (p.flipS << 1) | (p.repeatT << 2) | (p.flipT << 3);
+            job.wrap = borderWrap(p);
             job.argb = anyAlpha;
             job.binaryAlpha = p.textureFmt != 1 && p.textureFmt != 6;   // A3I5 and A5I3 keep their alpha levels
             pendingScale = std::move(job);
@@ -301,9 +331,12 @@ namespace {
         while (!scaleQueue.empty()) {
             ScaleJob &j = scaleQueue.front();
             auto it = texCache.find(j.key);
-            if (it == texCache.end() || it->second.hash != j.hash) { scaleQueue.pop_front(); st.texScaleDropped++; continue; }
+            if (it == texCache.end() || it->second.hash != j.hash) { popScaleJob(); st.texScaleDropped++; continue; }
             const int pw = j.w + 2 * SCALE_PAD, ph = j.h + 2 * SCALE_PAD;
-            if (j.dst.empty()) j.dst.resize(4 * pw * ph);
+            if (j.dst.empty()) {
+                try { j.dst.resize(4 * pw * ph); }
+                catch (const std::bad_alloc &) { popScaleJob(); st.texScaleNoMem++; continue; }
+            }
             if (j.row < ph) {
                 int last = std::min(j.row + std::max(4, SCALE_TEXELS / pw), ph);
                 xbrz::scale(2, j.src.data(), j.dst.data(), pw, ph, j.argb ? xbrz::ColorFormat::ARGB : xbrz::ColorFormat::RGB,
@@ -340,7 +373,7 @@ namespace {
                     st.texScaled++;
                 }
                 else st.texScaleNoMem++;
-                scaleQueue.pop_front();
+                popScaleJob();
             }
             if (svcGetSystemTick() - t0 >= limit) break;
         }
@@ -357,7 +390,11 @@ namespace {
             uint64_t h = texHash(r, p);
             st.hashTicks += svcGetSystemTick() - t0;
             e.seenFrame = frameCounter;
-            if (!e.ok || h != e.hash) {
+            // A texture left unscaled as animated or for a full queue (noScaleUntil) that has not changed since gets one re-decode
+            // once that time has passed, which queues its job (a job is only queued by a decode)
+            bool rescan = e.ok && h == e.hash && e.noScaleUntil && frameCounter >= e.noScaleUntil && !e.hiOk;
+            if (rescan) { e.noScaleUntil = 0; e.lastDecode = 0; st.texScaleRescan++; }   // lastDecode 0: the rescan is not a change (animation check)
+            if (!e.ok || h != e.hash || rescan) {
                 uint64_t t1 = svcGetSystemTick();
                 Pica3D::stage = 105;
                 if (!decode(r, p, e)) return nullptr;
@@ -365,7 +402,12 @@ namespace {
                 if (hasPendingScale) {
                     hasPendingScale = false;
                     pendingScale.key = key; pendingScale.hash = h;
-                    for (auto q = scaleQueue.begin(); q != scaleQueue.end(); ) q = (q->key == key) ? scaleQueue.erase(q) : q + 1;
+                    for (auto q = scaleQueue.begin(); q != scaleQueue.end(); ) {
+                        if (q->key != key) { ++q; continue; }
+                        scaleQueuedBytes -= jobBytes(q->w, q->h);
+                        q = scaleQueue.erase(q);
+                    }
+                    scaleQueuedBytes += jobBytes(pendingScale.w, pendingScale.h);
                     scaleQueue.push_back(std::move(pendingScale));
                 }
                 st.texDecoded++;
@@ -373,7 +415,7 @@ namespace {
             }
             else st.texCached++;
         }
-        if (e.hiOk && e.hiWrap != (uint32_t)(p.repeatS | (p.flipS << 1) | (p.repeatT << 2) | (p.flipT << 3))) st.texScaleWrapDiff++;
+        if (e.hiOk && e.hiWrap != borderWrap(p)) st.texScaleWrapDiff++;
         return &e;
     }
 
@@ -1225,6 +1267,7 @@ namespace {
         a.frames += d.frames; a.polygons += d.polygons; a.triangles += d.triangles; a.drawCalls += d.drawCalls;
         a.texDecoded += d.texDecoded; a.texCached += d.texCached; a.hashTicks += d.hashTicks; a.decodeTicks += d.decodeTicks;
         a.texScaled += d.texScaled; a.texScaleSkipped += d.texScaleSkipped; a.texScaleDropped += d.texScaleDropped;
+        a.texScaleQueueFull += d.texScaleQueueFull; a.texScaleRescan += d.texScaleRescan;
         a.texScaleNoMem += d.texScaleNoMem; a.texScaleWrapDiff += d.texScaleWrapDiff; a.texScaleTicks += d.texScaleTicks;
         a.textured += d.textured; a.shadow += d.shadow; a.wireframe += d.wireframe; a.wbuffer += d.wbuffer; a.depthEqual += d.depthEqual;
         a.skippedW += d.skippedW;
@@ -1541,13 +1584,13 @@ C3D_Tex *Pica3D::image(uint32_t id) { return (id == 1 || id == 2) ? &copies[id -
 void Pica3D::setClipFix(const float m[16]) { memcpy(clipFix, m, sizeof(clipFix)); }
 
 const char *Pica3D::texScaleLine(double ticksPerMs, double frames) {
-    static char line[192];
+    static char line[256];
     line[0] = 0;
     if (!Pica3D::texScale) return line;
     const Pica3DStats &ps = Pica3D::stats;
-    snprintf(line, sizeof line, "pica3d texscale per second: scaled %lu unscaled (animated) %lu dropped %lu no memory %lu wrap differs %lu | ms per frame %.2f\n",
+    snprintf(line, sizeof line, "pica3d texscale per second: scaled %lu unscaled (animated) %lu dropped %lu no memory %lu wrap differs %lu queue full %lu rescan %lu | ms per frame %.2f\n",
              (unsigned long)ps.texScaled, (unsigned long)ps.texScaleSkipped, (unsigned long)ps.texScaleDropped, (unsigned long)ps.texScaleNoMem,
-             (unsigned long)ps.texScaleWrapDiff, ps.texScaleTicks / ticksPerMs / frames);
+             (unsigned long)ps.texScaleWrapDiff, (unsigned long)ps.texScaleQueueFull, (unsigned long)ps.texScaleRescan, ps.texScaleTicks / ticksPerMs / frames);
     return line;
 }
 
