@@ -393,7 +393,7 @@ namespace {
             // A texture left unscaled as animated or for a full queue (noScaleUntil) that has not changed since gets one re-decode
             // once that time has passed, which queues its job (a job is only queued by a decode)
             bool rescan = e.ok && h == e.hash && e.noScaleUntil && frameCounter >= e.noScaleUntil && !e.hiOk;
-            if (rescan) { e.noScaleUntil = 0; st.texScaleRescan++; }
+            if (rescan) { e.noScaleUntil = 0; e.lastDecode = 0; st.texScaleRescan++; }   // lastDecode 0: the rescan is not a change (animation check)
             if (!e.ok || h != e.hash || rescan) {
                 uint64_t t1 = svcGetSystemTick();
                 Pica3D::stage = 105;
