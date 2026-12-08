@@ -29,8 +29,10 @@ struct Pica3DStats {
     uint32_t texDecoded = 0, texCached = 0, texBytes = 0;
     uint64_t hashTicks = 0, decodeTicks = 0;
     // texscale=1 (docs/TEXSCALE_3DS.md): 2x copies completed, decodes left unscaled (animated), jobs dropped (content changed or
-    // evicted first), copies without memory, draws whose wrap mode differs from the one the border was built with; scaling time
+    // evicted first), copies without memory, draws whose wrap mode differs from the one the border was built with; decodes left
+    // unscaled because the queue held its byte cap; re-decodes of a once-animated texture that stayed unchanged; scaling time
     uint32_t texScaled = 0, texScaleSkipped = 0, texScaleDropped = 0, texScaleNoMem = 0, texScaleWrapDiff = 0;
+    uint32_t texScaleQueueFull = 0, texScaleRescan = 0;
     uint64_t texScaleTicks = 0;
     uint32_t textured = 0, shadow = 0, wireframe = 0, wbuffer = 0, depthEqual = 0, skippedW = 0;   // per second, features not (yet) handled
     uint32_t shadowD1 = 0, shadowD2 = 0, shadowD3 = 0, shadowD5 = 0, shadowD6 = 0;   // per second, shadow deviations D1-D6 (design 14)
