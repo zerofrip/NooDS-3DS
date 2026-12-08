@@ -395,10 +395,15 @@ namespace {
     // polygon) was several texels off at the near end of a polygon whose w changes a lot (SM64DS, ground beside the camera:
     // w 13296 to 107000, 3 texels). dS/dT receive s - s', t - t' (1/16 texels). If P - d lies near or beyond the polygon's
     // horizon at a vertex (q - grad(q).d <= q / 2; not reached in the scenes seen) the denominator is held at q / 2 and no
-    // vertex is scaled. The 1/16 nudge grows with the w spread (below). debug 1048576: the affine offset (the old rule, no
-    // extra nudge); debug 2097152: no clip scaling (wk = 1).
+    // vertex is scaled. The scaled weights apply to every interpolated output, so vertex colours are taken at P - d too
+    // (NooDS's position; the deviation from before is about grad(1 / w).d * w times the polygon's colour span, well under one
+    // 6-bit level). W-buffer polygons (noScale) are never scaled: their depth is clip z = -w / 2^24 taken without the divide
+    // and interpolated with the same weights, so scaling would move the depth inside the polygon by a polygon-dependent
+    // amount (coplanar polygons with different vertices, or next to unscaled ones, would no longer agree: decal order); they
+    // keep the per-vertex values, exact at the vertices only. The 1/16 nudge grows with the w spread (below). debug 1048576:
+    // the affine offset (the old rule, no extra nudge); debug 2097152: no clip scaling (wk = 1) for any polygon.
     // Out of line to keep renderFrame small; renderFrame still loses its PGO profile until the next regeneration (docs/PGO_3DS.md)
-    __attribute__((noinline)) void texOffsets(const Vertex *const *v, int n, float yc, float *dS, float *dT, float *wk) {
+    __attribute__((noinline)) void texOffsets(const Vertex *const *v, int n, float yc, float *dS, float *dT, float *wk, bool noScale) {
         double x0 = v[0]->x, y0 = v[0]->y, x1 = v[1]->x - x0, y1 = v[1]->y - y0, x2 = v[2]->x - x0, y2 = v[2]->y - y0;
         // Only grad(a) . d is used, d = (0.5, yc): one reciprocal of the determinant for all planes (the divides are this
         // function's cost: 29 cycles each on the VFP11, about 23 per quad before)
@@ -427,7 +432,7 @@ namespace {
         // overworld state 3-6 % different instead of 0.33 %: there NooDS's own values lie just below texel boundaries
         double spread = qmax / qmin - 1, e = 0.25 * (spread < 1 ? spread : 1);
         // s - s' = (grad(r).d - s * grad(q).d) / (q - grad(q).d), the same as s - (r - grad(r).d) / (q - grad(q).d)
-        bool scale = !(Pica3D::debug & 2097152);
+        bool scale = !noScale && !(Pica3D::debug & 2097152);
         for (int k = 0; k < n; k++) {
             double qq = q[k] - gq, den = qq > 0.5 * q[k] ? qq : 0.5 * q[k], r = 1.0 / den;
             if (qq <= 0.5 * q[k]) scale = false;
@@ -622,7 +627,7 @@ namespace {
                     if (det > 0.5f || det < -0.5f) {
                         // (0.5, 0.5 - ys): the geometry is moved down by ys rows (below), so the sample centre lies
                         // (0.5, 0.5 - ys) from NooDS's sample position
-                        texOffsets(v, p.size, 0.5f - ys, dS, dT, wk);
+                        texOffsets(v, p.size, 0.5f - ys, dS, dT, wk, p.wBuffer);
                     }
                     // Plus 1/256 texel: NooDS lands exactly on texel edges at exact scales (2x sprites) and takes that texel;
                     // the PICA's interpolation error could fall just below it
@@ -638,6 +643,7 @@ namespace {
                         // weights are unchanged): DS w reaches 2^24, and with it the PICA dropped pixels in ragged patches of large
                         // far polygons (SM64DS state of 2026-12-01, P1 and P3; not a depth-test effect). W-buffer z = -w / 2^24 is
                         // taken without the divide, so it keeps the unscaled w; it stays inside [-w', 0] because 2^-24 <= 2^-12
+                        // (W-buffer polygons are never scaled by wk, so w' is the 2^-12 one there)
                         // Times wk (design 18): the same screen position and z / w, the texture weights of the NooDS position
                         float w = (float)s->w * (1.0f / 4096.0f) * wk[ti[j]];
                         VtxTc &oc = tbuf[nv];
