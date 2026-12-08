@@ -1526,8 +1526,17 @@ Status of section 16 (2026-12-01): implemented as designed (`pica3d.cpp`, log li
   5.2-5.5 %. Fog alone: of the 11.1 % of the samples that fog changes in the reference, those whose unfogged colours agree (reference
   and console both with fog off, 14182 samples) differ by at most 2 per channel after fogging (0 above 4; DF2 bound 2.5); the rest
   differ already without fog (edges and textures, 2.4 % of the samples with fog off).
-- V3: 16.8 frames per second in the SM64DS state check. The frames per second with the post-pass on and off are still open: the V2b
-  state draws a single 3D frame.
+- V2b, second state (2026-12-08, moving scene in front of the Chain Chomp, same fog setup): 902 polygons, 887 with the fog bit, 246 shadow
+  polygons; 3D frames 10 and 20. Coverage mismatch 0; colour difference above 4 7.6-7.9 % with fog, 21.7-22.4 % with the fog pass off,
+  and 8.5-8.6 % when the reference and the console both run without fog. So the frame is above the 5 % of 9.3, but not because of fog:
+  fog alone (the samples whose unfogged colours agree, 119393 of the 81.5 % that fog changes) differs by at most 3 per channel, 0 above 4.
+  The non-fog differences: a third in one area in the lower-left corner (2310 samples), textured polygons very close to the camera
+  (w 13296 to 107000 across one polygon), where the console's texels are offset (the error drops with a reference shifted by about
+  (-2, +3) samples) - texture-coordinate interpolation on steep perspective, open (section 12); the rest small areas along edges (65 % of
+  them match a neighbouring reference sample). Counters per second: DF1 and DF5 2-4 (each fog frame), DF2 max 3/128; shadow deviations D2
+  10-20, others 0.
+- V3: 16.8 frames per second in the SM64DS state check. Second V2b state, two runs each: 11.39 frames per second with the post-pass, 11.78
+  without (`p3ddebug=16384`), a 3.3 % cost.
 
 ## 17. M3c addendum C: edge marking (2026-12-01, revision 3)
 Reference semantics (the software renderer, `finishScanline` edge block, the attribute writes in `drawPolygon`, the clear in `drawScanline1`):
