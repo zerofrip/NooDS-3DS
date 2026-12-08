@@ -385,6 +385,46 @@ namespace {
         C3D_TexBind(0, t);
     }
 
+    // Texture-coordinate offsets per vertex (design 18): the vertex's texture coordinates become the ones at its
+    // screen position minus (0.5, yc), so the PICA, sampling at sample centres, takes NooDS's texel at the integer position.
+    // s / w and 1 / w are planes in screen space (through the first three vertices), so the value there is exact for each
+    // vertex; the PICA's perspective interpolation between the vertices then stays within a fraction of a texel. The affine
+    // gradient used before (one offset for the whole polygon) was several texels off at the near end of a polygon whose w
+    // changes a lot (SM64DS, ground beside the camera: w 13296 to 107000, 3 texels). dS/dT receive s - s', t - t' (1/16 texels).
+    // debug 1048576: the affine offset (the old rule). Out of line to keep renderFrame small; renderFrame still loses its PGO
+    // profile until the next regeneration (docs/PGO_3DS.md)
+    __attribute__((noinline)) void texOffsets(const Vertex *const *v, int n, float yc, float *dS, float *dT) {
+        double x0 = v[0]->x, y0 = v[0]->y, x1 = v[1]->x - x0, y1 = v[1]->y - y0, x2 = v[2]->x - x0, y2 = v[2]->y - y0;
+        double det = x1 * y2 - x2 * y1, dx = 0.5, dy = yc;
+        auto grad = [&](double a1, double a2, double &gx, double &gy) { gx = (a1 * y2 - a2 * y1) / det; gy = (x1 * a2 - x2 * a1) / det; };
+        if (Pica3D::debug & 1048576) {
+            double sx, sy, tx, ty;
+            grad(v[1]->s - v[0]->s, v[2]->s - v[0]->s, sx, sy);
+            grad(v[1]->t - v[0]->t, v[2]->t - v[0]->t, tx, ty);
+            for (int k = 0; k < n; k++) { dS[k] = (float)(sx * dx + sy * dy); dT[k] = (float)(tx * dx + ty * dy); }
+            return;
+        }
+        // q = w0 / w (relative, so the planes stay well scaled for any w), r = s * q, u = t * q
+        double q[10], r[10], u[10];
+        for (int k = 0; k < n; k++) { q[k] = (double)v[0]->w / v[k]->w; r[k] = v[k]->s * q[k]; u[k] = v[k]->t * q[k]; }
+        double qx, qy, rx, ry, ux, uy;
+        grad(q[1] - q[0], q[2] - q[0], qx, qy);
+        grad(r[1] - r[0], r[2] - r[0], rx, ry);
+        grad(u[1] - u[0], u[2] - u[0], ux, uy);
+        for (int k = 0; k < n; k++) {
+            double qq = q[k] - qx * dx - qy * dy;
+            if (qq > 0.5 * q[k]) {
+                dS[k] = (float)(v[k]->s - (r[k] - rx * dx - ry * dy) / qq);
+                dT[k] = (float)(v[k]->t - (u[k] - ux * dx - uy * dy) / qq);
+            } else {
+                // The shifted position lies near or beyond the polygon's horizon (not reached in the scenes seen): the
+                // derivative at the vertex instead of the value
+                dS[k] = (float)(((rx - v[k]->s * qx) * dx + (ry - v[k]->s * qy) * dy) / q[k]);
+                dT[k] = (float)(((ux - v[k]->t * qx) * dx + (uy - v[k]->t * qy) * dy) / q[k]);
+            }
+        }
+    }
+
     void evictTextures() {
         if (texBytesTotal <= TEX_BUDGET) return;
         for (auto it = texCache.begin(); it != texCache.end() && texBytesTotal > TEX_BUDGET * 3 / 4; ) {
@@ -555,8 +595,8 @@ namespace {
                 float a = p.alpha / 63.0f;
                 // Texture coordinates half a sample back along the polygon's screen gradient: the PICA samples them at sample
                 // centres, NooDS at integer positions (coverage already matches; Pokemon B2 battle sprites: every other row
-                // one texel off). Gradient of the plane through the first three vertices (affine; small error with perspective)
-                float sOff = 0, tOff = 0;
+                // one texel off). Per vertex, perspective-correct (texOffsets)
+                float sOff = 0, tOff = 0, dS[10] = {}, dT[10] = {};
                 // Geometry moved down by 7/16 row: the PICA tests coverage at sample centres (y + 0.5), NooDS at the row (y). Without it
                 // the PICA covered an extra row under nearly horizontal top edges, with texture coordinates outside the polygon (Pokemon B2
                 // state of 2026-12-01: a dark one-row line, the texture's opposite edge). Not a full half row: a centre exactly on an
@@ -566,12 +606,9 @@ namespace {
                     float x0 = v[0]->x, y0 = v[0]->y, x1 = v[1]->x - x0, y1 = v[1]->y - y0, x2 = v[2]->x - x0, y2 = v[2]->y - y0;
                     float det = x1 * y2 - x2 * y1;
                     if (det > 0.5f || det < -0.5f) {
-                        float s1 = v[1]->s - v[0]->s, s2 = v[2]->s - v[0]->s, t1 = v[1]->t - v[0]->t, t2 = v[2]->t - v[0]->t;
-                        // 0.5 * ds/dx + (0.5 - ys) * ds/dy: the geometry is moved down by ys rows (below), so the sample centre lies
+                        // (0.5, 0.5 - ys): the geometry is moved down by ys rows (below), so the sample centre lies
                         // (0.5, 0.5 - ys) from NooDS's sample position
-                        float yc = 0.5f - ys;
-                        sOff = (0.5f * (s1 * y2 - s2 * y1) + yc * (x1 * s2 - x2 * s1)) / det;
-                        tOff = (0.5f * (t1 * y2 - t2 * y1) + yc * (x1 * t2 - x2 * t1)) / det;
+                        texOffsets(v, p.size, 0.5f - ys, dS, dT);
                     }
                     // Plus 1/256 texel: NooDS lands exactly on texel edges at exact scales (2x sprites) and takes that texel;
                     // the PICA's interpolation error could fall just below it
@@ -580,6 +617,7 @@ namespace {
                 }
                 for (int k = 1; k + 1 < p.size; k++) {
                     const Vertex *tri[3] = { v[0], v[k], v[k + 1] };
+                    const int ti[3] = { 0, k, k + 1 };
                     for (int j = 0; j < 3; j++) {
                         const Vertex *s = tri[j];
                         // Clip w is the DS w scaled by 2^-12 (x, y and z-buffer z with it, so the projection and the perspective
@@ -605,8 +643,8 @@ namespace {
                         o.g = ((s->color >> 6) & 0x3F) / 63.0f;
                         o.b = ((s->color >> 12) & 0x3F) / 63.0f;
                         o.a = a;
-                        oc.s = te ? (s->s - sOff) / (16.0f * p.sizeS) : 0;
-                        oc.t = te ? 1.0f - (s->t - tOff) / (16.0f * p.sizeT) : 0;
+                        oc.s = te ? (s->s - sOff - dS[ti[j]]) / (16.0f * p.sizeS) : 0;
+                        oc.t = te ? 1.0f - (s->t - tOff - dT[ti[j]]) / (16.0f * p.sizeT) : 0;
                     }
                     st.triangles++;
                 }

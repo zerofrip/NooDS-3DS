@@ -1713,3 +1713,24 @@ Console results on the final code (full 512 x 384 dumps against the software ren
 - After the PASS of revision 3 (non-blocking notes): no pass in edge frames without owner batches, T2 freed when `edgeInit` fails later,
   the text notes above; T11-T14 re-run on that code (see the review log).
 - V2b (a game scene with edge marking) is open.
+
+## 18. Texture offset per vertex (2026-12-08)
+The half-sample texture correction of sections 12 and 15 was one affine gradient per polygon, taken through its first three vertices and
+added to every vertex. Under strong perspective that gradient is wrong away from those vertices. On the SM64DS moving-fog state (v7, the ground
+in front of the camera, W changing about 8x across one polygon) the near side was about 3 texels off: the largest difference area against the
+software renderer (2979 samples, lower left).
+Each vertex now gets the exact perspective-correct value. Take the planes s/w, t/w and 1/w through the first three vertices (scaled by w0, so
+q = w0/w). The vertex's coordinates become those at its position minus the sample offset (0.5, 0.5 - 7/16):
+s' = (s*q - grad(s*q).d) / (q - grad(q).d). If the denominator falls below half of q (the offset passes a vanishing line), the first-order
+form is used instead. For a polygon with even depth the result equals the affine value. The 1/16 nudge is kept. The computation is in
+`texOffsets`, out of line. `p3ddebug=1048576` restores the old rule.
+Console (to0 = 3ds-port c2917cc, to1 = change, old = to1 with 1048576):
+- T1-T10 native samples: to1 and to0 have 0 coverage and 0 colour differences in all eleven; old is byte-identical to to0. T11-T14 against
+  href: unchanged (0 / 0 / 0.71 / 0.71 %).
+- v7 frames 10 and 20 against the software renderer: colour > 4 7.56-7.86 % -> 6.68-7.10 %. Samples differing by more than 4 in frame 10:
+  15020 -> 13397; lower-left area (x 0-77, y 219-383) 4515 -> 2983; the next area (x 46-113, y 157-276, already present before) 2043 -> 2106.
+  old reproduces to0 exactly (mutation check).
+- SM64DS J state: 2.67-2.78 % -> 2.68-2.79 % (a few samples); Pokemon B2 state unchanged.
+- Speed (two rounds, six scenes): 0.2-1.1 % lower (SM64DS gameplay 21.70 -> 21.52, B2 scene 16.85 -> 16.69, NSMB 34.26 -> 34.11). Part
+  of this is renderFrame losing its PGO profile: the change alters its control flow, and no variant tried (pure, noexcept, inline
+  branch-free) kept the checksum. The untrained scenes also lose 0.2-0.6 %. The profile is regenerated with the next batch (docs/PGO_3DS.md).
