@@ -1714,23 +1714,51 @@ Console results on the final code (full 512 x 384 dumps against the software ren
   the text notes above; T11-T14 re-run on that code (see the review log).
 - V2b (a game scene with edge marking) is open.
 
-## 18. Texture offset per vertex (2026-12-08)
-The half-sample texture correction of sections 12 and 15 was one affine gradient per polygon, taken through its first three vertices and
-added to every vertex. Under strong perspective that gradient is wrong away from those vertices. On the SM64DS moving-fog state (v7, the ground
-in front of the camera, W changing about 8x across one polygon) the near side was about 3 texels off: the largest difference area against the
-software renderer (2979 samples, lower left).
-Each vertex now gets the exact perspective-correct value. Take the planes s/w, t/w and 1/w through the first three vertices (scaled by w0, so
-q = w0/w). The vertex's coordinates become those at its position minus the sample offset (0.5, 0.5 - 7/16):
-s' = (s*q - grad(s*q).d) / (q - grad(q).d). If the denominator falls below half of q (the offset passes a vanishing line), the first-order
-form is used instead. For a polygon with even depth the result equals the affine value. The 1/16 nudge is kept. The computation is in
-`texOffsets`, out of line. `p3ddebug=1048576` restores the old rule.
-Console (to0 = 3ds-port c2917cc, to1 = change, old = to1 with 1048576):
-- T1-T10 native samples: to1 and to0 have 0 coverage and 0 colour differences in all eleven; old is byte-identical to to0. T11-T14 against
-  href: unchanged (0 / 0 / 0.71 / 0.71 %).
-- v7 frames 10 and 20 against the software renderer: colour > 4 7.56-7.86 % -> 6.68-7.10 %. Samples differing by more than 4 in frame 10:
-  15020 -> 13397; lower-left area (x 0-77, y 219-383) 4515 -> 2983; the next area (x 46-113, y 157-276, already present before) 2043 -> 2106.
-  old reproduces to0 exactly (mutation check).
-- SM64DS J state: 2.67-2.78 % -> 2.68-2.79 % (a few samples); Pokemon B2 state unchanged.
-- Speed (two rounds, six scenes): 0.2-1.1 % lower (SM64DS gameplay 21.70 -> 21.52, B2 scene 16.85 -> 16.69, NSMB 34.26 -> 34.11). Part
-  of this is renderFrame losing its PGO profile: the change alters its control flow, and no variant tried (pure, noexcept, inline
-  branch-free) kept the checksum. The untrained scenes also lose 0.2-0.6 %. The profile is regenerated with the next batch (docs/PGO_3DS.md).
+## 18. Texture offset per vertex (2026-12-08, revision 2)
+The half-sample texture correction of sections 12 and 15 (the PICA samples at sample centres, NooDS at integer positions:
+d = (0.5, 0.5 - 7/16) after the 7/16-row geometry shift) was one affine gradient per polygon through its first three vertices, added
+to every vertex. Under strong perspective that is wrong away from those vertices: on the SM64DS moving-fog state v7 (the ground in
+front of the camera, w 13296 to 107000 across one polygon) the near side was about 3 texels off.
+- Per vertex: s / w, t / w and 1 / w are planes in screen space. With q = w0 / w and r = s * q, the coordinate at P - d is
+  (r - grad(r).d) / (q - grad(q).d); every vertex gets that value (`texOffsets`). Equal w gives the affine value.
+- Between the vertices: the PICA interpolates with its own 1 / w weights, which belong to P, not to P - d, so the per-vertex values
+  alone are exact only at the vertices (Fable review of revision 1: at a polygon's middle the old error stays). Each vertex's clip
+  position (x, y, z, w) is therefore scaled by q / (q - grad(q).d): the screen position and z / w stay the same, and the PICA's weights
+  become those of P - d, which makes the interpolated coordinates exact inside the polygon. The W-buffer depth (clip z = -w / 2^24,
+  taken without the divide) keeps its vertex value. If P - d lies near or beyond the polygon's horizon at a vertex (q - grad(q).d
+  <= q / 2; not reached in the scenes seen) the denominator is held at q / 2 and no vertex is scaled.
+- Nudge: the 1/256-texel nudge stays, plus 1/64 texel per unit of w spread (max / min - 1, at most 1). With exact offsets a sample
+  on an edge whose coordinate is a texel boundary is decided by the nudge alone; the PICA's interpolation error under perspective is
+  larger than 1/256 texel (Pokemon B2 state v1: a dark row of 92 samples along a ground edge at t = 64 texels, w spread 2; exact
+  margin 0.011 texel). A larger nudge for every polygon does not work: 1/64 or 1/32 texel made the Pokemon B2 overworld state differ
+  in 3.0 or 6.3 % of the even-row samples instead of 0.33 %, and gx3dtests changed (1/64: T7; 1/32: T4, T7, T11, T12).
+- Arithmetic: only grad(.).d is used, so the determinant is inverted once and each vertex's denominator once (with the w
+  divides about 10 double divides per quad instead of about 23; 29 cycles each on the VFP11). A polygon whose vertices all have the
+  same w takes the affine value directly (the general rule gives the same: q = 1, no scaling, no extra nudge). Against the first
+  form on 2 million random polygons (host harness): wk and the scaling decision identical, dS / dT within 1 float ulp.
+- Debug: `p3ddebug=1048576` the old affine rule (no scaling, no extra nudge); `p3ddebug=2097152` no clip scaling (revision 1, with the
+  extra nudge).
+
+Console results (to0 = 3ds-port c2917cc; rev1 = per-vertex values only; rev2 = with clip scaling; final = rev2 with the
+spread-dependent nudge; colour > 4 against the software renderer, per sample class):
+- gx3dtests T1-T10 native samples: final and rev2 have 0 coverage and 0 colour differences to to0 in all eleven; 1048576 on the new
+  build is byte-identical to to0. T11-T14 against href unchanged (0 / 0 / 0.71 / 0.71 %).
+- SM64DS v7 frames 10 / 20: to0 7.56-7.86 %, rev1 6.68-7.10 %, rev2 6.18-6.63 %, final 6.30-6.79 %. Samples differing in frame 10:
+  15020 -> 13397 (rev1) -> 12412 (rev2) / 12668 (final); the largest connected area (to0: 2979 samples, lower left) is 93 samples
+  with rev2. 2097152 on rev2 is byte-identical to rev1.
+- Pokemon B2 states of 2026-12-08 (v1-v5): final within 0.1 point of to0 everywhere (v2 and v3 0.1-0.3 point better; v1, v4
+  and v5 0.01-0.07 point worse); the v1 dark row is gone (92 -> 8 samples on that row, to0 3). The overworld state of 2026-12-01 and the SM64DS J state are
+  unchanged (0.33 % / 2.7 %).
+- States recreated by the owner with the DraStic BIOS (2026-12-08): DQ9 v0-v3 / v5, Solatorobo v1-v4, SM64DS (E) v1-v8 and Pokemon B2
+  v1-v6, frames 10 / 20 against the PC renderer: 0 coverage differences on every build; colour within 0.2 point of to0, SM64DS v8
+  (strong perspective) 0.5-0.6 point better (4.8-5.4 % -> 4.3-4.8 %). to4 (the arithmetic above) gives the same results as final;
+  B2 v3 frame 20 depends on the time of the run (Pokemon reads the RTC): to3 and to4 run back to back are byte-identical.
+- Speed (console, median 3D build ms per frame over about 27 seconds; final = first form, to4 = the arithmetic above; np = no PGO
+  profile): SM64DS v2 (about 1000 polygons) to0 3.51, final 5.28, to4 4.38, to0np 3.42, to4np 4.61; SM64DS v8 2.87 / 3.94 / 3.61 /
+  2.87 / 3.60; Solatorobo v4 3.55 / 4.69 / 4.23 / 3.18 / 4.64; DQ9 v0 1.95 / 2.44 / 2.28 / 1.76 / 2.27; B2 v3 4.92 / 6.80 / 6.02 /
+  4.32 / 7.14. The cost is the computation itself (also without a profile), about 0.9 microseconds per textured perspective polygon
+  with to4. Frames per second (speedts, two runs each, against to0): final -0.1 to -1.8 %; to4 SM64DS gameplay -0.1 %, transition
+  -0.3 to -0.6 %, NSMB +0.3 %, B2 scene -0.2 to -0.5 %, B2 pk_con 0 to +0.4 %, SM64DS jit=2 -0.3 to -0.4 %.
+  renderFrame loses its PGO profile with this change
+  (its control flow changes; pure, noexcept and inline branch-free variants all kept the mismatch); the profile is regenerated with
+  the next batch (docs/PGO_3DS.md).
