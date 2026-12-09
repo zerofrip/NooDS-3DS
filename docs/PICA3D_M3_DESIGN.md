@@ -1755,7 +1755,10 @@ revision 3 build (3ds-port c81dc86, same PGO profile):
   colour on DE1 pixels (2, 434, 386-387, 792-797 samples); at all of them the PC software reference (noods-bench, HIRES3D) has no mark.
   Samples differing from that reference by more than 4 per channel, revision 3 / 4: v1 1872 / 1872 and 1530 / 1530, v2 17672 / 17241
   and 17544 / 17113, v3 27221 / 26837 and 27246 / 26862, v4 24559 / 23764 and 24527 / 23739. (Most of the remaining difference is
-  outside this revision: at most positions where both revisions mark, the reference has no edge colour; V2b stays open.)
+  outside this revision. Solatorobo's DISP3DCNT is 0x39, anti-aliasing (bit 4) with edge marking: the reference blends its marks 50 %
+  with the back layer, the backend writes the plain edge colour (DE2), so a marked sample differs from the reference even where both
+  mark it. Of revision 4's marked samples at frame 10, 1098 / 1098, 2425 / 2928, 2008 / 2054 and 2440 / 2571 (v1-v4) have a reference
+  value consistent with such a blend (2 * ref - edge colour inside [0, 63] per channel; a necessary condition only). V2b stays open.)
 - The first build (U set everywhere in E0) marked Solatorobo v1's row 294 across the screen (DE1 above) and one sample in v3; found by
   this comparison, fixed by the owner-written rule.
 - Speed (loops per second, seconds 10-38, jit 0, two rounds, revision 3 / 4): DQ9 v0 12.41-12.42 / 13.06-13.07 (+5 %), DQ9 v2
