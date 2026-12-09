@@ -1552,7 +1552,8 @@ Reference semantics (the software renderer, `finishScanline` edge block, the att
   as opaque pixels with ID and edge bit. Depth as in section 16 R3 (translucent polygons change it only with `transNewDepth`; opaque
   pixels always; a depth-equal polygon stores its own depth where it passes within its margin).
 - R3 The edge colour replaces the pixel (also a translucent result drawn over it). Fog (section 16) runs after it and fogs the edge colour by
-  the pixel's own fog bit and depth; anti-aliasing (bit 4, not modelled) would then blend a marked pixel half with the back layer.
+  the pixel's own fog bit and depth; anti-aliasing (bit 4) then blends a marked pixel half with the back layer
+  (modelled approximately since 17.2).
 - R4 (coverage, not edge marking) With bit 4 or 5 set NooDS does not apply its `hideLeft` / `hideRight` bounds, so a sloped silhouette
   gains the hidden edge span (one high-resolution pixel for Y-major edges, the whole span in x for X-major ones). The backend's coverage is
   unchanged (DE8).
@@ -1637,7 +1638,8 @@ Deviations (counted per frame, log line "pica3d edge per second"):
   geometry, so it can be marked in group 0's colour (when group 0 has an owner batch); NooDS keeps the clear plane's ID and edge bit 0 there.
   Counter: edge frames with such batches.
 - DE2 Anti-aliasing (bit 4) with bit 5: NooDS blends a marked pixel half with the back layer (edge alpha 0x20); the backend writes the plain
-  edge colour. Counter: edge frames with bit 4.
+  edge colour. Since 17.2 the backend blends with the colour of the neighbour that marked the pixel (DE2 now: that approximation;
+  DE2b: frames with the plain colour because B could not be allocated). Counter: edge frames with bit 4.
 - DE3 Opaque texels of deferred polygons without `transNewDepth` (as DF5): NooDS stores their depth and ID, the backend neither. Counter:
   edge frames with such batches.
 - DE4 Non-mask shadow polygons (mode 3): NooDS sets the ID where one with alpha 63 is drawn; E0 skips them, and E1c re-draws the depth-writing
@@ -1766,6 +1768,73 @@ revision 3 build (3ds-port c81dc86, same PGO profile):
   The Solatorobo v3 gain is not analysed (a scene where the GPU wait dominates the frame would gain most from eight fewer full-screen
   draws; not measured). `renderFrame`'s control flow changed, so it runs without its PGO profile until the profile is regenerated
   (docs/PGO_3DS.md); the figures above include that.
+
+### 17.2 Anti-aliasing blend of the marks (2026-12-09, DE2)
+
+With DISP3DCNT bit 4 (anti-aliasing) NooDS gives a marked pixel edge alpha 0x20 and blends it with its back layer (layer 1, the nearest
+surface behind the front one, with its own depth test): colour = (31 back + 32 edge) / 63; where the back alpha is 0 only the alpha is set.
+Before this section the backend wrote the plain edge colour (DE2). It now blends with an approximation of the back layer that the edge pass
+can produce: the 3D image at the neighbour that marked the pixel.
+- Why the neighbour: a pixel p is marked because a neighbour q in direction d holds a different ID at a greater depth (or the clear
+  plane), so the surface at q passes behind the surface at p; at an outline the colour at q is the nearest available estimate of the
+  back layer at p. On gx3dtests T15 (V5 below) this matches the PC reference at every mark.
+- B: a 512 x 512 RGBA8 texture in VRAM (the back image), allocated at the first edge frame with bit 4. If it cannot be allocated the frame
+  keeps the plain edge colour and counts DE2b.
+- E1 with bit 4 draws on a frame buffer with B as colour and the main depth/stencil buffer. `rtTex` is the main colour buffer as a
+  texture: it shares the tiled layout of the first 384 rows of a 512 x 512 texture (section 7, as T2). Its border is the clear colour.
+  rtTex is bound on unit 2, which reads texture coordinate 2 by default. The edge quad program is now `pica3dedge.v.pica`, which is
+  display3d plus `outtc2 = texcoord1`, so unit 2 samples the translated position q.
+- E1d per direction: the ID test as before (alpha test). Stage 3 replaces RGB with TEXTURE2, colour write only, stencil EQUAL 0x80 under
+  0x81 | K_d and INVERT under write mask 0x01. M is set, and B written, only at the first direction that marks p (in order -x, +x, -y,
+  +y). NooDS stores no direction; with this rule, for a pixel marked from several sides B holds the colour of the first such neighbour.
+- The alpha of B records whether the 3D image at q has alpha 0 (NooDS: back alpha 0, no blend). The border of rtTex carries the clear
+  alpha. Stage 3 alpha (the ID test result A, 0 or 1: one ID step saturates) is written to the combiner buffer (update bit of stage 3;
+  a stage output reaches the buffer input two stages later), stage 4 computes P = sat of 8 alpha(q) (alpha 1 of 31 gives 0.25), and
+  stage 5 (P + 0x80) * A from the buffer. So a failing fragment keeps alpha 0 (alpha test GEQUAL 0x80 as before), and B.a is 0x80 where
+  alpha(q) is 0 and at least 0xC0 elsewhere. Stages 4 and 5 and the buffer update are reset after each direction.
+- After E1: unit 2 is parked on the 32 x 8 toon table, because citro3d cannot unbind units 1 and 2: `C3D_TexBind` with a NULL texture
+  reads tex->param and faulted at address 0xC on the console (the first test build; Luma exception screen). `C3D_FrameDrawOn` then
+  returns to the main target and flushes B.
+- E2 per colour group: the full-screen quad with B on unit 0. Stages 0 and 1: s = sat of 16 (B.a - 0x90), 0 where alpha(q) was 0 and 1
+  elsewhere; stage 2: w = s * 125/255; stage 3: RGB = B w + edge (1 - w) (INTERPOLATE), alpha = w + 130/255. So a pixel with an opaque
+  or translucent q gets edge * 130/255 + B * 125/255 with alpha 1 (NooDS 32/63 and 31/63; the difference is under one level of 6 bits),
+  and a pixel whose q has alpha 0 gets the plain edge colour with alpha 130/255, the edge alpha 0x20 that NooDS sets there.
+- Deviations: (a) the back layer is approximated by the final colour of the neighbour, including the blending of that surface; (b) a
+  back alpha above 0 counts as opaque: NooDS interpolates the alpha too (31 back + 32 front) / 63, the backend writes 1; (c) fog: NooDS
+  fogs both layers, each by its own depth, before the blend; the backend reads q before the fog pass and fogs the blended pixel by the
+  depth of p; (d) a pixel marked from several sides takes the neighbour of the first direction. Counters: DE2 now counts edge frames
+  with bit 4 (blend approximated); DE2b counts frames where B could not be allocated (plain colour).
+- Debug 8388608: plain edge colour with bit 4 (the old behaviour; mutation check and speed comparison). Debug 134217728: s = 1 in E2
+  (B always taken as opaque, the first build of this section; mutation check for T16).
+- V5 gx3dtests T15 (frames 900-959, GL_ANTIALIAS enabled with edge marking; T1-T14 keep their frames): a far quad (ID 1), a red quad
+  (ID 2) and a blue quad (ID 3) in front of it: the red and blue outlines have the far quad as back layer (the far quad is drawn after
+  blue and reaches it through the own depth test of layer 1), the outline of the far quad has the opaque clear plane (clear alpha 31).
+  T16 (frames 960-1019; the cycle is now 17 scenes, T1-T15 keep their frames) is the same with clear alpha 0 and clear colour (20, 12, 4):
+  a green quad (ID 1) and the outline of a far quad (ID 2) over the clear plane, a blue quad (ID 3) inside the far quad. Pass: no
+  sample of T15 or T16 differs from the PC reference by more than one level in any channel, alpha included; the plain colour (debug
+  8388608) must fail both, debug 134217728 must fail T16.
+
+Status of section 17.2 (2026-12-10): implemented as designed (`pica3d.cpp`, `shaders/pica3dedge.v.pica`, `tools/gx3dtests` T15, T16).
+Console results:
+- T15 against the PC reference (frame 930): blend 0 samples differing by more than 1 (53696 differ by exactly 1); plain colour (debug
+  8388608) 2798 samples differing by more than 4, all of them the unblended edge colour against the reference blend; debug 134217728
+  0 (T15 has no back alpha 0).
+- T16 (frame 990): blend 0 samples differing by more than 1; plain colour 2350 (1908 over the clear plane with alpha 63 against the
+  reference alpha 32, 442 unblended over the far quad); debug 134217728 1908 (blended with the hidden clear colour, alpha 63). Pass.
+- T11-T14 full dumps (no bit 4) identical byte for byte to revision 4 with the blend and with debug 8388608 and 134217728; T1-T10
+  identical in all eleven frames.
+- Game states (full dumps, frames 10 and 20), samples differing from the PC reference by more than 4, revision 4 / 17.2: Solatorobo v1
+  1872 / 1708 and 1530 / 1299, v2 17241 / 17029 and 17113 / 16878, v3 26837 / 26641 and 26862 / 26658, v4 23764 / 23217 and 23739 /
+  23211; DQ9 v1 10213 / 9846 and 10129 / 9809, v3 10277 / 9603 and 10424 / 9774, v5 12592 / 12349 and 9914 / 9818. DQ9 v0 and v2 have
+  no reference (the PC bench stays on one static frame without 3D after loading these states, also after 900 frames). Against the first build of this section (B always opaque) every differing sample differs by
+  one level (the weight is now formed in the combiner); so no marked pixel in these states has a back alpha of 0.
+- Speed (loops per second, seconds 10-38, jit 0, two rounds; revision 4 / 17.2 blend / 17.2 with debug 8388608): DQ9 v0 13.05-13.08 /
+  12.59-12.67 / 13.04-13.10 (blend -3.3 %), DQ9 v2 7.61-7.63 / 7.39-7.44 / 7.61-7.65 (-2.7 %), Solatorobo v1 11.85 / 11.66-11.69 /
+  11.85-11.91 (-1.5 %), Solatorobo v3 7.88 / 7.70 / 7.96 (-2.3 %); SM64DS (no edge marking) 21.56-21.57 / 21.53-21.60 / 21.54-21.55.
+  The plain colour runs as fast as revision 4 (with debug 8388608 the aa path, parking included, does not run). The cost of the parked
+  unit 2 is not separated: it is contained in the blend figures, with the B writes in E1d and the
+  texture read in E2. These runs used the first build of this section (B always opaque); the final build, one round: DQ9 v0 12.60,
+  v2 7.50, Solatorobo v1 11.69, v3 7.67, SM64DS 21.57 (as the first build).
 
 ## 18. Texture offset per vertex (2026-12-08, revision 3)
 The half-sample texture correction of sections 12 and 15 (the PICA samples at sample centres, NooDS at integer positions:

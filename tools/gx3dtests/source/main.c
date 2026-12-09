@@ -1,5 +1,5 @@
-// gx3dtests: test scenes T1-T5 of docs/PICA3D_M3_DESIGN.md section 9, T6-T7 of section 14, T8-T10 of section 16 and T11-T14 of
-// section 17. Scene k is shown for 3D frames 60k+1 .. 60k+60 (k = 0..14), then the cycle repeats; the 3D frame number is counted from the first swap. Compared through
+// gx3dtests: test scenes T1-T5 of docs/PICA3D_M3_DESIGN.md section 9, T6-T7 of section 14, T8-T10 of section 16, T11-T14 of
+// section 17 and T15-T16 of 17.2. Scene k is shown for 3D frames 60k+1 .. 60k+60 (k = 0..16), then the cycle repeats; the 3D frame number is counted from the first swap. Compared through
 // dump3d frames 30, 90, ... T1 Z order, T2 W-buffer, T3 depth-equal decal, T4 texture orientation, T5a translucency with blending, T5b
 // without blending, T6 shadow polygons, T7 a translucent clear plane with a polygon ID, T8 fog, T9 fog with the W-buffer, T10 fog with
 // DS table borders inside PICA LUT entries, T11 edge marking, T12 edge marking with fog and clear ID 57, T13 edge marking with perspective
@@ -171,20 +171,22 @@ int main(void) {
     glMatrixMode(GL_MODELVIEW);
 
     for (int frame = 0; ; frame++) {
-        int scene = (frame / 60) % 15;
+        int scene = (frame / 60) % 17;
         bool blend = (scene != 5);
         if (blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
         // T5: clear alpha 0 (the left half) shows "over clear alpha 0"; T7: clear alpha 16 with clear polygon ID 7
-        glClearColor(4, 4, 8, (scene == 4 || scene == 5) ? 0 : (scene == 7) ? 16 : 31);
+        // T16: clear alpha 0 with a clear colour unlike black and the edge colours
+        glClearColor((scene == 16) ? 20 : 4, (scene == 16) ? 12 : 4, (scene == 16) ? 4 : 8, (scene == 4 || scene == 5 || scene == 16) ? 0 : (scene == 7) ? 16 : 31);
         glClearPolyID((scene == 7) ? 7 : (scene == 11) ? 0 : (scene == 12) ? 57 : (scene >= 13) ? 5 : 63);
         glClearDepth((scene == 8 || scene == 10) ? 0x6000 : 0x7FFF);
         if (scene == 8 || scene == 10) GFX_CLEAR_COLOR = RGB15(4, 4, 8) | BIT(15) | (31 << 16) | (63 << 24);   // with the clear fog bit
         if (scene < 8 || scene == 11 || scene >= 13) glDisable(GL_FOG);
         if (scene >= 11) glEnable(GL_OUTLINE); else glDisable(GL_OUTLINE);
+        if (scene == 15 || scene == 16) glEnable(GL_ANTIALIAS); else glDisable(GL_ANTIALIAS);
         glMatrixMode(GL_PROJECTION);
         glLoadIdentity();
         if (scene == 9) gluPerspective(60, 256.0f / 192.0f, 0.1f, 2000);
-        else if (scene >= 13) gluPerspective(60, 256.0f / 192.0f, 0.1f, 100);
+        else if (scene == 13 || scene == 14) gluPerspective(60, 256.0f / 192.0f, 0.1f, 100);
         else glOrthof32(floattof32(-8), floattof32(8), floattof32(-6), floattof32(6), floattof32(0.1), floattof32((scene == 8 || scene >= 10) ? 2.0f : 100));
         glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
@@ -288,6 +290,27 @@ int main(void) {
         case 13: // T13 (V1c): perspective, rotated quads
         case 14: // T14 (V1d): the same with the W-buffer
             edgeSceneP();
+            break;
+        case 15: // T15 (design 17.2 V5): edge marking with anti-aliasing, orthographic, clear ID 5. Drawn in this order: blue (ID 3) first,
+                 // then the far quad (ID 1; drawn after blue but behind it, so it reaches the back layer under the blue outline through
+                 // the own depth test of layer 1), then red (ID 2; its back layer is also the far quad). The outline of the far quad
+                 // has the opaque clear plane (clear alpha 31) as back layer
+            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(3));
+            quad(1, -3, 5, 3, -floattov16(0.4), 0, 0, 255);
+            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(1));
+            quad(-7, -5, 7, 5, -floattov16(0.8), 120, 160, 80);
+            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(2));
+            quad(-5, -3, -1, 3, -floattov16(0.4), 255, 0, 0);
+            break;
+        case 16: // T16 (design 17.2 V5): as T15 with clear alpha 0. The green quad (ID 1) and the outline of the far quad (ID 2) lie over
+                 // the clear plane (NooDS: back alpha 0, so the plain edge colour with alpha 0x20); the blue quad (ID 3) lies inside the
+                 // far quad (back layer the far quad, blended)
+            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(1));
+            quad(-7, -4, -2, 4, -floattov16(0.4), 0, 255, 0);
+            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(3));
+            quad(2, -2, 5, 2, -floattov16(0.4), 0, 0, 255);
+            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(2));
+            quad(0, -5, 7, 5, -floattov16(0.8), 120, 160, 80);
             break;
         }
         glFlush((scene == 1) ? GL_WBUFFERING : (scene == 9 || scene == 14) ? (GL_WBUFFERING | GL_TRANS_MANUALSORT) : (scene >= 6) ? GL_TRANS_MANUALSORT : 0);
