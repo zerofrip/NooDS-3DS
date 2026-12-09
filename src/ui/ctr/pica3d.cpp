@@ -36,6 +36,7 @@
 #include "display3d_shbin.h"
 #include "pica3dtc0_shbin.h"
 #include "pica3dee_shbin.h"
+#include "pica3dedge_shbin.h"
 #include "../../core/gpu/gpu_3d.h"
 
 Pica3DStats Pica3D::stats;
@@ -77,6 +78,11 @@ namespace {
     int locEdgeProj = -1;
     EVtx *edgeQuads = nullptr;
     bool edgeReady = false, edgeTried = false;
+    // Design 17.2 (anti-aliasing, DE2): the back image B (the 3D image at the neighbour that marked p, written in E1d through a frame
+    // buffer sharing the main depth/stencil buffer), allocated at the first edge frame with DISP3DCNT bit 4; rtTex is the main colour
+    // buffer as a texture (section 7's layout, as T2), sampled on unit 2 in E1d
+    C3D_Tex edgeBack, rtTex;
+    bool backReady = false, backTried = false;
     const int edgeDirs[4][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } };
     // EE (design 17 revision 4): the owner geometry through pica3dee.v.pica, which gives each fragment its own pixel of T2 as a
     // projective texture coordinate; edgeTexProj is edgeTex in projection mode (unit 0 only), filled in when EE runs
@@ -89,7 +95,7 @@ namespace {
         if (!C3D_TexInitVRAM(&edgeTex, 512, 512, GPU_RGBA8)) return false;
         C3D_TexSetFilter(&edgeTex, GPU_NEAREST, GPU_NEAREST);
         C3D_TexSetWrap(&edgeTex, GPU_CLAMP_TO_BORDER, GPU_CLAMP_TO_BORDER);
-        edgeDvlb = DVLB_ParseFile((u32 *)display3d_shbin, display3d_shbin_size);
+        edgeDvlb = DVLB_ParseFile((u32 *)pica3dedge_shbin, pica3dedge_shbin_size);
         if (!edgeDvlb) { C3D_TexDelete(&edgeTex); return false; }
         shaderProgramInit(&edgeProgram);
         shaderProgramSetVsh(&edgeProgram, &edgeDvlb->DVLE[0]);
@@ -966,7 +972,7 @@ namespace {
             // bits 0, 1, 2, 6 the per-direction "not covered" bits U_d; in E1 bit 0 the mark M and bits 6, 1, 2, 6 the per-direction kill bits. Debug bits (mutation checks of
             // T11-T14): 32768 no E1c, 65536 no ID test (mark by depth only), 131072 no row-383 strip, 262144 one colour, 33554432 border
             // colour 0 instead of the clear ID, 67108864 no EE (E at every owner-written pixel), 268435456 translations of two pixels instead of one;
-            // 4194304 diagnostic: T2 drawn over the image
+            // 4194304 diagnostic: T2 drawn over the image; 17.2 (T15, T16): 8388608 plain edge colour with anti-aliasing, 134217728 B always opaque
             Pica3D::stage = 132;
             uint32_t cid = (f.clearColor >> 24) & 0x3F;
             auto idColour = [](uint32_t id) { uint32_t g = (id & 0x3F) * 4; return 0xFF000000u | (g << 16) | (g << 8) | g; };
@@ -1140,6 +1146,26 @@ namespace {
             // neighbours kill it in E1c
             static const int killBit[4] = { 0x40, 0x02, 0x04, 0x40 };
             edgeTex.border = (Pica3D::debug & 33554432) ? 0xFF000000u : idColour(cid);
+            // Design 17.2: with anti-aliasing (bit 4; debug 8388608 keeps the plain edge colour) E1 draws on the frame buffer of B, whose
+            // colour only E1d writes: at the pixel where M is set first, the 3D image at that direction's neighbour q (rtTex on unit 2)
+            bool aa = (f.disp3DCnt & BIT(4)) && !(Pica3D::debug & 8388608);
+            if (aa && !backTried) {
+                backTried = true;
+                backReady = C3D_TexInitVRAM(&edgeBack, 512, 512, GPU_RGBA8);
+                if (backReady) { C3D_TexSetFilter(&edgeBack, GPU_NEAREST, GPU_NEAREST); C3D_TexSetWrap(&edgeBack, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE); }
+            }
+            if (aa && !backReady) { aa = false; st.edgeDE2b++; }
+            if (aa) {
+                rtTex = edgeTex;   // the 512 x 512 RGBA8 parameters (nearest, clamp to border); the data is the main colour buffer
+                rtTex.data = rt->frameBuf.colorBuf;
+                // Border (q outside the image): the clear colour with the clear alpha (ABGR, as the E2 constants)
+                uint32_t cc = f.clearColor;
+                rtTex.border = (rgb5To8((cc >> 16) & 0x1F) << 24) | (rgb5To8((cc >> 10) & 0x1F) << 16) | (rgb5To8((cc >> 5) & 0x1F) << 8) | rgb5To8(cc & 0x1F);
+                C3D_FrameBuf bfb = rt->frameBuf;
+                C3D_FrameBufColor(&bfb, edgeBack.data, GPU_RB_RGBA8);
+                C3D_SetFrameBuf(&bfb);
+                C3D_SetViewport(0, 0, RTW, RTH);
+            }
             for (int dir = 0; dir < 4; dir++) {
                 int dx = edgeDirs[dir][0], dy = edgeDirs[dir][1], kb = killBit[dir];
                 if (dir == 3) stencilRect(GPU_ALWAYS, 0, 0xFF, 0x40);
@@ -1164,9 +1190,20 @@ namespace {
                 // then alpha = alpha + R (one ID step, 4/255, times 64 saturates to 1)
                 bindQuad();
                 C3D_AlphaTest(!(Pica3D::debug & 65536), GPU_GEQUAL, 0x80);
-                stencilOnly(GPU_ALWAYS);
-                C3D_StencilTest(true, GPU_EQUAL, 0x81, 0x80 | kb, 0x01);
-                C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+                if (aa) {
+                    // Only where M is still clear (the first marking direction writes B): EQUAL 0x80 under 0x81 | K, INVERT under 0x01 sets M;
+                    // the colour (RGB of stage 3: the 3D image at q) is written to B
+                    C3D_TexBind(2, &rtTex);
+                    C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_COLOR);
+                    blendReplace();
+                    C3D_StencilTest(true, GPU_EQUAL, 0x80, 0x81 | kb, 0x01);
+                    C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_INVERT);
+                }
+                else {
+                    stencilOnly(GPU_ALWAYS);
+                    C3D_StencilTest(true, GPU_EQUAL, 0x81, 0x80 | kb, 0x01);
+                    C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+                }
                 for (int k = 0; k < 4; k++) {
                     C3D_TexEnv *e = C3D_GetTexEnv(k);
                     C3D_TexEnvInit(e);
@@ -1181,17 +1218,46 @@ namespace {
                         C3D_TexEnvSrc(e, C3D_Alpha, GPU_PREVIOUS, GPU_PREVIOUS, GPU_PRIMARY_COLOR);
                         C3D_TexEnvOpAlpha(e, GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_ALPHA);
                         C3D_TexEnvFunc(e, C3D_Alpha, GPU_ADD);
+                        if (aa) {
+                            C3D_TexEnvSrc(e, C3D_RGB, GPU_TEXTURE2, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                            C3D_TexEnvFunc(e, C3D_RGB, GPU_REPLACE);
+                        }
                     }
                     else C3D_TexEnvScale(e, C3D_Both, GPU_TEVSCALE_4);
+                }
+                if (aa) {
+                    // The alpha of B: stage 3 alpha A (0 or 1, the ID test) goes to the combiner buffer, which stage 5 reads (a stage
+                    // output reaches the buffer input two stages later); stage 4 P = sat(8 alpha(q)); stage 5 (P + 0x80) * A: 0 fails
+                    // the alpha test as before, 0x80 where alpha(q) is 0 (NooDS does not blend there), at least 0xC0 elsewhere
+                    C3D_TexEnvBufUpdate(C3D_Alpha, 1 << 3);
+                    C3D_TexEnv *e4 = C3D_GetTexEnv(4);
+                    C3D_TexEnvInit(e4);
+                    C3D_TexEnvSrc(e4, C3D_Alpha, GPU_TEXTURE2, GPU_TEXTURE2, GPU_PRIMARY_COLOR);
+                    C3D_TexEnvFunc(e4, C3D_Alpha, GPU_ADD);
+                    C3D_TexEnvScale(e4, C3D_Alpha, GPU_TEVSCALE_4);
+                    C3D_TexEnv *e5 = C3D_GetTexEnv(5);
+                    C3D_TexEnvInit(e5);
+                    C3D_TexEnvSrc(e5, C3D_Alpha, GPU_PREVIOUS, GPU_CONSTANT, GPU_PREVIOUS_BUFFER);
+                    C3D_TexEnvFunc(e5, C3D_Alpha, GPU_ADD_MULTIPLY);
+                    C3D_TexEnvColor(e5, 0x80000000u);
                 }
                 C3D_DrawArrays(GPU_TRIANGLE_STRIP, dir * 4, 4);
                 st.drawCalls++;
                 if (dir == 3 && !(Pica3D::debug & 131072)) { C3D_DrawArrays(GPU_TRIANGLE_STRIP, 16, 4); st.drawCalls++; }
                 C3D_TexEnvInit(C3D_GetTexEnv(2));
                 C3D_TexEnvInit(C3D_GetTexEnv(3));
+                if (aa) { C3D_TexEnvInit(C3D_GetTexEnv(4)); C3D_TexEnvInit(C3D_GetTexEnv(5)); C3D_TexEnvBufUpdate(C3D_Alpha, 0); }
                 bindMain(0, 0);
             }
-            // E2: the edge colour of the owner's group where M is set
+            if (aa) {
+                // citro3d cannot unbind units 1 and 2 (C3D_TexBind reads tex->param: NULL faulted at 0xC on the console), so unit 2 is
+                // parked on the 32 x 8 toon table (no combiner stage reads TEXTURE2 outside E1d; its fetches stay in the texture cache)
+                C3D_TexBind(2, &toonTex);
+                C3D_FrameDrawOn(rt);   // flushes B and returns to the main target (as after E0)
+            }
+            // E2: the edge colour of the owner's group where M is set; with anti-aliasing (17.2) blended with B as NooDS blends a marked
+            // pixel (edge alpha 0x20) with its back layer: (32 edge + 31 back) / 63, here edge * 130 / 255 + B * 125 / 255, alpha 255;
+            // where the back alpha was 0 (B.a 0x80) the plain edge colour with alpha 130 / 255 (NooDS: only the edge alpha 0x20)
             bool oneColour = (Pica3D::debug & 262144) != 0;
             if (!oneColour) {
                 oneColour = true;
@@ -1201,20 +1267,51 @@ namespace {
                 if (!oneColour && !(edgeGroups & (1u << g))) continue;   // only the groups of owner batches can be marked
                 uint16_t c = f.edgeColor[g];
                 uint32_t col = 0xFF000000u | (rgb5To8((c >> 10) & 0x1F) << 16) | (rgb5To8((c >> 5) & 0x1F) << 8) | rgb5To8(c & 0x1F);
-                setTexEnv(false, 0, false);
-                C3D_TexEnv *e0 = C3D_GetTexEnv(0);
-                C3D_TexEnvSrc(e0, C3D_Both, GPU_CONSTANT, GPU_CONSTANT, GPU_CONSTANT);
-                C3D_TexEnvFunc(e0, C3D_Both, GPU_REPLACE);
-                C3D_TexEnvColor(e0, col);
+                if (aa) {
+                    bindQuad();
+                    C3D_TexBind(0, &edgeBack);
+                    // s = sat(16 (B.a - 0x90)): 0 where alpha(q) was 0 (B.a 0x80), 1 elsewhere (B.a at least 0xC0); debug 134217728
+                    // s = 1 (B taken as opaque, the first 17.2 build); w = s * 125/255; RGB = B w + edge (1 - w), alpha = w + 130/255
+                    // (NooDS sets only the edge alpha 0x20 where the back alpha is 0, and blends opaque alphas to opaque)
+                    for (int k = 0; k < 4; k++) C3D_TexEnvInit(C3D_GetTexEnv(k));
+                    C3D_TexEnv *e0 = C3D_GetTexEnv(0);
+                    C3D_TexEnvSrc(e0, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                    C3D_TexEnvFunc(e0, C3D_RGB, GPU_REPLACE);
+                    C3D_TexEnvSrc(e0, C3D_Alpha, GPU_TEXTURE0, GPU_CONSTANT, GPU_PRIMARY_COLOR);
+                    C3D_TexEnvFunc(e0, C3D_Alpha, GPU_SUBTRACT);
+                    C3D_TexEnvScale(e0, C3D_Alpha, GPU_TEVSCALE_4);
+                    C3D_TexEnvColor(e0, (Pica3D::debug & 134217728) ? 0u : 0x90000000u);
+                    C3D_TexEnvScale(C3D_GetTexEnv(1), C3D_Alpha, GPU_TEVSCALE_4);
+                    C3D_TexEnv *e2 = C3D_GetTexEnv(2);
+                    C3D_TexEnvSrc(e2, C3D_Alpha, GPU_PREVIOUS, GPU_CONSTANT, GPU_PRIMARY_COLOR);
+                    C3D_TexEnvFunc(e2, C3D_Alpha, GPU_MODULATE);
+                    C3D_TexEnvColor(e2, 125u << 24);
+                    C3D_TexEnv *e3 = C3D_GetTexEnv(3);
+                    C3D_TexEnvSrc(e3, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, GPU_PREVIOUS);
+                    C3D_TexEnvOpRgb(e3, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA);
+                    C3D_TexEnvFunc(e3, C3D_RGB, GPU_INTERPOLATE);
+                    C3D_TexEnvSrc(e3, C3D_Alpha, GPU_PREVIOUS, GPU_CONSTANT, GPU_PRIMARY_COLOR);
+                    C3D_TexEnvFunc(e3, C3D_Alpha, GPU_ADD);
+                    C3D_TexEnvColor(e3, (col & 0x00FFFFFFu) | (130u << 24));
+                }
+                else {
+                    setTexEnv(false, 0, false);
+                    C3D_TexEnv *e0 = C3D_GetTexEnv(0);
+                    C3D_TexEnvSrc(e0, C3D_Both, GPU_CONSTANT, GPU_CONSTANT, GPU_CONSTANT);
+                    C3D_TexEnvFunc(e0, C3D_Both, GPU_REPLACE);
+                    C3D_TexEnvColor(e0, col);
+                }
                 C3D_DepthMap(true, -1.0f, 0.0f);
                 C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_COLOR);
                 C3D_AlphaTest(false, GPU_ALWAYS, 0);
                 blendReplace();
                 C3D_StencilTest(true, GPU_EQUAL, (g << 3) | 1, oneColour ? 0x01 : 0x39, 0);
                 C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP);
-                C3D_DrawArrays(GPU_TRIANGLES, rectFirst, 6);
+                if (aa) C3D_DrawArrays(GPU_TRIANGLE_STRIP, 0, 4);   // quad 0: the whole image, texture coordinate 0 at p
+                else C3D_DrawArrays(GPU_TRIANGLES, rectFirst, 6);
                 st.drawCalls++;
             }
+            if (aa) { for (int k = 1; k < 4; k++) C3D_TexEnvInit(C3D_GetTexEnv(k)); bindMain(0, 0); }
             if (Pica3D::debug & 4194304) {
                 // Diagnostic: T2 itself over the image (grey 4 * ID)
                 bindQuad();
@@ -1343,7 +1440,7 @@ namespace {
         a.shadowD1 += d.shadowD1; a.shadowD2 += d.shadowD2; a.shadowD3 += d.shadowD3; a.shadowD5 += d.shadowD5; a.shadowD6 += d.shadowD6;
         a.fogFrames += d.fogFrames; a.fogDF1 += d.fogDF1; a.fogDF2 = std::max(a.fogDF2, d.fogDF2); a.fogDF3 += d.fogDF3;
         a.fogDF4a += d.fogDF4a; a.fogDF4b += d.fogDF4b; a.fogDF5 += d.fogDF5; a.fogDF7 += d.fogDF7;
-        a.edgeFrames += d.edgeFrames; a.edgeDE1 += d.edgeDE1; a.edgeDE2 += d.edgeDE2; a.edgeDE3 += d.edgeDE3; a.edgeDE4 += d.edgeDE4;
+        a.edgeFrames += d.edgeFrames; a.edgeDE1 += d.edgeDE1; a.edgeDE2 += d.edgeDE2; a.edgeDE2b += d.edgeDE2b; a.edgeDE3 += d.edgeDE3; a.edgeDE4 += d.edgeDE4;
         a.edgeDE9 += d.edgeDE9; a.edgeDE10 += d.edgeDE10; a.edgeDE11 += d.edgeDE11;
         a.gpuDrawMs += d.gpuDrawMs; a.gpuDrawFrames += d.gpuDrawFrames;
         a.buildTicks += d.buildTicks; a.gpuTicks += d.gpuTicks; a.convTicks += d.convTicks; a.waitTicks += d.waitTicks;
