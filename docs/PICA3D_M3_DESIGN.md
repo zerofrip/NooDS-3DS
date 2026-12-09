@@ -1538,7 +1538,7 @@ Status of section 16 (2026-12-01): implemented as designed (`pica3d.cpp`, log li
 - V3: 16.8 frames per second in the SM64DS state check. Second V2b state, two runs each: 11.39 frames per second with the post-pass, 11.78
   without (`p3ddebug=16384`), a 3.3 % cost.
 
-## 17. M3c addendum C: edge marking (2026-12-01, revision 3)
+## 17. M3c addendum C: edge marking (2026-12-01, revision 3; EE revision 4 of 2026-12-09 below)
 Reference semantics (the software renderer, `finishScanline` edge block, the attribute writes in `drawPolygon`, the clear in `drawScanline1`):
 - R1 With DISP3DCNT bit 5, after all polygons, each pixel p whose attribute edge bit (bit 14) is set takes the edge colour
   `edgeColor[id(p) >> 3]` (RGB5, alpha 31; attribute edge alpha 0x20) if at least one of its four neighbours q has `id(q) != id(p)` and
@@ -1713,6 +1713,56 @@ Console results on the final code (full 512 x 384 dumps against the software ren
 - After the PASS of revision 3 (non-blocking notes): no pass in edge frames without owner batches, T2 freed when `edgeInit` fails later,
   the text notes above; T11-T14 re-run on that code (see the review log).
 - V2b (a game scene with edge marking) is open.
+
+### 17.1 Revision 4 (2026-12-09): EE with the ID test in the combiner
+
+EE cost 9 full-screen rectangles (two per direction plus the clear) and the stencil held the owner's ID. Revision 4 moves EE's ID test
+into the combiner, as E1d's, which frees stencil bits for one "uncovered" bit per direction. It replaces the E0 stencil and EE bullets
+above; E1, E2 and the deviations stay, except as noted.
+- Stencil: bits 3-5 the owner's edge colour group, bit 7 E; in EE bits 0, 1, 2, 6 the per-direction bits U_d (0x01, 0x02, 0x04, 0x40,
+  "neighbour d not covered by same-ID owner geometry"); E1 as before (bit 0 M, bits 6, 1, 2, 6 the kill bits; clear when E1 starts).
+- E0: the rectangle resets the stencil to 0 (all U_d clear, group 0, E clear). The owner batches write `0x47 | (id & 0x38)` under write
+  mask 0x7F on depth pass (U_d set, the group); T2 as before. A pixel no owner writes keeps all U_d clear and so never gets E: the clear
+  plane (NooDS: edge bit 0, so never marked; the backend's E1c killed those pixels anyway, see above), DE1 pixels (below) and
+  DE4's depth-writing shadow pixels whose depth no owner matches (likewise never marked now).
+- EE, per direction d: the owner batches translated by -d through a third program, `pica3dee.v.pica` (outpos as the main program with the
+  translated clip-fix matrix; texture coordinate 0 = (0.5 x' + 0.5 w, 0.375 y' + 0.625 w) with texcoord0w = w, where (x', y') is the
+  translated clip position: T2 at the fragment's own pixel, s = (x'/w + 1) / 2, t = 0.625 + 0.375 y'/w); unit 0 is a copy of T2's
+  texture with mode `GPU_TEX_PROJECTION` (projection mode works on unit 0 only). Combiner as E1d with TEXTURE0 against the constant
+  4 * id of the batch (alpha 0 iff equal), alpha test LESS 0x80 (pass iff the IDs are equal), depth ALWAYS without write, stencil
+  ALWAYS, REPLACE 0 under write mask U_d. So U_d(p) is cleared iff the translated geometry of an owner whose ID equals T2(p) covers p.
+  Then one rectangle: stencil EQUAL 0x80 under input mask 0x47, write mask 0xC7, ops fail REPLACE / depth-fail KEEP / pass ZERO: E set
+  and U cleared where some U_d is set, E and U cleared elsewhere; the group bits stay.
+- Equivalence with revision 3 at owner-written pixels: revision 3 tested the batch ID against the stencil ID, which E0 wrote at the same
+  pixels and with the same last-owner-wins rule as T2. The texture coordinate is computed per vertex from the same translated position
+  as outpos; the T11-T14 dumps are identical byte for byte (below), so its interpolation error stays below half a texel there.
+- DE1 changes: revision 3 reset the stencil ID to 0 where no owner wrote, so a transNewDepth pixel took E from ID-0 geometry (marked
+  in group 0's colour over the clear plane; and over ID-0 geometry, E clear by coincidence). The first revision 4 build (U set
+  everywhere in E0) tested such pixels against T2's clear ID instead: under Solatorobo v1's translucent depth-writing band (ID 62,
+  alpha 61, in front of ID-0 geometry) every pixel got E, and the band's top row (T2 clear ID next to ID 0, nearer) was marked across the
+  screen (510 samples, row 294); NooDS keeps the opaque ID and its edge bit there and marks nothing. With E only at owner-written pixels
+  DE1 pixels are never marked; NooDS marks them only where the opaque pixel under the translucent one is itself on an edge (missed now).
+- Debug 67108864 (no EE) now sets E at every owner-written pixel (no longer everywhere). The mutation bullet of revision 3 above ("no EE") reads
+  accordingly; its figures are unchanged (below).
+- Cost: EE draws 1 full-screen rectangle instead of 9, plus the owner geometry four times as before; E0 unchanged.
+
+Status of revision 4 (2026-12-09): implemented as designed (`pica3d.cpp`, `shaders/pica3dee.v.pica`). Console results, against the
+revision 3 build (3ds-port c81dc86, same PGO profile):
+- T11-T14 full dumps identical byte for byte (so the marks as recorded above: 3412 / 1312 exact, T13/T14 1 unmatched each); T1-T10 dumps
+  identical in all eleven frames.
+- Mutation no EE (debug 67108864): T11 / T12 735 / 735 differing samples, T13 / T14 99 / 97 unmatched backend marks (as revision 3).
+- Game states (full dumps, frames 10 and 20): DQ9 v0-v3, v5 identical. Solatorobo v1-v4 differ only where revision 3 drew group-0 edge
+  colour on DE1 pixels (2, 434, 386-387, 792-797 samples); at all of them the PC software reference (noods-bench, HIRES3D) has no mark.
+  Samples differing from that reference by more than 4 per channel, revision 3 / 4: v1 1872 / 1872 and 1530 / 1530, v2 17672 / 17241
+  and 17544 / 17113, v3 27221 / 26837 and 27246 / 26862, v4 24559 / 23764 and 24527 / 23739. (Most of the remaining difference is
+  outside this revision: at most positions where both revisions mark, the reference has no edge colour; V2b stays open.)
+- The first build (U set everywhere in E0) marked Solatorobo v1's row 294 across the screen (DE1 above) and one sample in v3; found by
+  this comparison, fixed by the owner-written rule.
+- Speed (loops per second, seconds 10-38, jit 0, two rounds, revision 3 / 4): DQ9 v0 12.41-12.42 / 13.06-13.07 (+5 %), DQ9 v2
+  7.34-7.38 / 7.63 (+3.7 %), Solatorobo v1 11.44 / 11.87 (+3.8 %), Solatorobo v3 5.92-5.93 / 7.91 (+34 %).
+  The Solatorobo v3 gain is not analysed (a scene where the GPU wait dominates the frame would gain most from eight fewer full-screen
+  draws; not measured). `renderFrame`'s control flow changed, so it runs without its PGO profile until the profile is regenerated
+  (docs/PGO_3DS.md); the figures above include that.
 
 ## 18. Texture offset per vertex (2026-12-08, revision 3)
 The half-sample texture correction of sections 12 and 15 (the PICA samples at sample centres, NooDS at integer positions:

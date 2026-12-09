@@ -1,0 +1,30 @@
+; NooDS-3DS edge marking, EE step (docs/PICA3D_M3_DESIGN.md section 17, revision 4): the owner geometry translated by one pixel.
+; outpos as the main program's (clipfix already holds the translation, as in the other shifted draws); texcoord0 / texcoord0w is the
+; fragment's own pixel in the ID image T2 for the projection-mode texture on unit 0: s = (x' / w + 1) / 2, t = 0.625 + 0.375 y' / w
+; (T2 row 0 at t = 1, the 512 x 384 image in its first 384 rows), where (x', y') = (x + shift.x * w, y + shift.y * w) is the translated
+; position in the input clip space
+.fvec clipfix[4]
+.fvec shift
+.constf k(0.5, 0.375, 0.625, 0.0)
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+.out outtc0w texcoord0w
+.alias inpos v0
+.proc main
+    dp4 outpos.x, clipfix[0], inpos
+    dp4 outpos.y, clipfix[1], inpos
+    dp4 outpos.z, clipfix[2], inpos
+    dp4 outpos.w, clipfix[3], inpos
+    mov r0, inpos
+    mul r1, shift, inpos.wwww
+    add r0.xy, r0.xy, r1.xy
+    mul r2.xy, k.xy, r0.xy
+    mul r3.xy, k.xz, r0.ww
+    add r2.xy, r2.xy, r3.xy
+    mov r2.zw, k.ww
+    mov outtc0, r2
+    mov outtc0w, r0.wwww
+    mov outclr, k.wwww
+    end
+.end
