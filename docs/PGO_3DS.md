@@ -105,3 +105,40 @@ default `use` build (with it), all from the same tree and profile:
 - `trace=1` is slower in the profiled builds than in `off` (the trace code is cold: the profile was taken with tracing off): a
   50 s trace run covers about 70 % of the `off` build's frames without `-fprofile-partial-training` and 83-89 % with it, so a
   time-limited trace run covers fewer frames. For long trace work use `PGO=off`.
+
+## Regeneration attempts of 2026-12-09 (profile kept)
+
+After the texture offset and texscale changes, a `PGO=use` build of `3ds-port` (8da22fa) printed 19 `does not match its profile
+data` warnings, all in `pica3d.cpp` (`renderFrame`, `texture`, `decode`, `evictTextures`, `updateToon`, `Pica3D::init`, static
+initialisers); nothing in the interpreter, memory or 2D code. Two new profiles were trained with the procedure above and compared
+with the kept profile, all three builds from the same tree and measured in one session (New 3DS, loops per second, mean of two
+rounds, profiling off; * = in no training set):
+
+| Scene | off | kept profile | four scenes, new | six scenes, new |
+|---|---|---|---|---|
+| Super Mario 64 DS gameplay | 20.74 | 21.55 | 21.55 (-0.4 %) | 21.41 (-0.7 %) |
+| Super Mario 64 DS level transition | 18.81 | 19.73 | 20.28 (+0.6 %) | 19.88 (+0.8 %) |
+| New Super Mario Bros. | 33.41 | 34.37 | 34.44 (±0) | 33.53 (-2.4 %) |
+| Pokemon Black 2 scene | 15.93 | 16.78 | 16.99 (+1.0 %) | 16.59 (-1.1 %) |
+| Pokemon Black 2, another scene* | 14.81 | 15.41 | 14.80 (-3.4 %) | 15.03 (-2.4 %) |
+| Super Mario 64 DS gameplay, jit=2* | 18.64 | 18.82 | 18.88 (±0) | 18.78 (-0.2 %) |
+| Dragon Quest IX state v0 | 12.10 | 12.39 | - | 12.15 (-1.9 %) |
+| Dragon Quest IX state v2* | 7.48 | 7.51 | - | 7.46 (-0.6 %) |
+| Solatorobo state v1 | 11.32 | 11.43 | - | 11.37 (-0.5 %) |
+| Solatorobo state v3* | 5.88 | 5.90 | - | 5.95 (+0.8 %) |
+
+The percentages compare each new profile with the kept one; the four-scene column was measured in a separate session against its
+own `off` and kept builds (same scenes; the kept profile measured 0.0..2.1 % higher there than above), so its percentages are from that
+session. "Six scenes" is the training set above plus Dragon Quest IX v0 and Solatorobo v1 (60 s each, jit=0).
+
+- Neither new profile is faster overall: the four-scene one loses 3.4 % on the untrained Pokemon Black 2 scene, the six-scene one
+  loses up to 2.4 % on five scenes, including Dragon Quest IX v0, which it was trained on. The kept profile stays.
+- The mismatch warnings alone are not a reason to regenerate: the functions they name are a small share of the CPU time of the
+  measured scenes, so the stale counters cost nothing measurable. Regenerate when hot code (the interpreter, memory, 2D) warns or
+  a measurement against `off` shows the gain shrinking, and judge a new profile by a same-session comparison against the kept one
+  on untrained scenes as well, not against `off` alone.
+- The 3D-heavy games gain little from PGO at all (Dragon Quest IX +0.4..2.4 %, Solatorobo +0.3..1.0 % for the kept profile): they
+  are bound by the 3D path rather than by the CPU emulation.
+- Both new profiles kept the behaviour: the traces equal to `off` line by line and the CPU test ROMs 34 of 34 (jit=0 and jit=2).
+- In these training runs the gen build returned to the Homebrew Launcher after its dump (twelve runs), so no restart was needed;
+  the HOME menu ending described above was not seen.
