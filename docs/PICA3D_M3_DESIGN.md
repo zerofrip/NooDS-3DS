@@ -1965,3 +1965,52 @@ but have no textured W-buffer polygon with a w spread:
   renderFrame loses its PGO profile with this change
   (its control flow changes; pure, noexcept and inline branch-free variants all kept the mismatch); the profile is regenerated with
   the next batch (docs/PGO_3DS.md).
+
+
+## 19. NooDS's span sampling position (2026-12-10, C2)
+The residual analysis of 2026-12-10 (`keep/resid/results.md` A) found that most samples differing from the PC reference by more than
+4 match the reference at a neighbour, and more often at x + 1 than at x - 1 (also with an exclusive count, so not an artefact of the
+search order), on texture-only boundaries above all (SOL3: x + 1 6844 / x - 1 2547 on texture boundaries), and at y - 1 more than at
+y + 1. Sections 12, 15 and 18 assume that NooDS samples a polygon's attributes at the integer pixel position (x, y), so the PICA's
+sample centre lies d = (0.5, yc) from it (yc = 0.5 - 7/16 after the row shift). That is not what NooDS does inside a span.
+- NooDS (`gpu_3d_renderer.cpp`, `drawPolygon`) computes per row a value for each of the two edges crossing it, at an edge point, and
+  interpolates between them from the span's left pixel x1 to one past its right pixel (x4 + 1; "increment the right bound not only
+  for drawing, but for interpolation"). The pixel x shows the plane at P_eff = PL + (x - x1) / (x4 + 1 - x1) (PR - PL):
+  - vertical edge: the value at (X, y); x1 = X on the left; on the right NooDS reduces the edge by one, so x4 + 1 = X;
+  - Y-major edge: the value at the edge's position on the row; x1 = floor XL, x4 + 1 = floor XR + 1, which vary from row to row
+    (vertices are integer hi-res samples), the mean over the rows being XL - 0.5 and XR + 0.5;
+  - X-major edge: the value at the end pixel of the edge's run on the row, at that pixel's own point of the edge: on the left x1 = the
+    edge at y (edge running down to the right) or y + 1 (down to the left); on the right x4 = the edge at y + 1 (down-right) or at
+    y (down-left) minus one. These points lie up to a row below y, the source of the y - 1 bias.
+  So a span of a sloped polygon lags up to one sample behind (x, y) towards its right end, with a vertical component on X-major edges.
+- The lag (x, y) - P_eff is not affine over a polygon (it follows the span fraction row by row), and the backend can only add a per-vertex
+  offset that the PICA interpolates. A Python port of NooDS's span rule (`keep/c2/sim`, affine planes s = 64 x and s = 64 y, 120
+  pseudo-random triangles and quads) gives the mean |lag| and the error left by each choice:
+
+  | rule | x: mean error | y: mean error |
+  |---|---|---|
+  | no correction (d = (0.5, yc) as before) | 0.343 | 0.184 |
+  | lag at each vertex (first builds) | 0.354-0.371 | |
+  | best affine fit (least squares over all pixels) | 0.171 | 0.089 |
+  | design: affine fit through 3 x 3 points | 0.196 | 0.101 |
+
+  The lag at the vertices is the wrong value: at a vertex row XR is an integer, where the Y-major lag is largest (one sample), and a
+  triangle's vertices miss the lag along its right edge entirely. The console confirmed it: that rule (builds c2a-c2e) improved
+  Solatorobo and DQ9 by 5-12 % but made Pokemon B2 up to 28 % worse (x - 1 then outnumbered x + 1 three to one).
+- Design (`texOffsets`): per polygon, rows at 1/6, 1/2 and 5/6 of its height, and on each row points at 1/6, 1/2 and 5/6 of the span
+  (the two edges crossing the row downwards, as NooDS's scanline picks them); at each point the expected lag from the rules above
+  (Y-major span ends at their mean); a least-squares affine fit of each component (Cramer's rule on the 3 x 3 normal equations in single precision,
+  x and y relative to vertex 0; a first build in double precision, c2g, cost up to 2.5 % of loops/s). Each vertex gets d_k = (0.5, yc) + the fit at the vertex, and the perspective-correct offsets of section 18
+  are computed with d_k instead of the constant d (grad(q).d_k, grad(r).d_k per vertex; the clip scaling with the same d_k). Fewer
+  than six points with a span or a singular system keep d = (0.5, yc). `p3ddebug=2` restores the constant d (mutation check).
+- Not modelled: NooDS's integer rounding of the edge values and of the span factor (8 bits), and the per-row randomness of the lag
+  itself (the remaining error above).
+- Result on the console (`keep/c2/eval.sh`, `speed2.sh`; build c2h against de2c = 3ds-port 6ce2701): samples differing from the PC
+  reference by more than 4 in the 16 states with a PC reference (labels SOL1-4, DRA1/3/5, POK1/2/4/6, MAR1/2/3/5/8) at frames 10 and
+  20: 373977 -> 324230 (-13.3 %). DRA -11 to -24 %, POK -11 to -24 %, SOL2-4 -12 to -15 %, MAR3/5 -15 to -20 %, MAR2/8 -4 to -8 %;
+  SOL1 and MAR1 (little texture-boundary residual) stay within 0.4 %. Loops/s against se7 (= 6ce2701; seconds 10-38, two rounds):
+  DQ9 v0 -0.9 %, v2 +0.3 %, Solatorobo v1 -0.4 %, v3 -1.4 %, SM64DS -1.1 %. With `p3ddebug=2` the dumps of T1-T16 and of all
+  16 states are byte-identical to de2c (`keep/c2/ident.sh`), except POK2 frame 20, where de2c itself differs between two
+  runs in the same 5 samples (a second de2c run equals the debug-2 dump).
+  With the fit on (debug 0) the T1-T16 dumps are byte-identical to de2c as well.
+  Not done (review note): a bound on the fit for sliver polygons, where single precision can be inexact.
