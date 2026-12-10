@@ -669,9 +669,10 @@ int main() {
                          (unsigned long)ps.fogFrames, (unsigned long)ps.fogDF1, (unsigned long)ps.fogDF2, (unsigned long)ps.fogDF3,
                          (unsigned long)ps.fogDF4a, (unsigned long)ps.fogDF4b, (unsigned long)ps.fogDF5, (unsigned long)ps.fogDF7);
                 if (ps.edgeFrames || ps.edgeDE9)
-                    logf("pica3d edge per second: frames %lu | deviations DE1 %lu DE2 %lu DE2b %lu DE3 %lu DE4 %lu DE9 %lu DE10 %lu DE11 %lu\n",
+                    logf("pica3d edge per second: frames %lu | deviations DE1 %lu DE2 %lu DE2b %lu DE3 %lu DE4 %lu DE9 %lu DE10 %lu DE11 %lu | E1c screen %lu, depth-writing area %lu %%\n",
                          (unsigned long)ps.edgeFrames, (unsigned long)ps.edgeDE1, (unsigned long)ps.edgeDE2, (unsigned long)ps.edgeDE2b, (unsigned long)ps.edgeDE3,
-                         (unsigned long)ps.edgeDE4, (unsigned long)ps.edgeDE9, (unsigned long)ps.edgeDE10, (unsigned long)ps.edgeDE11);
+                         (unsigned long)ps.edgeDE4, (unsigned long)ps.edgeDE9, (unsigned long)ps.edgeDE10, (unsigned long)ps.edgeDE11,
+                         (unsigned long)ps.edgeScreen, (unsigned long)(ps.edgeFrames ? ps.edgeArea / ps.edgeFrames : 0));
                 logf("pica3d gpu ms per frame: %.2f (%lu frames rendered at 215)\n", ps.gpuDrawFrames ? ps.gpuDrawMs / ps.gpuDrawFrames : 0.0,
                      (unsigned long)ps.gpuDrawFrames);
                 SpecCounters &sc = Gpu3DRenderer::spec;
