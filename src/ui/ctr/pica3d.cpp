@@ -481,16 +481,104 @@ namespace {
     // Out of line to keep renderFrame small; renderFrame still loses its PGO profile until the next regeneration (docs/PGO_3DS.md)
     __attribute__((noinline)) void texOffsets(const Vertex *const *v, int n, float yc, float *dS, float *dT, float *wk, bool noScale) {
         double x0 = v[0]->x, y0 = v[0]->y, x1 = v[1]->x - x0, y1 = v[1]->y - y0, x2 = v[2]->x - x0, y2 = v[2]->y - y0;
-        // Only grad(a) . d is used, d = (0.5, yc): one reciprocal of the determinant for all planes (the divides are this
-        // function's cost: 29 cycles each on the VFP11, about 23 per quad before)
-        double id = 1.0 / (x1 * y2 - x2 * y1), dx = 0.5 * id, dy = yc * id;
-        auto gd = [&](double a1, double a2) { return (a1 * y2 - a2 * y1) * dx + (x1 * a2 - x2 * a1) * dy; };
+        // Only grad(a) . d_k is used, d_k = (dxk[k], dyk[k]) per vertex: one reciprocal of the determinant for all planes (the divides
+        // are this function's cost: 29 cycles each on the VFP11, about 23 per quad before)
+        double id = 1.0 / (x1 * y2 - x2 * y1);
+        // Design 19: NooDS interpolates a span from its left pixel x1 to one past its right pixel (x4 + 1) between the values its
+        // two edges give for the row, at the edge points PL and PR, so the pixel x shows the plane at
+        // P_eff = PL + (x - x1) / (x4 + 1 - x1) (PR - PL), not at (x, y). By the edge (the one crossing the row downwards):
+        // vertical: PL = PR = (X, y), x1 = X on the left, x4 + 1 = X on the right (NooDS reduces a vertical right edge by one);
+        // Y-major: the edge at the row, x1 = floor XL, x4 + 1 = floor XR + 1, taken at their mean over the rows (XL - 0.5,
+        // XR + 0.5); X-major: the edge point at the end pixel of the edge's run on the row: on the left x1 = the edge at y
+        // (down-right) or y + 1 (down-left), on the right x4 = the edge at y + 1 (down-right) or y (down-left) minus one. The lag
+        // (x, y) - P_eff is not affine over the polygon: its least-squares affine fit through 3 x 3 points (rows at 1/6, 1/2, 5/6 of
+        // the height, at 1/6, 1/2, 5/6 of the span) gives d_k = (0.5, yc) (the PICA's sample centre against NooDS's sample
+        // position) + the fit at the vertex. debug 2: d = (0.5, yc) (before design 19)
+        double dxk[10], dyk[10];
+        for (int k = 0; k < n; k++) { dxk[k] = 0.5; dyk[k] = yc; }
+        if (!(Pica3D::debug & 2)) {
+            // Single precision, one reciprocal per edge and per row (the VFP11 divides cost 29 cycles in double, 15 in single)
+            float fx0 = (float)x0, fy0 = (float)y0, ymin = (float)v[0]->y, ymax = ymin;
+            float ex[10], ey[10], iey[10], ax[10], ay[10];   // edge j from a (above) to b: a, b - a, 1 / (b.y - a.y); ey 0: horizontal
+            for (int j = 0; j < n; j++) {
+                const Vertex *a = v[j], *b = v[j + 1 < n ? j + 1 : 0];
+                if (a->y > b->y) std::swap(a, b);
+                ax[j] = (float)a->x; ay[j] = (float)a->y; ex[j] = (float)(b->x - a->x); ey[j] = (float)(b->y - a->y);
+                iey[j] = ey[j] ? 1.0f / ey[j] : 0.0f;
+                ymin = std::min(ymin, (float)v[j]->y); ymax = std::max(ymax, (float)v[j]->y);
+            }
+            // Normal equations of lag = c0 x + c1 y + c2 for both components (x, y relative to vertex 0 for the conditioning)
+            float m[3][3] = {}, rx[3] = {}, ry[3] = {};
+            int ns = 0;
+            for (int fy = 0; fy < 3; fy++) {
+                float y = ymin + (ymax - ymin) * (float)(1 + 2 * fy) * (1.0f / 6.0f);
+                int ea[2] = { -1, -1 };   // the left (0) and right (1) edge crossing row y
+                float xs[2] = { 1e30f, -1e30f };
+                for (int j = 0; j < n; j++) {
+                    if (!ey[j] || y < ay[j] || y >= ay[j] + ey[j]) continue;
+                    float xe = ax[j] + (y - ay[j]) * ex[j] * iey[j];
+                    if (xe < xs[0]) { xs[0] = xe; ea[0] = j; }
+                    if (xe > xs[1]) { xs[1] = xe; ea[1] = j; }
+                }
+                if (ea[0] < 0) continue;
+                float px[2], py[2], pix[2];   // the edge points and the span ends x1, x4 + 1
+                for (int e = 0; e < 2; e++) {
+                    int j = ea[e];
+                    px[e] = xs[e]; py[e] = y;
+                    if (ex[j] == 0) pix[e] = xs[e];
+                    else if (std::fabs(ex[j]) <= ey[j]) pix[e] = (e == 0) ? xs[e] - 0.5f : xs[e] + 0.5f;
+                    else {
+                        bool down = ex[j] > 0;   // the edge runs down to the right
+                        float xn = xs[e] + ex[j] * iey[j];   // the edge at y + 1
+                        if (e == 0) px[e] = down ? xs[e] : xn;
+                        else px[e] = (down ? xn : xs[e]) - 1.0f;
+                        pix[e] = (e == 0) ? px[e] : px[e] + 1.0f;
+                        py[e] = ay[j] + (px[e] - ax[j]) * ey[j] / ex[j];
+                    }
+                }
+                if (pix[1] - pix[0] < 0.5f) continue;
+                float ispan = 1.0f / (pix[1] - pix[0]);
+                for (int fx = 0; fx < 3; fx++) {
+                    float x = xs[0] + (xs[1] - xs[0]) * (float)(1 + 2 * fx) * (1.0f / 6.0f), f = (x - pix[0]) * ispan;
+                    float lx = x - (px[0] + f * (px[1] - px[0])), ly = y - (py[0] + f * (py[1] - py[0]));
+                    float b3[3] = { x - fx0, y - fy0, 1.0f };
+                    for (int r = 0; r < 3; r++) {
+                        rx[r] += b3[r] * lx; ry[r] += b3[r] * ly;
+                        for (int c = 0; c < 3; c++) m[r][c] += b3[r] * b3[c];
+                    }
+                    ns++;
+                }
+            }
+            // Cramer's rule; fewer than six points with a span or a singular system (a degenerate sample set): d stays (0.5, yc)
+            auto d3 = [](const float a[3][3]) {
+                return a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+                     + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+            };
+            float det = d3(m);
+            if (ns >= 6 && std::fabs(det) > 1e-3f) {
+                float idet = 1.0f / det, cx[3], cy[3];
+                for (int col = 0; col < 3; col++) {
+                    float tx[3][3], ty[3][3];
+                    for (int r = 0; r < 3; r++)
+                        for (int c = 0; c < 3; c++) { tx[r][c] = (c == col) ? rx[r] : m[r][c]; ty[r][c] = (c == col) ? ry[r] : m[r][c]; }
+                    cx[col] = d3(tx) * idet; cy[col] = d3(ty) * idet;
+                }
+                for (int k = 0; k < n; k++) {
+                    float rxk = (float)v[k]->x - fx0, ryk = (float)v[k]->y - fy0;
+                    dxk[k] = 0.5 + cx[0] * rxk + cx[1] * ryk + cx[2];
+                    dyk[k] = yc + cy[0] * rxk + cy[1] * ryk + cy[2];
+                }
+            }
+        }
+        auto gx = [&](double a1, double a2) { return (a1 * y2 - a2 * y1) * id; };
+        auto gy = [&](double a1, double a2) { return (x1 * a2 - x2 * a1) * id; };
         bool flat = true;
         for (int k = 1; k < n; k++) flat &= v[k]->w == v[0]->w;
         if (flat || (Pica3D::debug & 1048576)) {
             // Affine: with all w equal the rule below gives this (q = 1, no clip scaling, no nudge). debug 1048576: for every polygon
-            float gs = (float)gd(v[1]->s - v[0]->s, v[2]->s - v[0]->s), gt = (float)gd(v[1]->t - v[0]->t, v[2]->t - v[0]->t);
-            for (int k = 0; k < n; k++) { dS[k] = gs; dT[k] = gt; wk[k] = 1.0f; }
+            double sa = v[1]->s - v[0]->s, sb = v[2]->s - v[0]->s, ta = v[1]->t - v[0]->t, tb = v[2]->t - v[0]->t;
+            double gsx = gx(sa, sb), gsy = gy(sa, sb), gtx = gx(ta, tb), gty = gy(ta, tb);
+            for (int k = 0; k < n; k++) { dS[k] = (float)(gsx * dxk[k] + gsy * dyk[k]); dT[k] = (float)(gtx * dxk[k] + gty * dyk[k]); wk[k] = 1.0f; }
             return;
         }
         // q = w0 / w (relative, so the planes stay well scaled for any w), r = s * q, u = t * q
@@ -498,9 +586,10 @@ namespace {
         for (int k = 0; k < n; k++) q[k] = (double)v[0]->w / v[k]->w;
         qmin = qmax = q[0];
         for (int k = 1; k < n; k++) { qmin = q[k] < qmin ? q[k] : qmin; qmax = q[k] > qmax ? q[k] : qmax; }
-        double gq = gd(q[1] - q[0], q[2] - q[0]);
-        double gr = gd(v[1]->s * q[1] - v[0]->s * q[0], v[2]->s * q[2] - v[0]->s * q[0]);
-        double gu = gd(v[1]->t * q[1] - v[0]->t * q[0], v[2]->t * q[2] - v[0]->t * q[0]);
+        double qa = q[1] - q[0], qb = q[2] - q[0];
+        double ra = v[1]->s * q[1] - v[0]->s * q[0], rb = v[2]->s * q[2] - v[0]->s * q[0];
+        double ua = v[1]->t * q[1] - v[0]->t * q[0], ub = v[2]->t * q[2] - v[0]->t * q[0];
+        double gqx = gx(qa, qb), gqy = gy(qa, qb), grx = gx(ra, rb), gry = gy(ra, rb), gux = gx(ua, ub), guy = gy(ua, ub);
         // Plus 0.25 unit (1/64 texel) per unit of w spread (max / min - 1, at most 1): with the exact offset a sample on an edge
         // whose coordinate is a texel boundary (tiled ground) is decided by the 1/256-texel nudge alone, and the PICA's error
         // in its perspective interpolation is larger (Pokemon B2 state v1: a dark row along a ground edge at t = 64 texels, w
@@ -510,6 +599,7 @@ namespace {
         // s - s' = (grad(r).d - s * grad(q).d) / (q - grad(q).d), the same as s - (r - grad(r).d) / (q - grad(q).d)
         bool scale = !noScale && !(Pica3D::debug & 2097152);
         for (int k = 0; k < n; k++) {
+            double gq = gqx * dxk[k] + gqy * dyk[k], gr = grx * dxk[k] + gry * dyk[k], gu = gux * dxk[k] + guy * dyk[k];
             double qq = q[k] - gq, den = qq > 0.5 * q[k] ? qq : 0.5 * q[k], r = 1.0 / den;
             if (qq <= 0.5 * q[k]) scale = false;
             dS[k] = (float)((gr - v[k]->s * gq) * r - e);
