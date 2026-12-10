@@ -2013,4 +2013,6 @@ sample centre lies d = (0.5, yc) from it (yc = 0.5 - 7/16 after the row shift). 
   16 states are byte-identical to de2c (`keep/c2/ident.sh`), except POK2 frame 20, where de2c itself differs between two
   runs in the same 5 samples (a second de2c run equals the debug-2 dump).
   With the fit on (debug 0) the T1-T16 dumps are byte-identical to de2c as well.
-  Not done (review note): a bound on the fit for sliver polygons, where single precision can be inexact.
+  Review note (2026-12-10, work/c2clamp): the fit at each vertex is bounded to +-2 samples (the lag itself is at most about one sample), against
+  single-precision error on long slivers; build c2i equals c2h byte for byte on T1-T16 and all 18 states (`keep/c2/clamp.sh`), so
+  the bound does not trigger there.

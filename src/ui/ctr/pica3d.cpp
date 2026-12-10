@@ -24,6 +24,7 @@
 
 #include <3ds.h>
 #include <citro3d.h>
+#include <algorithm>
 #include <cstring>
 #include <unordered_map>
 #include "pica3d.h"
@@ -565,8 +566,9 @@ namespace {
                 }
                 for (int k = 0; k < n; k++) {
                     float rxk = (float)v[k]->x - fx0, ryk = (float)v[k]->y - fy0;
-                    dxk[k] = 0.5 + cx[0] * rxk + cx[1] * ryk + cx[2];
-                    dyk[k] = yc + cy[0] * rxk + cy[1] * ryk + cy[2];
+                    // The lag itself is at most about one sample; bound the fit (single precision on long slivers, review of design 19)
+                    dxk[k] = 0.5 + std::clamp(cx[0] * rxk + cx[1] * ryk + cx[2], -2.0f, 2.0f);
+                    dyk[k] = yc + std::clamp(cy[0] * rxk + cy[1] * ryk + cy[2], -2.0f, 2.0f);
                 }
             }
         }
