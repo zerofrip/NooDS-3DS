@@ -194,7 +194,8 @@ namespace {
     // Texture scaling (options.txt texscale=1, docs/TEXSCALE_3DS.md): `hi` is the xBRZ 2x copy of `tex`, used once complete (hiOk);
     // hiWrap the wrap mode its border was built with; lastDecode / noScaleUntil keep textures that change every few frames unscaled
     struct TexEntry { C3D_Tex tex; uint64_t hash = 0; uint32_t seenFrame = 0, lastUse = 0, bytes = 0; bool ok = false;
-                      C3D_Tex hi; bool hiAlloc = false, hiOk = false; uint32_t hiWrap = 0, lastDecode = 0, noScaleUntil = 0; };
+                      C3D_Tex hi; bool hiAlloc = false, hiOk = false; uint32_t hiWrap = 0, lastDecode = 0, noScaleUntil = 0;
+                      bool alpha = true; };   // some texel's alpha below 255 (set by every decode; true until the first)
     std::unordered_map<uint64_t, TexEntry> texCache;
     uint32_t frameCounter = 0, texBytesTotal = 0;
     const uint32_t TEX_BUDGET = 16 << 20;
@@ -323,7 +324,7 @@ namespace {
             if (scale) { job.w = w; job.h = hgt; }
         }
         const int pw = w + 2 * SCALE_PAD;
-        bool anyAlpha = false;
+        bool anyAlpha = false, alphaSeen = false;
         for (int t = 0; t < hgt; t++) {
             for (int s = 0; s < w; s++) {
                 uint32_t c = r->texel(&p, s, t);
@@ -332,6 +333,7 @@ namespace {
                 int ix = s & 7, iy = t & 7;
                 int morton = (ix & 1) | ((iy & 1) << 1) | ((ix & 2) << 1) | ((iy & 2) << 2) | ((ix & 4) << 2) | ((iy & 4) << 3);
                 dst[tile * 64 + morton] = rgba;
+                alphaSeen |= (rgba & 0xFF) != 0xFF;
                 if (scale) {
                     job.src[(t + SCALE_PAD) * pw + s + SCALE_PAD] = (rgba << 24) | (rgba >> 8);   // RGBA -> ARGB
                     anyAlpha |= (rgba & 0xFF) != 0xFF;
@@ -339,6 +341,7 @@ namespace {
             }
         }
         C3D_TexFlush(&e.tex);
+        e.alpha = alphaSeen;
         if (scale) {
             // The border repeats the texture as this polygon wraps it, so the scaled edges match the neighbouring tile
             for (int t = -SCALE_PAD; t < hgt + SCALE_PAD; t++)
@@ -679,7 +682,7 @@ namespace {
 
     // kind: 0 ordinary, 1 shadow mask (mode 3, ID 0), 2 non-mask shadow (design 14); groupStart: P1 before a mask batch; opq: alpha 63
     struct Batch { int first, count; bool translucent; uint8_t id; bool newDepth; bool equal; TexEntry *tex; uint32_t wrap; uint8_t mode; bool wbuf;
-                   uint8_t kind; bool groupStart; bool opq; bool fog; };
+                   uint8_t kind; bool groupStart; bool opq; bool fog; bool holes; };
 
     uint32_t renderFrame(void *, const Render3DFrame &f, uint32_t *out) {
         if (!ready) return 0;
@@ -777,8 +780,11 @@ namespace {
                     || (kind == 2 && batches[nb - 1].opq != opq) || (fogPass && batches[nb - 1].fog != p.fog)
                     || ((fogPass || edgePass) && pass == 1 && batches[nb - 1].opq != opq)) {
                     if (nb == 4096) break;
-                    batches[nb++] = { nv, 0, pass == 1, p.id, newDepth, p.depthTestEqual, te, wrap, p.mode, p.wBuffer, kind, groupStart, opq, p.fog };
+                    batches[nb++] = { nv, 0, pass == 1, p.id, newDepth, p.depthTestEqual, te, wrap, p.mode, p.wBuffer, kind, groupStart, opq, p.fog, false };
                 }
+                // A polygon whose texture has a texel with alpha below 255 can leave pixels unwritten or translucent (NooDS writes no
+                // alpha-0 texel, and a translucent texel keeps the pixel's ID); one textured without a decoded entry counts alike
+                if (p.textureFmt && (!te || te->alpha)) batches[nb - 1].holes = true;
                 float a = p.alpha / 63.0f;
                 // Texture coordinates half a sample back along the polygon's screen gradient: the PICA samples them at sample
                 // centres, NooDS at integer positions (coverage already matches; Pokemon B2 battle sprites: every other row
@@ -1202,6 +1208,50 @@ namespace {
             // their ID equals T2 at the fragment's own pixel (the ID test in the combiner, as E1d's, against the batch's constant 4 * id);
             // then one rectangle sets E where some U_d is still set and clears the U bits everywhere. Debug 67108864 (no EE) leaves out the
             // translated draws: every U_d stays set, so E is set at every pixel an owner wrote
+            // Design 20 (G): EE only for owner batches that can leave holes (a texture with a texel's alpha below 255), that test
+            // depth EQUAL (decals over other geometry) or that may intersect another surface q can show (G2: screen boxes, widened by
+            // two samples, and stored-depth ranges overlap): a batch of another ID, a same-ID batch that stores depth without its ID
+            // (DE1 translucent new-depth, DE4 shadow depth writers: T2 keeps the clear ID there), or the clear plane when the clear
+            // depth is below the maximum and the batch reaches it (ID other than the clear ID). Any other owner batch covers every pixel
+            // of its geometry with its own ID, and a neighbour q of an interior pixel p showing another surface lies wholly in front of it
+            // (depth(q) < depth(p): no mark) or cannot show there; so leaving its U_d set (E everywhere) marks nothing NooDS would not
+            // (DE12). Stored depth: z / w, or clip z for W-buffer batches (both interpolate between the vertex values); a vertex with
+            // w <= 0 makes the box unbounded. Debug bit 31 (p3ddebug = -2147483648): EE for every owner batch (before design 20)
+            static float bbox[4096][6];   // x0, y0, x1, y1 (NDC), d0, d1 (stored depth)
+            static bool cross[4096];
+            int nOwn = 0;
+            for (int b = 0; b < nb; b++) {
+                const Batch &bt = batches[b];
+                cross[b] = false;
+                float *r = bbox[b];
+                r[0] = r[1] = r[4] = 1e30f; r[2] = r[3] = r[5] = -1e30f;
+                if (!bt.count) continue;
+                if (owner(bt)) nOwn++;
+                for (int k = bt.first; k < bt.first + bt.count; k++) {
+                    const Vtx &v = vbuf[k];
+                    if (!(v.w > 0.0f)) { r[0] = r[1] = r[4] = -1e30f; r[2] = r[3] = r[5] = 1e30f; break; }
+                    float x = v.x / v.w, y = v.y / v.w, d = bt.wbuf ? v.z : v.z / v.w;
+                    r[0] = std::min(r[0], x); r[2] = std::max(r[2], x); r[1] = std::min(r[1], y); r[3] = std::max(r[3], y);
+                    r[4] = std::min(r[4], d); r[5] = std::max(r[5], d);
+                }
+                // Two samples of 512 x 384 in NDC (the EE / E1 translation plus rounding)
+                r[0] -= 4.0f / 512; r[2] += 4.0f / 512; r[1] -= 4.0f / 384; r[3] += 4.0f / 384;
+            }
+            const float clearZ = vbuf[rectFirst + 6].z;   // the clear-plane rectangle's stored depth
+            if (nOwn > 1024) for (int b = 0; b < nb; b++) cross[b] = true;   // bounded pair test: many batches take EE everywhere
+            else for (int a = 0; a < nb; a++) {
+                if (!owner(batches[a])) continue;
+                const float *ra = bbox[a];
+                if (cdepth < 0xFFFFFF && batches[a].id != cid && ra[4] <= clearZ + 1.0f / 65536) { cross[a] = true; continue; }
+                for (int b = 0; b < nb && !cross[a]; b++) {
+                    const Batch &bt = batches[b];
+                    if (b == a || !bt.count) continue;
+                    if (bt.id == batches[a].id && !(writer(bt) && (bt.translucent || bt.kind == 2))) continue;
+                    const float *rb = bbox[b];
+                    if (ra[0] <= rb[2] && rb[0] <= ra[2] && ra[1] <= rb[3] && rb[1] <= ra[3] && ra[4] <= rb[5] && rb[4] <= ra[5]) cross[a] = true;
+                }
+            }
+            auto eeNeeded = [&](int b) { const Batch &bt = batches[b]; return bt.holes || bt.equal || cross[b] || ((unsigned)Pica3D::debug & 0x80000000u); };
             if (!(Pica3D::debug & 67108864)) {
                 static const int uncoveredBit[4] = { 0x01, 0x02, 0x04, 0x40 };
                 edgeTexProj = edgeTex;
@@ -1251,7 +1301,7 @@ namespace {
                     C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
                     for (int b = 0; b < nb; b++) {
                         const Batch &bt = batches[b];
-                        if (!owner(bt)) continue;
+                        if (!owner(bt) || !eeNeeded(b)) continue;
                         C3D_TexEnvColor(C3D_GetTexEnv(0), idColour(bt.id));
                         C3D_DrawArrays(GPU_TRIANGLES, bt.first, bt.count);
                         st.drawCalls++;
