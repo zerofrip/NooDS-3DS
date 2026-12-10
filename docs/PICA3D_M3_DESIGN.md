@@ -1636,7 +1636,7 @@ Deviations (counted per frame, log line "pica3d edge per second"):
   depth no owner matches it in E0, so T2 keeps the clear ID or an earlier owner's ID (NooDS keeps the opaque ID under the translucent pixel);
   E1c re-draws them without the translucent-ID rule of the main pass. Such a pixel over the clear plane has stencil group 0 and E from ID-0
   geometry, so it can be marked in group 0's colour (when group 0 has an owner batch); NooDS keeps the clear plane's ID and edge bit 0 there.
-  Counter: edge frames with such batches.
+  Counter: edge frames with such batches. Since 17.3 E1c compares stored depths in these frames (the re-draw part is gone).
 - DE2 Anti-aliasing (bit 4) with bit 5: NooDS blends a marked pixel half with the back layer (edge alpha 0x20); the backend writes the plain
   edge colour. Since 17.2 the backend blends with the colour of the neighbour that marked the pixel (DE2 now: that approximation;
   DE2b: frames with the plain colour because B could not be allocated). Counter: edge frames with bit 4.
@@ -1644,12 +1644,13 @@ Deviations (counted per frame, log line "pica3d edge per second"):
   edge frames with such batches.
 - DE4 Non-mask shadow polygons (mode 3): NooDS sets the ID where one with alpha 63 is drawn; E0 skips them, and E1c re-draws the depth-writing
   ones over their whole area (the main pass draws them only on shadow-bit pixels). Counter: edge frames with kind-2 batches with alpha 63 or
-  `transNewDepth`.
+  `transNewDepth`. Since 17.3 E1c compares stored depths in these frames (the whole-area part is gone).
 - DE5 (not counted) The per-ID edge flag (above).
 - DE6 (not counted) Two owners with exactly the same stored depth at a pixel without depth-equal polygons: NooDS keeps the first (LESS), E0 the last.
 - DE7 (not counted) A polygon pixel stored at exactly the clear depth (only depth-equal polygons can be) is marked against clear-plane
   neighbours; NooDS's strict comparison does not mark it. Likewise a screen-parallel owner at exactly the clear depth: it fails LESS in the
-  main pass but passes E0's EQUAL, so that clear-plane pixel takes its ID and can be marked.
+  main pass but passes E0's EQUAL, so that clear-plane pixel takes its ID and can be marked. Since 17.3 only in frames with the
+  geometry E1c: the screen-space E1c kills such pixels against clear-plane neighbours (17.3).
 - DE8 (not counted; measured by T13/T14) R4: NooDS's silhouettes in edge frames include the hidden spans, so its outline can lie one pixel
   further out than the backend's, and where two silhouettes and the clear plane meet a corner pixel can belong to the other polygon (its
   mark then has the other group's colour).
@@ -1835,6 +1836,66 @@ Console results:
   unit 2 is not separated: it is contained in the blend figures, with the B writes in E1d and the
   texture read in E2. These runs used the first build of this section (B always opaque); the final build, one round: DQ9 v0 12.60,
   v2 7.50, Solatorobo v1 11.69, v3 7.67, SM64DS 21.57 (as the first build).
+
+### 17.3 E1c in screen space, chosen per frame (2026-12-10)
+
+The speed profile of 2026-12-10 (`spec3d=0`, GPU time per frame) showed that the edge pass costs its geometry: E1c drew every
+depth-writing batch four times (translated by one pixel per direction) and EE the owner geometry four more times, so the pass filled
+the scene eight times. Merging the draws per direction saved little (the cost is the fill, not the number of draws). E1c can instead
+read the finished depth buffer.
+- K_d is set at p where depth(q) <= depth(p), q = p + d, with the depths stored by the main pass: the rule of NooDS, which compares
+  stored depths. The geometry E1c (translated batches, depth LEQUAL) gives the same kill bits wherever every depth-writing fragment
+  at q was stored or lost to a nearer one, since the stored depth is then the nearest of them. It differs (Fable review 1 of this
+  section) in two cases, and in both the screen-space E1c follows NooDS:
+  - DE1 and DE4: a fragment of a depth-writing batch that the main pass did not store (the translucent-ID rule of DE1 batches;
+    DE4 shadow polygons, drawn only on shadow-bit pixels) kills in the geometry E1c, not in the screen-space E1c.
+  - DE7: p stored at exactly the clear depth is killed by a clear-plane neighbour (whose stored depth is the clear depth) and, with
+    clear depth 0xFFFFFF, at the image edge by the border; the geometry E1c draws no clear plane, so it marks such a pixel.
+- `depthTex`: the main D24S8 buffer as a 512 x 512 RGBA8 texture with the edge texture's parameters (nearest, clamp to border); it
+  shares the tiled layout of the colour buffer. Read as RGBA8, G holds depth bits 16-23, B bits 8-15, A bits 0-7 and R the stencil
+  (G and B were confirmed on the console; the full comparison below matches the geometry E1c exactly). The border (q outside the
+  image) is 0xFFFFFFFF: the farthest depth, no kill except at p stored at depth 0xFFFFFF (DE7 above).
+- Per direction two passes over the E1d quads (unit 0 samples p, unit 1 the translated position q; +y adds its row-383 quad),
+  colour and depth write off, stencil REPLACE of K_d on pass. The combiner works on saturated 8-bit channels, so the 24-bit
+  comparison is split:
+  - Quad A, K_d where hi16(q) < hi16(p). Stage 0: RGB = 4 (p - q) (G > 0 iff Gq < Gp, B > 0 iff Bq < Bp), alpha = 4 (Gq - Gp);
+    stages 1 and 2 (previous + previous, scale 4) multiply by 8 each, so every nonzero difference saturates (256 per level):
+    t1 = [Gq > Gp], t2 = [Gq < Gp], u2 = [Bq < Bp]. Stage 3: alpha = sat(t2 + u2) (1 - t1); alpha test GEQUAL 0x80.
+  - Quad B, K_d where hi16(q) = hi16(p) and lo(q) <= lo(p). Stage 0: RGB = 4 (q - p), written to the combiner buffer, alpha =
+    4 (Aq - Ap); stage 1: RGB = 4 (p - q); stage 2: RGB = 4 (previous + buffer) = 16 |q - p| per channel; stage 3 multiplies by 8
+    (128 per level); stage 4: R = sat(G + B); stage 5: alpha = sat(R + alpha), 0 exactly where G and B are equal and Aq <= Ap.
+    Alpha test LESS 0x80.
+- Frames with DE1 or DE4 batches always take the screen-space E1c, so the outline there never depends on the choice. Other frames take
+  the cheaper method (they set the same kill bits apart from DE7): the geometry E1c fills four times the area of the depth-writing
+  batches (geoArea: their triangles in pixels of the 512 x 384 image, overlaps counted, computed on the CPU from the clip positions;
+  a vertex with w <= 0 counts as unbounded), the screen-space E1c a fixed eight full-screen quads. The screen-space E1c is used when
+  4 geoArea > 9.6 images (2.4 images of area), the break-even measured below (a screen-space pixel costs about 1.2 geometry pixels: six combiner stages
+  and two depth fetches).
+- Debug: 16777216 always the geometry E1c, 1073741824 always the screen-space E1c, 536870912 leaves out quad B (comparison on the
+  top 16 bits only; mutation check). 32768 still leaves out E1c altogether. 268435456 (translations of two pixels) now applies to EE
+  and the geometry E1c only; the screen-space E1c always compares with the neighbour at one pixel. Counter: the per-second edge line adds "E1c screen"
+  (frames with the screen-space E1c) and the mean depth-writing area in percent of the image.
+- Tried and dropped: restricting the quads of E1c, E1d and the E2 blend to the box of the owner vertices (E can only be set there).
+  In every game state the owners (every opaque ordinary batch) covered the whole image (box 100 %), so it saved nothing.
+
+Status of section 17.3 (2026-12-10): implemented (`pica3d.cpp`; counters `pica3d.h`, `main_3ds.cpp`). Console results:
+- Calibration, both methods forced (GPU ms per frame, `spec3d=0`, seconds 10-38; depth-writing area in images; geometry / screen
+  space): Solatorobo v1 1.30: 17.0 / 20.3; DQ9 v1 2.13: 45.5 / 46.4; DQ9 v5 2.36: 46.1 / 46.4; DQ9 v0 2.48: 48.7 / 48.0;
+  Solatorobo v3 2.86: 54.4 / 48.6; DQ9 v3 3.06: 61.6 / 58.7; Solatorobo v4 3.81: 70.4 / 59.4; Solatorobo v2 4.46: 73.1 / 59.8;
+  DQ9 v2 4.62: 84.1 / 71.2. The area of DQ9 v0 varies around the break-even between runs (2.33-2.53 images; both methods cost
+  the same there). With the area choice alone (build before review 1): DQ9 v0 47.9 (area 2.33 in that run, geometry), v2 71.2,
+  Solatorobo v1 17.0 (geometry), v3 48.6. Every Solatorobo frame has DE1 batches (DQ9 none), so with the final rule Solatorobo
+  always takes the screen-space E1c (v1 20.3).
+- gx3dtests T1-T16 (all frames, full dumps) identical byte for byte to section 17.2 with the choice (the area choice and the final
+  rule; T1-T16 use the geometry E1c except in DE1 frames), with debug 1073741824 (screen space in every frame) and with 16777216. Screen space on 16 bits only (debug
+  1610612736) differs in 236 samples at frames 690 and 750 (T11). The first 16-bit build also differed in T13 (1) and T14 (10).
+- Game states (DQ9 v0-v3, v5, Solatorobo v1-v4, frames 10 and 20, full dumps): identical byte for byte to section 17.2 with the
+  choice (both rules) and with the screen-space E1c in every frame. So the DE1 and DE7 differences above do not occur at these
+  frames (Solatorobo has DE1 batches in every frame); the dumps do not test them.
+- Speed (loops per second, seconds 10-38, jit 0, two rounds; section 17.2 / 17.3 final): DQ9 v0 12.61-12.63 / 12.76-12.80
+  (+1.3 %), DQ9 v2 7.40 / 7.77 (+5.0 %), Solatorobo v1 11.67-11.69 / 11.29-11.30 (-3.3 %: screen space in DE1 frames; the
+  area choice alone gave 11.63), Solatorobo v3 7.68 / 8.43-8.44 (+9.9 %), SM64DS (no edge marking) 21.59-21.60 / 21.56-21.58.
+  The PGO profile is out of date for `renderFrame` (build warnings); it was not regenerated.
 
 ## 18. Texture offset per vertex (2026-12-08, revision 3)
 The half-sample texture correction of sections 12 and 15 (the PICA samples at sample centres, NooDS at integer positions:
