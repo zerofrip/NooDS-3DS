@@ -2016,3 +2016,40 @@ sample centre lies d = (0.5, yc) from it (yc = 0.5 - 7/16 after the row shift). 
   Review note (2026-12-10, work/c2clamp): the fit at each vertex is bounded to +-2 samples (the lag itself is at most about one sample), against
   single-precision error on long slivers; build c2i equals c2h byte for byte on T1-T16 and all 18 states (`keep/c2/clamp.sh`), so
   the bound does not trigger there.
+  Follow-up (2026-12-11, plan E, not adopted): after the fit the texture-boundary residual still leans to x + 1 (SOL3: 5534 against
+  2305 x - 1) and y is over-corrected; the cause is NooDS's truncation of the edge factor (9 bits) and of the span factor (8 bits).
+  Modelling it as a constant bias (half a step of each factor for non-flat polygons; builds e2a-e2c) changed the 18-state total only
+  from 358436 to 357230 while MAR2 got worse (4589 -> 8118 at frame 10, 5174 -> 12126 at frame 20) and POK6 as well (5146 -> 7017,
+  5140 -> 7075; texel-boundary alignment in those scenes), so it was dropped,
+  and the y overshoot correction (E3) with it.
+
+## 20. EE only where it can change a mark (2026-12-11, plan G)
+
+EE (17.1) costs four translated draws of every owner batch per edge frame. It decides E(p), NooDS's "pixel lies on its polygon's
+edge". Leaving it out (debug 67108864) sets E on every pixel an owner wrote; on the console (one run, c2h against debug 67108864)
+that is 3-13 % more loops/s (DQ9 v0 12.57 -> 13.70, v2 7.77 -> 8.75, Solatorobo v1 11.29 -> 11.65, v3 8.37 -> 9.27) but worse marks
+(DRA5 frame 20 7754 -> 9781 samples differing from the reference, SOL2 frame 10 14756 -> 15781). So EE is kept per batch where E everywhere can produce a mark NooDS does not make.
+
+- Rule (`eeNeeded`): an owner batch takes EE if it can leave holes (textured with a texel alpha below 255, found by the texture
+  decode, or textured without a decoded entry), tests depth EQUAL, or may intersect another surface a neighbour can show: the screen
+  boxes (NDC, from the vertices, widened by two samples) and the stored-depth ranges (z / w, clip z for W-buffer batches;
+  perspective-correct interpolation stays between the vertex values) overlap with those of a batch of another ID, or of a same-ID
+  batch that stores depth without its ID (DE1 translucent new-depth batches, DE4 shadow depth writers: the pixel keeps the clear ID);
+  or the clear depth is below the maximum, the batch's ID is not the clear ID and its depth range reaches the clear plane. A vertex
+  with w <= 0 makes the box unbounded. More than 1024 owner batches: EE for all. Debug bit 31
+  (`p3ddebug=-2147483648`): EE for every owner batch, as before.
+- Why the rest needs none (DE12): such a batch writes its ID at every pixel of its geometry. An interior pixel p's neighbour q shows
+  either the batch's own ID with its own depth (no mark) or another surface (a different-ID batch, a same-ID depth writer without
+  its ID, the clear plane). That surface's depth range lies wholly in front of the owner's (depth(q) < depth(p): no mark, since
+  NooDS marks only when p is nearer) or wholly behind it (then it cannot show at q, which the owner covers). Edge pixels of the owner
+  have E anyway.
+- First build g1 (holes and EQUAL only) was wrong: gx3dtests T13/T14 (tilted quads cutting through each other) got 99 / 97 unmatched
+  backend marks along the intersection line (c2h: 1 / 1; no EE in section 17: 99 / 97), where NooDS has no polygon edge, and SOL4
+  got worse (19893 -> 20036 at frame 10, 19738 -> 19879 at frame 20). g1's loops/s: DQ9 v0 13.51, v2 8.61, Solatorobo v1 11.47,
+  v3 8.86; the intersection test gives up most of that.
+- Result on the console (build g3 = this code, `keep/g/eval3.sh`, against c2h, byte-identical to c2i = 3ds-port 6f0ba82): T1-T16 dumps with debug 0 and
+  with bit 31 byte-identical to c2h; all 18 states at frames 10 and 20 byte-identical, except POK2 frame 20 with the same residual
+  (4656; the known non-determinism of that state, section 19); T13/T14 marks 691 exact, 1 unmatched each, as before. Loops/s (two
+  rounds each, against keep/f/use.3dsx = c2i): DQ9 v0 12.60 / 12.60 -> 12.94 / 12.94 (+2.7 %), v2 7.77 / 7.77 -> 7.89 / 7.88
+  (+1.5 %), Solatorobo v1 11.27 / 11.27 -> 11.47 / 11.45 (+1.7 %), v3 8.37 / 8.37 -> 8.42 / 8.43 (+0.6 %). The build before the
+  clear-plane, same-ID writer and w <= 0 conditions (g2, `eval2.sh`) gave the same dumps and DQ9 v0 12.94 / 12.90.
