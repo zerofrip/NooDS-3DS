@@ -2082,3 +2082,45 @@ about 1.5, E1d's colour write none; the rest is not separated); quad B of the sc
     23390 and 23261 -> 23263, DRA0 frame 20 8412 -> 8411, SOL4 at both frames changed but with the same count (19893, 19738).
   - Loops/s (two rounds, g3 / s2): DQ9 v0 12.94, 12.93 / 13.76, 13.75 (+6.3 %); DQ9 v2 7.86, 7.88 / 8.40, 8.42 (+6.9 %);
     Solatorobo v1 11.44, 11.44 / 11.81, 11.83 (+3.3 %); v3 8.38, 8.39 / 8.91, 8.90 (+6.2 %).
+
+## 22. Display draw skipped while the GPU runs a 3D frame (2026-12-11, `drawskip`)
+
+Problem (console, task timing on, 3ds-port 4ce18bb, DQ9 v2): with the default `spec3d` on, 7.71 loops/s (seconds 10-38); in the
+log line of second 25: core 83.6 ms and draw+vsync 27.4 ms per loop, 4 frames speculated and committed, 0 deferred; with `spec3d=0`, 7.85 loops/s
+and the emulation waits 49.3 ms per 3D frame in `finishFrame` (one run each). Task timing off: `spec3d=0` 8.20 (`keep/s/gx.sh`),
+default 8.42-8.46 (`wide.sh` below). INFERENCE from these counters:
+DQ9's halt comes shortly before VCOUNT 192 (speculated at the halt, not deferred), so the speculative frame (12c P1, 12d Q1) is
+submitted shortly before `runCore` returns at 192, and the frontend's screen upload (`C3D_SyncDisplayTransfer` outside a frame) and
+`C3D_FrameBegin` of the display draw wait for that 3D frame (about 60 GPU ms, `spec3d=0` figure). Solatorobo v3 (8.52 loops/s with
+task timing) spends 2.4 ms per loop in draw+vsync. Before this,
+a build that disabled texture unit 2 outside E1d (citro3d keeps it enabled after the first AA frame of 17.2) measured no GPU
+difference (spec3d=0, GPU ms per 3D frame, base / that build: DQ9 v2 60.55 / 60.46, Solatorobo v3 39.82 / 39.78), so that change
+was dropped.
+
+Design (frontend only, `main_3ds.cpp`, option `drawskip`, default 1; 0 disables):
+- After the frame fetch and the screen hashes, a loop has a new picture if it fetched a frame and either screen's raw frame differs
+  from the previous fetched frame (`halvesChanged` of `getFrameNative`, an exact comparison of every raw pixel, or the 12o key) or
+  the 3D image id (`id3D`) differs from the previous fetched frame's. A loop without a new picture (including a loop that fetched no
+  frame) skips the screen upload and the display draw (`continue` before the draw) if the 3D renderer is on, the draw does not wait
+  for V-blank (`vsync=1` or view 1) and citro3d's GX command queue is still busy (`gxCmdQueueWait(queue, 0)`, which returns at once;
+  the queue is the first member of citro3d's context `__C3D_Context`). The screens then keep showing the same picture, so no picture
+  is lost; a loop with a new picture uploads and draws as before, waiting for the GPU as before.
+- A skipped loop has no changed half (`halvesChanged` is 0 or no frame was fetched), so there is nothing to upload; the next drawn loop
+  uploads its own changes as before.
+- The emulation does not change (the skip sits outside `runCore`). The slot rules of 12c P2 hold: a draw that happens still draws the
+  frame fetched in the same loop, and a skipped loop draws nothing, like a loop without a fetched frame.
+- Log: "display ms per loop: ... | draws skipped S" (per second).
+- Rejected rules (console, builds in `keep/aa`): skipping whenever the queue is busy (d1) and skipping after a bounded wait of 5 ms
+  (d6, polled every 0.25 ms) also skipped frames with a new picture: Solatorobo v3 lost 4-5 of its 9 pictures per second with d1 and
+  117 pictures in a 40 s run with d6 (DQ9 v0 and v2: 0 and 1). d6 measured 5.07-5.08 ms per skipped loop. An earlier form used
+  `gxCmdQueueWait(queue, 5000000)` as a 5 ms bound (d3-d5), but libctru's timeout is in system ticks (18.65 ms) and is checked only
+  when a GX event or V-blank arrives, so it was no bound at all; its figures are not used here.
+
+Console results (`keep/aa`, builds: base = 3ds-port 4ce18bb, d7 = this code):
+- Frame traces (`trace=1`, CRC of both screens and CPU state of every fetched frame, `tr.sh`), `drawskip=0` against the default:
+  DQ9 v2 217 lines compared, Solatorobo v3 199, SM64DS state 294, 0 differing.
+- Loops/s, default options, task timing off (`run7.sh`, `wide.sh`, two rounds, base / d7): DQ9 v0 13.77, 13.79 / 16.37, 16.44
+  (+19 %); DQ9 v2 8.45, 8.41 / 9.26, 9.19 (+9 %); Solatorobo v1 11.87, 11.84 / 11.84, 11.84; Solatorobo v3 8.95, 8.97 / 8.93, 8.93
+  (-0.3 %); SM64DS state 21.38, 21.39 / 21.28, 21.29 (-0.5 %, no draw skipped there; INFERENCE: `main` no longer matches the PGO
+  profile of `PGO_3DS.md`, the build warns of a coverage mismatch for it).
+- Skipped draws over the 40 s runs: DQ9 v0 272, DQ9 v2 178, Solatorobo v1/v3 and SM64DS 0.

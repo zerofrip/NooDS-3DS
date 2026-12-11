@@ -93,6 +93,8 @@ extern "C" uint32_t pmuL1Desc(const void *ptr);   // options.txt keys=f0-f1:k,..
 static char g_note[32] = "";
 static uint64_t g_noteUntil = 0;
 static const char *const kViewName[5] = { "", "  [1 vsync]", "  [2 cpu merge]", "  [3 native 3D]", "  [4 nearest]" };
+extern "C" char __C3D_Context[];   // citro3d's context; its first member is the GX command queue (citro3d source/internal.h)
+static int g_drawSkip = 1;   // options.txt drawskip=0: draw every loop, also a frame without a new picture while the GPU is busy (design 22)
 static int g_gpuMerge = 1;   // options.txt merge=0: the CPU alpha pass instead of the GPU merge (mask texture + alpha test; 1.8 ms against 10.3 ms on the console)
 static char g_rom[256] = "";   // options.txt rom=<path>: load this ROM without the chooser (automated tests)
 static int g_exitAfter = 0;    // options.txt exitafter=<s>: leave the app after this many seconds (automated tests)
@@ -116,6 +118,7 @@ static void readOptions() {
         else if (sscanf(line, "thread2d=%d", &v) == 1) g_thread2D = v;
         else if (sscanf(line, "vsync=%d", &v) == 1) g_vsync = v;
         else if (sscanf(line, "merge=%d", &v) == 1) g_gpuMerge = v;
+        else if (sscanf(line, "drawskip=%d", &v) == 1) g_drawSkip = v;
         else if (sscanf(line, "state=%d", &v) == 1) g_loadState = v;
         else if (sscanf(line, "stateat=%d", &v) == 1) g_stateAt = v;
         else if (sscanf(line, "loadat=%d", &v) == 1) g_loadAt = v;
@@ -472,6 +475,8 @@ int main() {
     int frames = 0, shown = 0, totalFrames = 0, newFrames = 0, updTop = 0, updBot = 0;
     uint32_t lastTop = 0, lastBot = 0;
     uint64_t coreTicks = 0, uploadTicks = 0, drawTicks = 0, overlayTicks = 0, endTicks = 0;
+    int skippedDraws = 0;    // design 22: draws skipped in this second
+    uint32_t prevId3D = 0;   // design 22: the 3D image id of the last fetched frame
     uint64_t getFrameTicks = 0, runCoreCalls = 0;
     int halvesChanged = 3;   // getFrameNative: bit 0 top, bit 1 bottom changed (the software 3D path converts both)
     char fpsText[64] = "";
@@ -597,7 +602,20 @@ int main() {
             // A screen whose raw frame equals the previous one (getFrameNative) keeps its hash, its converted pixels and its texture
             if (halvesChanged & 1) { uint32_t ht = quickHash(&frame[0]); if (ht != lastTop) { updTop++; lastTop = ht; } }
             if (halvesChanged & 2) { uint32_t hb = quickHash(&frame[256 * 192]); if (hb != lastBot) { updBot++; lastBot = hb; } }
-            if (Settings::renderer3D && g_gpuUpload) {
+        }
+        // Design 22: while the GPU still runs a 3D frame submitted inside runCore (a speculative frame of 12c/12d), the screen
+        // upload and C3D_FrameBegin of the draw would wait for it. A loop whose fetched frame shows nothing new (both raw screens
+        // equal to the previous fetched frame, getFrameNative's exact comparison, and the same 3D image id) or that fetched no frame
+        // skips the draw if citro3d's queue (the first member of its context) is still busy; the screens then keep showing the
+        // same picture. A frame with a new picture is drawn as before. The emulation is unchanged
+        bool newPicture = gotFrame && (halvesChanged != 0 || (Settings::renderer3D && id3D != prevId3D));
+        if (gotFrame && Settings::renderer3D) prevId3D = id3D;
+        bool skipDraw = g_drawSkip && Settings::renderer3D && !(g_vsync || g_view == 1) && !newPicture &&
+                        !gxCmdQueueWait((gxCmdQueue_s *)__C3D_Context, 0);
+        if (skipDraw) skippedDraws++;
+        if (gotFrame) {
+            if (skipDraw) {}
+            else if (Settings::renderer3D && g_gpuUpload) {
                 // The transfer engine tiles the linear byte-swapped copy into the textures (rows 0..191 of 256 x 256)
                 for (int sc = 0; sc < 2; sc++) {
                     if (!(halvesChanged & (1 << sc))) continue;
@@ -730,12 +748,15 @@ int main() {
                 js.compiled = js.replaced = js.runs = js.steps = js.exits = js.units = js.noBudget = js.interp = js.negHits = js.interpShort = js.linked = js.chained = js.slotExits = js.unlinks = js.runs7 = js.noBudget7 = js.slowExits = js.invalidated = 0;
             }
             for (int pi = 0; pi < P_MAX; pi++) { Prof::ticks[pi] = 0; Prof::counts[pi] = 0; }
-            logf("display ms per loop: overlay %.2f frame end %.2f\n", overlayTicks * msPerTick / frames, endTicks * msPerTick / frames);
+            logf("display ms per loop: overlay %.2f frame end %.2f | draws skipped %d\n", overlayTicks * msPerTick / frames,
+                 endTicks * msPerTick / frames, skippedDraws);
+            skippedDraws = 0;
             frames = 0; newFrames = 0; updTop = 0; updBot = 0;
             coreTicks = uploadTicks = drawTicks = overlayTicks = endTicks = 0;
             tLast = now;
         }
 
+        if (skipDraw) continue;
         uint64_t td0 = svcGetSystemTick();
         Pica3D::stage = 2;
         if (Settings::renderer3D) C2D_Prepare();   // the 3D backend changed the GPU state inside runCore
