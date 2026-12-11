@@ -2082,3 +2082,41 @@ about 1.5, E1d's colour write none; the rest is not separated); quad B of the sc
     23390 and 23261 -> 23263, DRA0 frame 20 8412 -> 8411, SOL4 at both frames changed but with the same count (19893, 19738).
   - Loops/s (two rounds, g3 / s2): DQ9 v0 12.94, 12.93 / 13.76, 13.75 (+6.3 %); DQ9 v2 7.86, 7.88 / 8.40, 8.42 (+6.9 %);
     Solatorobo v1 11.44, 11.44 / 11.81, 11.83 (+3.3 %); v3 8.38, 8.39 / 8.91, 8.90 (+6.2 %).
+
+## 22. Display draw skipped while the GPU runs a 3D frame (2026-12-11, `drawskip`)
+
+Problem (console, task timing on, default options with `spec3d` on, 3ds-port 4ce18bb): DQ9 v2 runs 7.72 loops/s with core 83.6 ms
+and draw+vsync 27.4 ms per loop; with `spec3d=0` the same state runs 8.20 (the speed figures of sections 20 and 21 were taken with
+`spec3d=0`, `keep/s/gx.sh`). DQ9 halts the geometry engine shortly before VCOUNT 192, so the speculative frame (12c P1, Q1) is
+submitted just before `runCore` returns at 192, and the frontend's screen upload (`C3D_SyncDisplayTransfer` outside a frame) and
+`C3D_FrameBegin` of the display draw wait for that 3D frame (about 60 GPU ms). Solatorobo v3 waits about 2.4 ms there. Before this,
+a build that disabled texture unit 2 outside E1d (citro3d keeps it enabled after the first AA frame of 17.2) measured no GPU
+difference (spec3d=0, GPU ms per 3D frame, base / that build: DQ9 v2 60.55 / 60.46, Solatorobo v3 39.82 / 39.78), so that change
+was dropped.
+
+Design (frontend only, `main_3ds.cpp`):
+- After the frame fetch and the screen hashes, if the option `drawskip` (N ms, default 5; 0 disables) is above 0, the 3D renderer is
+  on, the draw does not wait for V-blank (`vsync=1` or view 1) and the previous loop did not skip, the loop waits up to N ms on
+  citro3d's GX command queue (`gxCmdQueueWait`; the queue is the first member of citro3d's context `__C3D_Context`). If the queue
+  is still busy, the loop skips the screen upload and the display draw (`continue` before the draw). At most one loop in a row skips,
+  so a GPU that is always busy still gets every second draw.
+- The skipped loop's changed screen halves (`halvesChanged`) are kept in `pendingHalves` and uploaded by the next loop that draws, with
+  its own changes; the linear copy holds the latest content of every half, so the texture is current.
+- The emulation does not change (the skip sits outside `runCore`); only that display frame is not shown. The slot rules of 12c P2 hold:
+  a draw that happens still draws the frame fetched in the same loop, and a skipped loop draws nothing, like a loop without a fetched
+  frame.
+- The wait (up to N ms) comes after the hashes, which run on the CPU while the GPU finishes, as the upload's wait did before.
+- Log: "display ms per loop: ... | draws skipped S (picture changed C)": per second, skipped draws and those whose fetched frame
+  changed a screen hash (a picture the display never showed).
+
+Console results (`keep/aa`, builds: base = 3ds-port 4ce18bb, d5 = this code):
+- Frame traces (`trace=1`, CRC of both screens and CPU state of every fetched frame, `tr.sh`), `drawskip=0` against `drawskip=5`:
+  DQ9 v2 206 lines compared, Solatorobo v3 200, SM64DS state 297, 0 differing.
+- Loops/s, default options, task timing off (`wide.sh`, one round): DQ9 v0 13.70 -> 14.22 (+3.8 %), DQ9 v2 8.42 -> 9.18 (+9.0 %),
+  Solatorobo v1 11.84 -> 11.83, Solatorobo v3 8.94 -> 8.88 (-0.7 %), SM64DS state 21.34 -> 21.28. An earlier build with the same rule
+  (d4) gave 14.24, 9.15, 11.82, 8.90, 21.20. Task timing on (two rounds, DQ9 v2 / Solatorobo v3): base 7.72, 7.74 / 8.52, 8.54;
+  without the bounded wait (skip whenever busy, d1) 8.63, 8.70 / 8.69, 8.71, but Solatorobo then skipped 4-5 of its 9 draws per
+  second, each with a new picture, so the bounded wait was added; with the wait before the hashes (d3) 8.58, 8.54 / 8.46, 8.46.
+- Skipped draws over the 40 s runs (d5): DQ9 v0 234 (picture changed 0), DQ9 v2 179 (1), Solatorobo v1/v3 and SM64DS 0. In these
+  states the skipped loop is the one whose frame carries no new picture (DQ9 draws its 3D every second DS frame and the frame pushed
+  right after the speculation carries the previous 3D image), so the shown pictures are the same.
