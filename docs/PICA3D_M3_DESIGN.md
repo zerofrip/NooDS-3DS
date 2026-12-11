@@ -2085,10 +2085,10 @@ about 1.5, E1d's colour write none; the rest is not separated); quad B of the sc
 
 ## 22. Display draw skipped while the GPU runs a 3D frame (2026-12-11, `drawskip`)
 
-Problem (console, task timing on, 3ds-port 4ce18bb, DQ9 v2): with the default `spec3d` on, 7.71 loops/s (seconds 10-38), core
-83.6 ms and draw+vsync 27.4 ms per loop, 4 frames speculated and committed per second, 0 deferred; with `spec3d=0`, 7.85 loops/s
-and the emulation waits 49.3 ms per 3D frame in `finishFrame` (one run each). Task timing off: `spec3d=0` 8.20 (`keep/s/gx.sh`;
-the speed figures of sections 20 and 21 were taken this way), default 8.42-8.46 (`wide.sh` below). INFERENCE from these counters:
+Problem (console, task timing on, 3ds-port 4ce18bb, DQ9 v2): with the default `spec3d` on, 7.71 loops/s (seconds 10-38); in the
+log line of second 25: core 83.6 ms and draw+vsync 27.4 ms per loop, 4 frames speculated and committed, 0 deferred; with `spec3d=0`, 7.85 loops/s
+and the emulation waits 49.3 ms per 3D frame in `finishFrame` (one run each). Task timing off: `spec3d=0` 8.20 (`keep/s/gx.sh`),
+default 8.42-8.46 (`wide.sh` below). INFERENCE from these counters:
 DQ9's halt comes shortly before VCOUNT 192 (speculated at the halt, not deferred), so the speculative frame (12c P1, 12d Q1) is
 submitted shortly before `runCore` returns at 192, and the frontend's screen upload (`C3D_SyncDisplayTransfer` outside a frame) and
 `C3D_FrameBegin` of the display draw wait for that 3D frame (about 60 GPU ms, `spec3d=0` figure). Solatorobo v3 (8.52 loops/s with
