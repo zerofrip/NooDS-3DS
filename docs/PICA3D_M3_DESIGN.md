@@ -2053,3 +2053,32 @@ that is 3-13 % more loops/s (DQ9 v0 12.57 -> 13.70, v2 7.77 -> 8.75, Solatorobo 
   rounds each, against keep/f/use.3dsx = c2i): DQ9 v0 12.60 / 12.60 -> 12.94 / 12.94 (+2.7 %), v2 7.77 / 7.77 -> 7.89 / 7.88
   (+1.5 %), Solatorobo v1 11.27 / 11.27 -> 11.47 / 11.45 (+1.7 %), v3 8.37 / 8.37 -> 8.42 / 8.43 (+0.6 %). The build before the
   clear-plane, same-ID writer and w <= 0 conditions (g2, `eval2.sh`) gave the same dumps and DQ9 v0 12.94 / 12.90.
+
+## 21. One-quad screen-space E1c (2026-12-11, plan S1)
+
+The edge pass is the largest GPU cost left (GPU ms per 3D frame, `spec3d=0`, 3ds-port f9e5c09; with / without the pass, debug
+524288): DQ9 v2 67.4 / 22.6, DQ9 v0 44.9 / 12.8, Solatorobo v3 46.6 / 9.2. Parts measured on DQ9 v2 / Solatorobo v3: EE 16.5 / 10.8
+(debug 67108864); the anti-aliasing blend of 17.2 9.0 / 8.9 (debug 8388608; of it the frame buffer switch to B about 2, the E2 blend
+about 1.5, E1d's colour write none; the rest is not separated); quad B of the screen-space E1c 6.8 / 6.7 (debug 536870912).
+
+- S1: the screen-space E1c (17.3) takes one quad per direction instead of two: K_d where hi16(q) <= hi16(p) (depth bits 16-23 and
+  8-15, G and B of the depth buffer read as RGBA8). Stage 0: RGB = 4 (q - p), alpha = 4 (Gp - Gq); stages 1 and 2 x8 as before
+  (binary t1 = [Gq > Gp], u1 = [Bq > Bp], t2 = [Gq < Gp]); stage 3: alpha = u1 (1 - t2) + t1 (multiply-add), 1 iff hi16(q) > hi16(p);
+  alpha test LESS 0x80 kills. Exact depth ties (decals, 17 Q12) are killed as before, unlike 17.3's 16-bit mutation (debug
+  536870912 before this section), which missed them (236 samples on T11).
+- DE13: q behind p by less than 256 of 2^24 depth units with equal hi16 is killed (no mark where NooDS marks). Debug 536870912 now
+  selects the exact two-quad comparison of 17.3.
+- Break-even: the screen-space E1c costs 6-7 ms less per frame, so the geometry E1c is kept only below 0.6 images of depth-writing area
+  (SCREEN_E1C_COST 2.4 images; 17.3: 9.6). Calibration on S1 (GPU ms, geometry forced / screen space forced, area in images): DQ9 v1
+  2.13: 41.7 / 35.9; DQ9 v5 2.36: 42.2 / 35.8; DQ9 v0 2.46-2.53: 45.6 / 38.5. A linear fit of the difference puts the break-even near
+  0.3 images (an extrapolation; the lowest area in 17.3's calibration was 1.30, Solatorobo v1), so 0.6 errs toward the exact geometry E1c.
+- Console results (build s2 = this code, `keep/s/eval1.sh`, `eval2.sh`, against g3 = 3ds-port f9e5c09):
+  - gx3dtests T1-T16, debug 0: byte-identical to g3; T11/T12 marks 3412 / 1312 exact, T13/T14
+    1 unmatched backend mark each, as before. With the screen-space E1c in every frame (debug 1073741824, build s1 = S1 before the
+    break-even change): T13 1 and T14 10 samples differ from g3 with the same debug; T14 reference marks 685 exact, 690 shifted, 5
+    unmatched (0.36 %, within 17's 0.5 % rule; at (231-234, 108-112), where section 20's g1 had its intersection-line marks); T11/T12
+    exact.
+  - Game states at frames 10 and 20: 31 of 36 byte-identical; samples differing from the reference by more than 4: SOL3 23387 ->
+    23390 and 23261 -> 23263, DRA0 frame 20 8412 -> 8411, SOL4 at both frames changed but with the same count (19893, 19738).
+  - Loops/s (two rounds, g3 / s2): DQ9 v0 12.94, 12.93 / 13.76, 13.75 (+6.3 %); DQ9 v2 7.86, 7.88 / 8.40, 8.42 (+6.9 %);
+    Solatorobo v1 11.44, 11.44 / 11.81, 11.83 (+3.3 %); v3 8.38, 8.39 / 8.91, 8.90 (+6.2 %).

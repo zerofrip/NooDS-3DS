@@ -79,9 +79,9 @@ namespace {
     int locEdgeProj = -1;
     EVtx *edgeQuads = nullptr;
     // Design 17.3: cost of the geometry E1c per pixel of depth-writing area (four translated draws) and the fixed cost of the
-    // screen-space E1c (eight full-screen quads at about 1.2 times the cost per pixel): break-even at 2.4 images of area, measured
-    // on the console (GPU time per frame on DQ9 v0-v3, v5 and Solatorobo v1-v4, design 17.3)
-    constexpr float GEO_E1C_COST = 4.0f, SCREEN_E1C_COST = 9.6f * 512.0f * 384.0f;
+    // screen-space E1c. Design 21: four full-screen quads (one per direction), break-even set at 0.6 images of area (the console
+    // calibration on DQ9 v0, v1, v5 extrapolates to about 0.3; 17.3's eight quads: 2.4)
+    constexpr float GEO_E1C_COST = 4.0f, SCREEN_E1C_COST = 2.4f * 512.0f * 384.0f;
     // Edge quads 0-3 (per direction, unit 1 at q = p + d), 4 (the row-383 strip of +y, q outside) over the pixel box x0-x1, y0-y1
     void fillEdgeQuads(EVtx *dst, float x0, float x1, float y0, float y1) {
         for (int k = 0; k < 5; k++) {
@@ -1084,7 +1084,7 @@ namespace {
             // T11-T14): 32768 no E1c, 65536 no ID test (mark by depth only), 131072 no row-383 strip, 262144 one colour, 33554432 border
             // colour 0 instead of the clear ID, 67108864 no EE (E at every owner-written pixel), 268435456 translations of two pixels instead of one (EE, geometry E1c);
             // 4194304 diagnostic: T2 drawn over the image; 17.2 (T15, T16): 8388608 plain edge colour with anti-aliasing, 134217728 B always opaque;
-            // 17.3 (T11-T16): 16777216 geometry E1c, 536870912 screen-space E1c on the top 16 depth bits only, 1073741824 always screen-space E1c
+            // 17.3 (T11-T16): 16777216 geometry E1c, 536870912 the exact two-quad screen-space E1c (design 21), 1073741824 always screen-space E1c
             Pica3D::stage = 132;
             uint32_t cid = (f.clearColor >> 24) & 0x3F;
             auto idColour = [](uint32_t id) { uint32_t g = (id & 0x3F) * 4; return 0xFF000000u | (g << 16) | (g << 8) | g; };
@@ -1352,8 +1352,10 @@ namespace {
                 // c
                 if (!(Pica3D::debug & 32768) && screenE1c) {
                     // Design 17.3: E1c in screen space, K_d where depth(q) <= depth(p) on the 24-bit depth buffer read as RGBA8 (G bits
-                    // 16-23, B bits 8-15, A bits 0-7, R the stencil). Quad A: hi16(q) < hi16(p); quad B: hi16 equal and lo(q) <= lo(p).
-                    // Debug 536870912 leaves out quad B (16 bits)
+                    // 16-23, B bits 8-15, A bits 0-7, R the stencil). Design 21 (S1): one quad, K_d where hi16(q) <= hi16(p) (DE13: q behind
+                    // p by less than 256 units with equal hi16 is killed). Debug 536870912: the exact 24-bit comparison of 17.3 (quad A:
+                    // hi16(q) < hi16(p); quad B: hi16 equal and lo(q) <= lo(p))
+                    bool exact = (Pica3D::debug & 536870912) != 0;
                     bindQuad();
                     depthTex = edgeTex;
                     depthTex.data = rt->frameBuf.depthBuf;
@@ -1363,9 +1365,35 @@ namespace {
                     stencilOnly(GPU_ALWAYS);
                     C3D_StencilTest(true, GPU_ALWAYS, kb, 0xFF, kb);
                     C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
-                    for (int quad = 0; quad < ((Pica3D::debug & 536870912) ? 1 : 2); quad++) {
+                    for (int quad = 0; quad < (exact ? 2 : 1); quad++) {
                         for (int k = 0; k < 6; k++) C3D_TexEnvInit(C3D_GetTexEnv(k));
-                        if (quad == 0) {
+                        if (quad == 0 && !exact) {
+                            // stage 0: RGB = 4 (q - p) (G: t1 = [Gq > Gp], B: u1 = [Bq > Bp]), alpha = 4 (Gp - Gq) (t2 = [Gq < Gp]);
+                            // stages 1, 2: x8 (binary); stage 3: alpha = u1 (1 - t2) + t1, 1 iff hi16(q) > hi16(p); kill where it is 0
+                            for (int k = 0; k < 4; k++) {
+                                C3D_TexEnv *e = C3D_GetTexEnv(k);
+                                if (k == 0) {
+                                    C3D_TexEnvSrc(e, C3D_RGB, GPU_TEXTURE1, GPU_TEXTURE0, GPU_PRIMARY_COLOR);
+                                    C3D_TexEnvFunc(e, C3D_RGB, GPU_SUBTRACT);
+                                    C3D_TexEnvSrc(e, C3D_Alpha, GPU_TEXTURE0, GPU_TEXTURE1, GPU_PRIMARY_COLOR);
+                                    C3D_TexEnvOpAlpha(e, GPU_TEVOP_A_SRC_G, GPU_TEVOP_A_SRC_G, GPU_TEVOP_A_SRC_ALPHA);
+                                    C3D_TexEnvFunc(e, C3D_Alpha, GPU_SUBTRACT);
+                                    C3D_TexEnvScale(e, C3D_Both, GPU_TEVSCALE_4);
+                                }
+                                else if (k < 3) {
+                                    C3D_TexEnvSrc(e, C3D_Both, GPU_PREVIOUS, GPU_PREVIOUS, GPU_PRIMARY_COLOR);
+                                    C3D_TexEnvFunc(e, C3D_Both, GPU_ADD);
+                                    C3D_TexEnvScale(e, C3D_Both, GPU_TEVSCALE_4);
+                                }
+                                else {
+                                    C3D_TexEnvSrc(e, C3D_Alpha, GPU_PREVIOUS, GPU_PREVIOUS, GPU_PREVIOUS);
+                                    C3D_TexEnvOpAlpha(e, GPU_TEVOP_A_SRC_B, GPU_TEVOP_A_ONE_MINUS_SRC_ALPHA, GPU_TEVOP_A_SRC_G);
+                                    C3D_TexEnvFunc(e, C3D_Alpha, GPU_MULTIPLY_ADD);
+                                }
+                            }
+                            C3D_AlphaTest(true, GPU_LESS, 0x80);
+                        }
+                        else if (quad == 0) {
                             // stage 0: RGB = 4 (p - q) (G: a-, B: b-), alpha = 4 (Gq - Gp) (a+); stages 1, 2: x8 (binary t2, u2, t1);
                             // stage 3: alpha = sat(t2 + u2) * (1 - t1)
                             for (int k = 0; k < 4; k++) {
