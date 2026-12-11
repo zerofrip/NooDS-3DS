@@ -142,3 +142,34 @@ session. "Six scenes" is the training set above plus Dragon Quest IX v0 and Sola
 - Both new profiles kept the behaviour: the traces equal to `off` line by line and the CPU test ROMs 34 of 34 (jit=0 and jit=2).
 - In these training runs the gen build returned to the Homebrew Launcher after its dump (twelve runs), so no restart was needed;
   the HOME menu ending described above was not seen.
+
+## Regeneration attempt of 2026-12-11 (profile kept)
+
+After design 22 (display draw skip, `main_3ds.cpp`), a `PGO=use` build of `3ds-port` (8700567) printed `does not match its
+profile data` warnings for `main()` and `readOptions()` in `main_3ds.cpp` and the eight `pica3d.cpp` functions of 2026-12-09;
+nothing in the interpreter, memory or 2D code. The Super Mario 64 DS gameplay scene had measured 0.5 % slower after design 22
+(21.38 -> 21.28), and the stale `main()` profile was the suspected cause. A new four-scene profile was trained with the procedure
+above, and three builds of the same tree were measured in one session (New 3DS, loops per second, mean of two rounds, profiling
+off; * = in no training set; percentages against the kept profile):
+
+| Scene | kept profile | four scenes, new | kept + new `main_3ds` and `pica3d` only |
+|---|---|---|---|
+| Super Mario 64 DS gameplay | 21.25 | 21.23 (-0.1 %) | 21.29 (+0.2 %) |
+| Super Mario 64 DS level transition | 19.72 | 19.54 (-0.9 %) | 19.76 (+0.2 %) |
+| New Super Mario Bros. | 34.62 | 34.49 (-0.4 %) | 34.55 (-0.2 %) |
+| Pokemon Black 2 scene | 16.80 | 16.82 (+0.1 %) | 16.86 (+0.4 %) |
+| Pokemon Black 2, another scene* | 15.05 | 15.03 (-0.2 %) | 15.04 (-0.1 %) |
+| Super Mario 64 DS gameplay, jit=2* | 18.49 | 18.46 (-0.2 %) | 18.55 (+0.3 %) |
+| Dragon Quest IX state v0* | 16.43 | 16.34 (-0.6 %) | 16.38 (-0.3 %) |
+| Dragon Quest IX state v2* | 9.21 | 9.28 (+0.8 %) | 9.23 (+0.2 %) |
+| Solatorobo state v1* | 11.83 | 11.76 (-0.6 %) | 11.79 (-0.3 %) |
+| Solatorobo state v3* | 8.93 | 8.94 (+0.1 %) | 9.00 (+0.8 %) |
+
+- All differences are within the spread of the two rounds of one build (up to 1.4 %, the transition scene of the kept profile:
+  19.58 and 19.86). Neither new profile is faster; the kept profile stays.
+- The partial replacement does not bring the gameplay scene back to 21.38 either, so the 0.5 % after design 22 is not explained by
+  the stale `main()` profile (INFERENCE: the cost of design 22's code itself, or run-to-run variation between the sessions).
+- Both new builds printed no `coverage-mismatch` warning. Behaviour checks (traces, CPU test ROMs) were not run, as neither
+  profile is committed.
+- The training runs needed the 10 s netloader wait after Y (a 6 s wait failed to start the app in three runs in a row) and up to
+  three 3dslink attempts (the attempts of the other runs were not logged).
