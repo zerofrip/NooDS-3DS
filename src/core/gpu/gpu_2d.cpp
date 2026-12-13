@@ -61,6 +61,7 @@ void Gpu2D::loadState(FILE *file) {
     // Read state data from the file
     fread(winHFlip, sizeof(bool), sizeof(winHFlip) / sizeof(bool), file);
     fread(winVFlag, sizeof(bool), sizeof(winVFlag) / sizeof(bool), file);
+    memset(winVLine, winVFlag[0] | (winVFlag[1] << 1), sizeof(winVLine));   // design 26
     fread(&dispCnt, sizeof(dispCnt), 1, file);
     fread(bgCnt, 2, sizeof(bgCnt) / 2, file);
     fread(bgHOfs, 2, sizeof(bgHOfs) / 2, file);
@@ -110,11 +111,13 @@ void Gpu2D::updateWindows(int line) {
         else if (line == winY1[i])
             winVFlag[i] = true;
     }
+    if (line < 192) winVLine[line] = winVFlag[0] | (winVFlag[1] << 1);
 }
 
 void Gpu2D::drawGbaScanline(int line) {
     drawVersion++;   // design 12o
     winMaskPtr = nullptr;   // design 25: the window mask is built only for DS lines
+    curWinV = winVLine[line];
     // Clear layers with the backdrop (first palette index)
     uint32_t backdrop = U8TO16(palette, 0) & ~BIT(15);
     for (int i = 0; i < 240; i++) layers[0][i] = backdrop;
@@ -178,9 +181,9 @@ void Gpu2D::drawGbaScanline(int line) {
         // Skip blending if the pixel is in the bounds of a window that has it disabled
         if (dispCnt & 0xE000) { // Windows enabled
             uint8_t enabled;
-            if ((dispCnt & BIT(13)) && winVFlag[0] && (i >= winX1[0] && i < winX2[0]) != winHFlip[0])
+            if ((dispCnt & BIT(13)) && (curWinV & 1) && (i >= winX1[0] && i < winX2[0]) != winHFlip[0])
                 enabled = winIn >> 0; // Window 0
-            else if ((dispCnt & BIT(14)) && winVFlag[1] && (i >= winX1[1] && i < winX2[1]) != winHFlip[1])
+            else if ((dispCnt & BIT(14)) && (curWinV & 2) && (i >= winX1[1] && i < winX2[1]) != winHFlip[1])
                 enabled = winIn >> 8; // Window 1
             else if ((dispCnt & BIT(15)) && (framebuffer[line * 256 + i] & BIT(24)))
                 enabled = winOut >> 8; // Object window
@@ -241,7 +244,7 @@ void Gpu2D::drawScanline(int line) {
     // Engine B with no input change since this line was last drawn (263 scanlines ago, or earlier): its framebuffer line is still
     // that drawing; only the affine reference points advance, as the BG functions below would advance them. Signed: a stamp made
     // ahead lies in the future until the next frame has been drawn
-    if (engine && Settings::skipStatic2D && !Settings::frameskip && (int32_t)(core->gpu.lineCount - lastChange) > 263) {
+    if (engine && Settings::skipStatic2D && !Settings::frameskip && (int32_t)(core->gpu.lineStamp[line] - lastChange) > 263) {
         uint8_t mode = dispCnt & 0x7;
         bool bg3 = (dispCnt & BIT(11)) && mode >= 1 && mode <= 5;
         bool bg2 = (dispCnt & BIT(10)) && (mode == 2 || mode == 4 || mode == 5 || mode == 6);
@@ -252,6 +255,7 @@ void Gpu2D::drawScanline(int line) {
     }
     PROF_SCOPE(P_2D);
     drawVersion++;   // design 12o: this scanline is drawn (the engine B skip above returns before)
+    curWinV = winVLine[line];
     objSeen = false;
     // Clear layers with the backdrop (first palette index)
     uint32_t backdrop = U8TO16(palette, 0) & ~BIT(15);
@@ -270,9 +274,9 @@ void Gpu2D::drawScanline(int line) {
         const uint32_t *fb = &framebuffer[line * 256];
         for (int i = 0; i < 256; i++) {
             uint8_t enabled;
-            if ((dispCnt & BIT(13)) && winVFlag[0] && (i >= winX1[0] && i < winX2[0]) != winHFlip[0])
+            if ((dispCnt & BIT(13)) && (curWinV & 1) && (i >= winX1[0] && i < winX2[0]) != winHFlip[0])
                 enabled = winIn >> 0; // Window 0
-            else if ((dispCnt & BIT(14)) && winVFlag[1] && (i >= winX1[1] && i < winX2[1]) != winHFlip[1])
+            else if ((dispCnt & BIT(14)) && (curWinV & 2) && (i >= winX1[1] && i < winX2[1]) != winHFlip[1])
                 enabled = winIn >> 8; // Window 1
             else if ((dispCnt & BIT(15)) && (fb[i] & BIT(24)))
                 enabled = winOut >> 8; // Object window
@@ -487,9 +491,9 @@ FORCE_INLINE void Gpu2D::drawBgPixel(int bg, int line, int x, uint32_t pixel) {
     if (dispCnt & 0xE000) { // Windows enabled
         uint8_t enabled;
         if (winMaskPtr) enabled = winMaskPtr[x];   // design 25: the line's mask (DS lines)
-        else if ((dispCnt & BIT(13)) && winVFlag[0] && (x >= winX1[0] && x < winX2[0]) != winHFlip[0])
+        else if ((dispCnt & BIT(13)) && (curWinV & 1) && (x >= winX1[0] && x < winX2[0]) != winHFlip[0])
             enabled = winIn >> 0; // Window 0
-        else if ((dispCnt & BIT(14)) && winVFlag[1] && (x >= winX1[1] && x < winX2[1]) != winHFlip[1])
+        else if ((dispCnt & BIT(14)) && (curWinV & 2) && (x >= winX1[1] && x < winX2[1]) != winHFlip[1])
             enabled = winIn >> 8; // Window 1
         else if ((dispCnt & BIT(15)) && (framebuffer[line * 256 + x] & BIT(24)))
             enabled = winOut >> 8; // Object window
@@ -523,9 +527,9 @@ FORCE_INLINE void Gpu2D::drawObjPixel(int line, int x, uint32_t pixel, int8_t pr
     if (dispCnt & 0xE000) { // Windows enabled
         uint8_t enabled;
         if (winMaskPtr) enabled = winMaskPtr[x];   // design 25: the line's mask (DS lines)
-        else if ((dispCnt & BIT(13)) && winVFlag[0] && (x >= winX1[0] && x < winX2[0]) != winHFlip[0])
+        else if ((dispCnt & BIT(13)) && (curWinV & 1) && (x >= winX1[0] && x < winX2[0]) != winHFlip[0])
             enabled = winIn >> 0; // Window 0
-        else if ((dispCnt & BIT(14)) && winVFlag[1] && (x >= winX1[1] && x < winX2[1]) != winHFlip[1])
+        else if ((dispCnt & BIT(14)) && (curWinV & 2) && (x >= winX1[1] && x < winX2[1]) != winHFlip[1])
             enabled = winIn >> 8; // Window 1
         else if ((dispCnt & BIT(15)) && (framebuffer[line * 256 + x] & BIT(24)))
             enabled = winOut >> 8; // Object window

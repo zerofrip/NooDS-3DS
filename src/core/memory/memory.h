@@ -41,6 +41,11 @@ public:
     uint8_t *readMap9B[0x100000] = {};
     uint8_t *readMap7[0x100000] = {};
     uint8_t *writeMap9A[0x100000] = {};
+    // Design 26: while the 2D worker lags, the ARM9 write maps have no VRAM entries (every VRAM write takes writeFallback, which waits
+    // for the worker); the entries are kept here and put back at the end of the visible lines
+    bool vramGuard = false;
+    uint8_t *vramSaveA[4096] = {}, *vramSaveB[4096] = {};
+    void guardVram(bool on);
     uint8_t *writeMap9B[0x100000] = {};
     uint8_t *writeMap7[0x100000] = {};
 

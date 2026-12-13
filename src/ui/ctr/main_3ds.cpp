@@ -81,6 +81,7 @@ static int g_view = 0;
 static int g_loadState = 0;
 static char g_statePath[320] = "/noods/states/unknown.state";   // FS:USER path of the running game's state
 static int g_stateAt = 0;   // options.txt stateat=N: save the state as ZL does at displayed frame N (automated tests)
+static int g_lag2D = 0;     // options.txt lag2d=N: with thread2d=1 the 2D worker may draw N lines behind (design 26; 0: line by line)
 static int g_skip2D = 1;    // options.txt skip2d=0: draw every engine B scanline (Settings::skipStatic2D)
 static int g_spec3D = 1;    // options.txt spec3d=0: no speculative 3D submission (design 12c)
 static int g_spec3DBackoff = 1;   // options.txt spec3dbackoff=0: no pause after two cancels (verification runs)
@@ -116,6 +117,7 @@ static void readOptions() {
         else if (sscanf(line, "jittest=%d", &v) == 1) g_jitTest = v;
         else if (sscanf(line, "renderer3d=%d", &v) == 1) g_renderer3d = v;
         else if (sscanf(line, "thread2d=%d", &v) == 1) g_thread2D = v;
+        else if (sscanf(line, "lag2d=%d", &v) == 1) g_lag2D = v < 0 ? 0 : (v > 191 ? 191 : v);
         else if (sscanf(line, "vsync=%d", &v) == 1) g_vsync = v;
         else if (sscanf(line, "merge=%d", &v) == 1) g_gpuMerge = v;
         else if (sscanf(line, "drawskip=%d", &v) == 1) g_drawSkip = v;
@@ -345,6 +347,8 @@ int main() {
     Settings::threaded3D = 0;
     Settings::emulateAudio = 0;
     Settings::skipStatic2D = g_skip2D;
+    Settings::lag2D = g_lag2D;
+    if (g_lag2D && g_thread2D == 1) logf("2D worker lag: up to %d lines\n", g_lag2D);
     Settings::spec3D = g_spec3D;
     Settings::spec3DBackoff = g_spec3DBackoff;
     Settings::highRes3D = 0;
