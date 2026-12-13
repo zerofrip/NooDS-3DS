@@ -173,3 +173,35 @@ off; * = in no training set; percentages against the kept profile):
   profile is committed.
 - The training runs needed the 10 s netloader wait after Y (a 6 s wait failed to start the app in three runs in a row) and up to
   three 3dslink attempts (the attempts of the other runs were not logged).
+
+## Regeneration attempt of 2026-12-13 (profile kept)
+
+After design 24 (low-resolution edge marking, `pica3d.cpp`) and design 25 (2D window mask, sprite tile rows, `gpu_2d.cpp`), a
+`PGO=use` build of `3ds-port` (c9ed45e) printed 47 `does not match its profile data` warnings: `main()`, `readOptions()`, ten
+`pica3d.cpp` functions (among them `renderFrame`, `texture`, `decode`) and the hot 2D functions `drawScanline`, `drawObjects`,
+`drawText`, `drawAffine`, `drawExtended` and `drawLarge`. A new six-scene profile was trained: the four scenes above plus
+Dragon Quest IX state v2 and Solatorobo state v3, which stress the 3D path and the 2D worker. Three builds of the same tree were
+measured in one session (New 3DS, loops per second, mean of two rounds, profiling off; * = in no training set; percentages
+against the kept profile):
+
+| Scene | kept profile | six scenes, new | kept + new `main_3ds`, `pica3d` and `gpu_2d` only |
+|---|---|---|---|
+| Super Mario 64 DS gameplay | 21.38 | 21.12 (-1.2 %) | 21.29 (-0.4 %) |
+| Super Mario 64 DS level transition | 19.75 | 19.30 (-2.3 %) | 19.73 (-0.1 %) |
+| New Super Mario Bros. | 34.16 | 34.47 (+0.9 %) | 34.52 (+1.1 %) |
+| Pokemon Black 2 scene | 16.94 | 16.81 (-0.7 %) | 16.86 (-0.4 %) |
+| Pokemon Black 2, another scene* | 15.27 | 15.22 (-0.3 %) | 14.87 (-2.6 %) |
+| Super Mario 64 DS gameplay, jit=2* | 18.71 | 18.66 (-0.3 %) | 18.57 (-0.7 %) |
+| Dragon Quest IX state v0* | 17.69 | 17.49 (-1.1 %) | 17.45 (-1.4 %) |
+| Dragon Quest IX state v2 | 10.36 | 10.28 (-0.8 %) | 10.23 (-1.3 %) |
+| Solatorobo state v4* | 7.96 | 7.97 (+0.1 %) | 7.85 (-1.5 %) |
+| Solatorobo state v3 | 10.04 | 10.16 (+1.2 %) | 10.11 (+0.7 %) |
+
+- The two rounds of one build agree within 0.7 % except the transition scene of the kept profile (19.87 and 19.62, 1.3 %).
+  Neither new profile is faster overall: the full six-scene profile is slower in seven of ten scenes (four of them by more than
+  the 0.7 % spread), the partial one in eight (four beyond it). The kept profile stays, a third time.
+- The stale profile of the 2D functions does not cost speed: the kept build, which ignores it, is the fastest in the 2D-heavy
+  scenes too (Solatorobo v4, Pokemon Black 2). INFERENCE: GCC falls back to its static heuristics for a function whose profile
+  does not match, and these heuristics suit the rewritten 2D loops as well as a fresh profile does.
+- Both new builds printed no `coverage-mismatch` warning. Behaviour checks were not run, as neither profile is committed.
+- Solatorobo state v4 replaced v1 in the measurement set (v1 and v2 are excluded test states, the ARM7 is dead in them).
