@@ -674,7 +674,7 @@ void Gpu::scanline355() {
         // Start the 2D thread if enabled
         if (Settings::threaded2D && frames == 0 && !thread) {
             running.store(true);
-            bool lag = Settings::lag2D > 0 && Settings::threaded2D == 1;
+            bool lag = Settings::lag2D > 0 && Settings::threaded2D == 1 && !core->memory.tcmInVram();   // design 26
             lagReset();
             thread = startWorker(this, lag ? &Gpu::drawLagged : &Gpu::drawThreaded);
             lagMode = lag && thread;

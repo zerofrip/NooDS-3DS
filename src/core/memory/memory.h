@@ -46,6 +46,7 @@ public:
     bool vramGuard = false;
     uint8_t *vramSaveA[4096] = {}, *vramSaveB[4096] = {};
     void guardVram(bool on);
+    bool tcmInVram();
     uint8_t *writeMap9B[0x100000] = {};
     uint8_t *writeMap7[0x100000] = {};
 

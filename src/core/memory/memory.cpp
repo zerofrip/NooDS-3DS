@@ -314,6 +314,12 @@ void Memory::mapPage9(uint64_t address, bool tcm) {
     if (jitProtCount && write) jitMaskWrite(write);
 }
 
+bool Memory::tcmInVram() {
+    // Design 26: whether a TCM covers part of the VRAM range (its write map entries point to the TCM, which the guard must not take)
+    uint64_t dtcmLo = core->cp15.dtcmAddr, dtcmHi = dtcmLo + core->cp15.dtcmSize;
+    return core->cp15.itcmSize > 0x6000000 || (core->cp15.dtcmSize && dtcmLo < 0x7000000 && dtcmHi > 0x6000000);
+}
+
 void Memory::guardVram(bool on) {
     // Design 26: take the VRAM entries out of the ARM9 write maps, or put them back
     uint32_t base = 0x6000000 >> 12;
@@ -334,6 +340,8 @@ void Memory::guardVram(bool on) {
 void Memory::updateMap9(uint32_t start, uint32_t end, bool tcm) {
     PROF_COUNT(P_MAP9);
     // Design 26: a remap of the VRAM range while it is guarded starts from the real entries and is guarded again afterwards
+    // A TCM moved into the range ends the lag mode (the lagging worker draws its lines and stops)
+    if (vramGuard && tcm && start < 0x7000000 && end > 0x6000000 && tcmInVram()) core->gpu.stopWorkers();
     struct Reguard { Memory *m; bool g; ~Reguard() { if (g) m->guardVram(true); } } reguard { this, vramGuard && start < 0x7000000 && end > 0x6000000 };
     if (reguard.g) guardVram(false);
     if (Jit::mutation != 7) Jit::unlink(0);   // M2 L5 / M1e E4: an ARM9 linked target's page pointer may change (mutation 7: not)
@@ -1633,7 +1641,7 @@ template <typename T> void Memory::ioWrite9(uint32_t address, T value) {
     // Design 26: a write to a register of the 2D engines waits for the lagging 2D worker (DISPSTAT and VCOUNT excepted)
     if (core->gpu.lagMode) {
         uint32_t o = address & 0xFFFFFF;
-        if ((o < 0x70 && (o & ~3) != 4) || (o >= 0x1000 && o < 0x1070) || (o >= 0x240 && o < 0x24A) || (o >= 0x304 && o < 0x308))
+        if ((o < 0x70 && (o & ~3) != 4) || (o >= 0x1000 && o < 0x1080) || (o >= 0x240 && o < 0x24A) || (o >= 0x304 && o < 0x308))
             core->gpu.sync2D();
     }
     if (Settings::skipStatic2D && !core->gbaMode) noteIoB(address, sizeof(T), value);
