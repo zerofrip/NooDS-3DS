@@ -38,6 +38,7 @@ struct Pica3DStats {
     uint32_t shadowD1 = 0, shadowD2 = 0, shadowD3 = 0, shadowD5 = 0, shadowD6 = 0;   // per second, shadow deviations D1-D6 (design 14)
     uint32_t fogFrames = 0, fogDF1 = 0, fogDF2 = 0, fogDF3 = 0, fogDF4a = 0, fogDF4b = 0, fogDF5 = 0, fogDF7 = 0;   // design 16; DF2: max of 128
     uint32_t edgeFrames = 0, edgeDE1 = 0, edgeDE2 = 0, edgeDE2b = 0, edgeDE3 = 0, edgeDE4 = 0, edgeDE9 = 0, edgeDE10 = 0, edgeDE11 = 0;   // design 17
+    uint32_t edgeLow = 0;   // design 24: frames whose edge marking ran at 256 x 192 (edgelo=1)
     uint32_t edgeArea = 0, edgeScreen = 0;   // design 17.3: sum of the depth-writing area in percent of the image, frames with the screen-space E1c
     double gpuDrawMs = 0;   // the GPU's own time for the submitted 3D queue (C3D_GetDrawingTime: queue run to queue finish)
     uint32_t gpuDrawFrames = 0;   // frames gpuDrawMs was measured for (rendered at scanline 215; a committed speculation is not measurable)
@@ -62,6 +63,7 @@ namespace Pica3D {
     int probe(FILE *log);
     uint32_t imageCrc(uint32_t id);                   // CRC-32 of the 512 x 384 part of the high-resolution image `id` (console traces, 12c V4)
     extern int debug;
+    extern int edgeLow;                               // options.txt edgelo=1 (read by init): edge marking at 256 x 192 (design 24, default 1)
     const char *texScaleLine(double ticksPerMs, double frames);   // the per-second texscale log line ("" when off)
     extern int texScale;                              // options.txt texscale=1 (read by init): xBRZ 2x copies of the textures (default 0: off)
     extern int texScaleBudgetUs;                      // options.txt texscalems=N: scaling time per 3D frame (default 3 ms)
