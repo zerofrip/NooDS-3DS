@@ -43,6 +43,7 @@
 Pica3DStats Pica3D::stats;
 int Pica3D::debug = 0;
 int Pica3D::texScale = 0;
+int Pica3D::edgeLow = 0;
 int Pica3D::texScaleBudgetUs = 3000;
 volatile int Pica3D::stage = 0;
 
@@ -82,19 +83,20 @@ namespace {
     // screen-space E1c. Design 21: four full-screen quads (one per direction), break-even set at 0.6 images of area (the console
     // calibration on DQ9 v0, v1, v5 extrapolates to about 0.3; 17.3's eight quads: 2.4)
     constexpr float GEO_E1C_COST = 4.0f, SCREEN_E1C_COST = 2.4f * 512.0f * 384.0f;
-    // Edge quads 0-3 (per direction, unit 1 at q = p + d), 4 (the row-383 strip of +y, q outside) over the pixel box x0-x1, y0-y1
-    void fillEdgeQuads(EVtx *dst, float x0, float x1, float y0, float y1) {
+    // Edge quads 0-3 (per direction, unit 1 at q = p + d), 4 (the last-row strip of +y, q outside) over the pixel box x0-x1, y0-y1
+    // of a w x h image in the first h rows of a ts x ts texture (512 x 384 in 512 x 512; design 24: 256 x 192 in 256 x 256)
+    void fillEdgeQuads(EVtx *dst, float x0, float x1, float y0, float y1, float w = 512, float h = 384, float ts = 512) {
         for (int k = 0; k < 5; k++) {
             static const int ed[4][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } };   // as edgeDirs
             int dx = ed[k < 4 ? k : 3][0], dy = ed[k < 4 ? k : 3][1];
-            float yTop = (k == 4) ? std::max(y0, 383.0f) : y0, yBot = (k == 3) ? std::min(y1, 383.0f) : y1;
+            float yTop = (k == 4) ? std::max(y0, h - 1) : y0, yBot = (k == 3) ? std::min(y1, h - 1) : y1;
             if (yBot < yTop) yBot = yTop;   // empty
             const float xs[4] = { x0, x0, x1, x1 }, ys[4] = { yTop, yBot, yTop, yBot };
             for (int j = 0; j < 4; j++) {
                 EVtx &v = dst[k * 4 + j];
-                v.x = xs[j] / 256.0f - 1.0f; v.y = 1.0f - ys[j] / 192.0f; v.z = -0.5f;
-                v.u0 = xs[j] / 512.0f; v.v0 = 1.0f - ys[j] / 512.0f;
-                v.u1 = v.u0 + dx / 512.0f; v.v1 = (k == 4) ? 1.5f : v.v0 - dy / 512.0f;
+                v.x = xs[j] / (w / 2) - 1.0f; v.y = 1.0f - ys[j] / (h / 2); v.z = -0.5f;
+                v.u0 = xs[j] / ts; v.v0 = 1.0f - ys[j] / ts;
+                v.u1 = v.u0 + dx / ts; v.v1 = (k == 4) ? 1.5f : v.v0 - dy / ts;
             }
         }
     }
@@ -135,6 +137,29 @@ namespace {
         }
         fillEdgeQuads(edgeQuads, 0, 512, 0, 384);
         GSPGPU_FlushDataCache(edgeQuads, 20 * sizeof(EVtx));
+        return true;
+    }
+    // Design 24 (options.txt edgelo=1): edge marking at the DS resolution. lrt: a 256 x 192 target the main pass is drawn into a
+    // second time (depth, stencil and colour at 256 x 192); edgeTexL, edgeBackL, edgeQuadsL: T2, B and the edge quads for it; markTexL:
+    // the colour E2 writes (alpha 0 = no mark), drawn over the 512 x 384 image with nearest sampling (each mark covers 2 x 2 pixels)
+    C3D_RenderTarget *lrt = nullptr;
+    C3D_Tex edgeTexL, edgeBackL, markTexL;
+    EVtx *edgeQuadsL = nullptr;
+    bool lowReady = false, lowTried = false, backLReady = false, backLTried = false;
+    const int LW = 256, LH = 192;
+    bool lowInit() {
+        lrt = C3D_RenderTargetCreate(LW, LH, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+        if (!lrt) return false;
+        if (!C3D_TexInitVRAM(&edgeTexL, 256, 256, GPU_RGBA8)) { C3D_RenderTargetDelete(lrt); return false; }
+        C3D_TexSetFilter(&edgeTexL, GPU_NEAREST, GPU_NEAREST);
+        C3D_TexSetWrap(&edgeTexL, GPU_CLAMP_TO_BORDER, GPU_CLAMP_TO_BORDER);
+        if (!C3D_TexInitVRAM(&markTexL, 256, 256, GPU_RGBA8)) { C3D_TexDelete(&edgeTexL); C3D_RenderTargetDelete(lrt); return false; }
+        C3D_TexSetFilter(&markTexL, GPU_NEAREST, GPU_NEAREST);
+        C3D_TexSetWrap(&markTexL, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        edgeQuadsL = (EVtx *)linearAlloc(20 * sizeof(EVtx));
+        if (!edgeQuadsL) { C3D_TexDelete(&markTexL); C3D_TexDelete(&edgeTexL); C3D_RenderTargetDelete(lrt); return false; }
+        fillEdgeQuads(edgeQuadsL, 0, LW, 0, LH, LW, LH, 256);
+        GSPGPU_FlushDataCache(edgeQuadsL, 20 * sizeof(EVtx));
         return true;
     }
     bool ready = false;
@@ -937,6 +962,10 @@ namespace {
         uint32_t cd = (f.clearDepth == 0x7FFF) ? 0xFFFFFF : ((uint32_t)f.clearDepth << 9);
         uint32_t code = (ca == 0) ? 0 : (ca < 31) ? 2 + ((cc >> 24) & 0x3F) : 1;
         C3D_RenderTargetClear(tg, C3D_CLEAR_ALL, clr, cd | (code << 24));
+        // Design 24: the low-resolution target gets the same clear (a memory fill: it runs before this frame's command list)
+        if (edgePass && edgeGroups && Pica3D::edgeLow && !lowTried) { lowTried = true; lowReady = lowInit(); }
+        bool lo = edgePass && edgeGroups && Pica3D::edgeLow && lowReady;
+        if (lo) C3D_RenderTargetClear(lrt, C3D_CLEAR_ALL, clr, cd | (code << 24));
         C3D_FrameDrawOn(tg);
         C3D_SetViewport(0, 0, RTW, RTH);
 
@@ -987,6 +1016,8 @@ namespace {
             st.drawCalls++;
         };
 
+        // The main pass (design 24 draws it a second time into the low-resolution target)
+        auto mainPass = [&]() {
         for (int b = 0; b < nb; b++) {
             const Batch &bt = batches[b];
             if (!bt.count) continue;
@@ -1078,6 +1109,8 @@ namespace {
                 st.drawCalls += 2;
             }
         }
+        };
+        mainPass();
         if (edgePass && edgeGroups) {
             // Edge-marking post-pass (design 17, revision 4). Stencil: bits 3-5 the owner's edge colour group, bit 7 the edge flag E; in EE
             // bits 0, 1, 2, 6 the per-direction "not covered" bits U_d; in E1 bit 0 the mark M and bits 6, 1, 2, 6 the per-direction kill bits. Debug bits (mutation checks of
@@ -1086,6 +1119,19 @@ namespace {
             // 4194304 diagnostic: T2 drawn over the image; 17.2 (T15, T16): 8388608 plain edge colour with anti-aliasing, 134217728 B always opaque;
             // 17.3 (T11-T16): 16777216 geometry E1c, 536870912 the exact two-quad screen-space E1c (design 21), 1073741824 always screen-space E1c
             Pica3D::stage = 132;
+            // Design 24: the context the edge passes run on. Low resolution: the main pass again on lrt, then everything below on lrt
+            C3D_RenderTarget *ert = lo ? lrt : rt;
+            const int EW = lo ? LW : RTW, EH = lo ? LH : RTH, ETS = lo ? 256 : 512;
+            C3D_Tex &eTex = lo ? edgeTexL : edgeTex, &eBack = lo ? edgeBackL : edgeBack;
+            EVtx *eQuads = lo ? edgeQuadsL : edgeQuads;
+            bool &bTried = lo ? backLTried : backTried, &bReady = lo ? backLReady : backReady;
+            if (lo) {
+                Pica3D::stage = 131;
+                C3D_FrameDrawOn(lrt);
+                C3D_SetViewport(0, 0, LW, LH);
+                mainPass();
+                st.edgeLow++;
+            }
             uint32_t cid = (f.clearColor >> 24) & 0x3F;
             auto idColour = [](uint32_t id) { uint32_t g = (id & 0x3F) * 4; return 0xFF000000u | (g << 16) | (g << 8) | g; };
             auto blendReplace = []() { C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO); };
@@ -1147,9 +1193,9 @@ namespace {
                 AttrInfo_AddLoader(ai, 2, GPU_FLOAT, 2);
                 C3D_BufInfo *bi = C3D_GetBufInfo();
                 BufInfo_Init(bi);
-                BufInfo_Add(bi, edgeQuads, sizeof(EVtx), 3, 0x210);
-                C3D_TexBind(0, &edgeTex);
-                C3D_TexBind(1, &edgeTex);
+                BufInfo_Add(bi, eQuads, sizeof(EVtx), 3, 0x210);
+                C3D_TexBind(0, &eTex);
+                C3D_TexBind(1, &eTex);
                 C3D_DepthMap(true, -1.0f, 0.0f);
             };
             // Full-screen rectangle that only changes the stencil (colour kept, depth ALWAYS without write)
@@ -1166,10 +1212,10 @@ namespace {
                 st.drawCalls++;
             };
             // E0: the ID image T2 on a frame buffer sharing the main depth/stencil buffer; the stencil gets the owner's ID
-            C3D_FrameBuf t2 = rt->frameBuf;
-            C3D_FrameBufColor(&t2, edgeTex.data, GPU_RB_RGBA8);
+            C3D_FrameBuf t2 = ert->frameBuf;
+            C3D_FrameBufColor(&t2, eTex.data, GPU_RB_RGBA8);
             C3D_SetFrameBuf(&t2);
-            C3D_SetViewport(0, 0, RTW, RTH);
+            C3D_SetViewport(0, 0, EW, EH);
             // C3D_GetTexEnv marks a stage for upload: every change goes through it (a kept pointer changes nothing on the GPU)
             setTexEnv(false, 0, false);
             C3D_TexEnv *e3 = C3D_GetTexEnv(3);
@@ -1202,7 +1248,7 @@ namespace {
                 st.drawCalls++;
             }
             C3D_TexEnvInit(C3D_GetTexEnv(3));
-            C3D_FrameDrawOn(rt);   // flushes T2 (citro3d, after draws) and returns to the main target
+            C3D_FrameDrawOn(ert);   // flushes T2 (citro3d, after draws) and returns to the main target
             // EE: the edge flag E (bit 7) where some neighbour is not covered by the geometry (no texture, no alpha test) of an owner
             // batch with the pixel's ID. Per direction d the owner batches, translated by -d, clear U_d (bit 0x01, 0x02, 0x04, 0x40) where
             // their ID equals T2 at the fragment's own pixel (the ID test in the combiner, as E1d's, against the batch's constant 4 * id);
@@ -1235,7 +1281,7 @@ namespace {
                     r[4] = std::min(r[4], d); r[5] = std::max(r[5], d);
                 }
                 // Two samples of 512 x 384 in NDC (the EE / E1 translation plus rounding)
-                r[0] -= 4.0f / 512; r[2] += 4.0f / 512; r[1] -= 4.0f / 384; r[3] += 4.0f / 384;
+                r[0] -= 4.0f / EW; r[2] += 4.0f / EW; r[1] -= 4.0f / EH; r[3] += 4.0f / EH;
             }
             const float clearZ = vbuf[rectFirst + 6].z;   // the clear-plane rectangle's stored depth
             if (nOwn > 1024) for (int b = 0; b < nb; b++) cross[b] = true;   // bounded pair test: many batches take EE everywhere
@@ -1254,10 +1300,10 @@ namespace {
             auto eeNeeded = [&](int b) { const Batch &bt = batches[b]; return bt.holes || bt.equal || cross[b] || ((unsigned)Pica3D::debug & 0x80000000u); };
             if (!(Pica3D::debug & 67108864)) {
                 static const int uncoveredBit[4] = { 0x01, 0x02, 0x04, 0x40 };
-                edgeTexProj = edgeTex;
-                edgeTexProj.param = (edgeTex.param & ~GPU_TEXTURE_MODE(7)) | GPU_TEXTURE_MODE(GPU_TEX_PROJECTION);
+                edgeTexProj = eTex;
+                edgeTexProj.param = (eTex.param & ~GPU_TEXTURE_MODE(7)) | GPU_TEXTURE_MODE(GPU_TEX_PROJECTION);
                 for (int dir = 0; dir < 4; dir++) {
-                    float tx = -2.0f * shiftPx * edgeDirs[dir][0] / RTW, ty = 2.0f * shiftPx * edgeDirs[dir][1] / RTH;
+                    float tx = -2.0f * shiftPx * edgeDirs[dir][0] / EW, ty = 2.0f * shiftPx * edgeDirs[dir][1] / EH;
                     C3D_BindProgram(&eeProgram);
                     C3D_Mtx m;   // the clip-fix matrix translated as in bindMain (the same outpos as the other translated draws)
                     for (int r = 0; r < 4; r++) {
@@ -1325,26 +1371,26 @@ namespace {
             // direction. The clear plane needs no draw: a clear-plane pixel has the clear ID, like its clear neighbours, and its polygon
             // neighbours kill it in E1c
             static const int killBit[4] = { 0x40, 0x02, 0x04, 0x40 };
-            edgeTex.border = (Pica3D::debug & 33554432) ? 0xFF000000u : idColour(cid);
+            eTex.border = (Pica3D::debug & 33554432) ? 0xFF000000u : idColour(cid);
             // Design 17.2: with anti-aliasing (bit 4; debug 8388608 keeps the plain edge colour) E1 draws on the frame buffer of B, whose
             // colour only E1d writes: at the pixel where M is set first, the 3D image at that direction's neighbour q (rtTex on unit 2)
             bool aa = (f.disp3DCnt & BIT(4)) && !(Pica3D::debug & 8388608);
-            if (aa && !backTried) {
-                backTried = true;
-                backReady = C3D_TexInitVRAM(&edgeBack, 512, 512, GPU_RGBA8);
-                if (backReady) { C3D_TexSetFilter(&edgeBack, GPU_NEAREST, GPU_NEAREST); C3D_TexSetWrap(&edgeBack, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE); }
+            if (aa && !bTried) {
+                bTried = true;
+                bReady = C3D_TexInitVRAM(&eBack, ETS, ETS, GPU_RGBA8);
+                if (bReady) { C3D_TexSetFilter(&eBack, GPU_NEAREST, GPU_NEAREST); C3D_TexSetWrap(&eBack, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE); }
             }
-            if (aa && !backReady) { aa = false; st.edgeDE2b++; }
+            if (aa && !bReady) { aa = false; st.edgeDE2b++; }
             if (aa) {
-                rtTex = edgeTex;   // the 512 x 512 RGBA8 parameters (nearest, clamp to border); the data is the main colour buffer
-                rtTex.data = rt->frameBuf.colorBuf;
+                rtTex = eTex;   // the 512 x 512 RGBA8 parameters (nearest, clamp to border); the data is the main colour buffer
+                rtTex.data = ert->frameBuf.colorBuf;
                 // Border (q outside the image): the clear colour with the clear alpha (ABGR, as the E2 constants)
                 uint32_t cc = f.clearColor;
                 rtTex.border = (rgb5To8((cc >> 16) & 0x1F) << 24) | (rgb5To8((cc >> 10) & 0x1F) << 16) | (rgb5To8((cc >> 5) & 0x1F) << 8) | rgb5To8(cc & 0x1F);
-                C3D_FrameBuf bfb = rt->frameBuf;
-                C3D_FrameBufColor(&bfb, edgeBack.data, GPU_RB_RGBA8);
+                C3D_FrameBuf bfb = ert->frameBuf;
+                C3D_FrameBufColor(&bfb, eBack.data, GPU_RB_RGBA8);
                 C3D_SetFrameBuf(&bfb);
-                C3D_SetViewport(0, 0, RTW, RTH);
+                C3D_SetViewport(0, 0, EW, EH);
             }
             for (int dir = 0; dir < 4; dir++) {
                 int dx = edgeDirs[dir][0], dy = edgeDirs[dir][1], kb = killBit[dir];
@@ -1357,8 +1403,8 @@ namespace {
                     // hi16(q) < hi16(p); quad B: hi16 equal and lo(q) <= lo(p))
                     bool exact = (Pica3D::debug & 536870912) != 0;
                     bindQuad();
-                    depthTex = edgeTex;
-                    depthTex.data = rt->frameBuf.depthBuf;
+                    depthTex = eTex;
+                    depthTex.data = ert->frameBuf.depthBuf;
                     depthTex.border = 0xFFFFFFFFu;   // q outside the image: the farthest depth, no kill
                     C3D_TexBind(0, &depthTex);
                     C3D_TexBind(1, &depthTex);
@@ -1469,7 +1515,7 @@ namespace {
                 }
                 else if (!(Pica3D::debug & 32768)) {
                     // Geometry E1c: the depth-writing batches translated by -d, depth LEQUAL
-                    bindMain(-2.0f * shiftPx * dx / RTW, 2.0f * shiftPx * dy / RTH);
+                    bindMain(-2.0f * shiftPx * dx / EW, 2.0f * shiftPx * dy / EH);
                     C3D_StencilTest(true, GPU_ALWAYS, kb, 0xFF, kb);
                     C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
                     for (int b = 0; b < nb; b++) {
@@ -1549,11 +1595,29 @@ namespace {
                 // citro3d cannot unbind units 1 and 2 (C3D_TexBind reads tex->param: NULL faulted at 0xC on the console), so unit 2 is
                 // parked on the 32 x 8 toon table (no combiner stage reads TEXTURE2 outside E1d; its fetches stay in the texture cache)
                 C3D_TexBind(2, &toonTex);
-                C3D_FrameDrawOn(rt);   // flushes B and returns to the main target (as after E0)
+                C3D_FrameDrawOn(ert);   // flushes B and returns to the main target (as after E0)
             }
             // E2: the edge colour of the owner's group where M is set; with anti-aliasing (17.2) blended with B as NooDS blends a marked
             // pixel (edge alpha 0x20) with its back layer: (32 edge + 31 back) / 63, here edge * 130 / 255 + B * 125 / 255, alpha 255;
             // where the back alpha was 0 (B.a 0x80) the plain edge colour with alpha 130 / 255 (NooDS: only the edge alpha 0x20)
+            if (lo) {
+                // Design 24: E2 writes the mark image (the colour buffer of a frame buffer sharing lrt's depth/stencil), cleared to 0 first
+                C3D_FrameBuf mfb = lrt->frameBuf;
+                C3D_FrameBufColor(&mfb, markTexL.data, GPU_RB_RGBA8);
+                C3D_SetFrameBuf(&mfb);
+                C3D_SetViewport(0, 0, LW, LH);
+                setTexEnv(false, 0, false);
+                C3D_TexEnv *z0 = C3D_GetTexEnv(0);
+                C3D_TexEnvSrc(z0, C3D_Both, GPU_CONSTANT, GPU_CONSTANT, GPU_CONSTANT);
+                C3D_TexEnvFunc(z0, C3D_Both, GPU_REPLACE);
+                C3D_TexEnvColor(z0, 0);
+                C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_COLOR);
+                C3D_AlphaTest(false, GPU_ALWAYS, 0);
+                C3D_StencilTest(false, GPU_ALWAYS, 0, 0, 0);
+                blendReplace();
+                C3D_DrawArrays(GPU_TRIANGLES, rectFirst, 6);
+                st.drawCalls++;
+            }
             bool oneColour = (Pica3D::debug & 262144) != 0;
             if (!oneColour) {
                 oneColour = true;
@@ -1565,7 +1629,7 @@ namespace {
                 uint32_t col = 0xFF000000u | (rgb5To8((c >> 10) & 0x1F) << 16) | (rgb5To8((c >> 5) & 0x1F) << 8) | rgb5To8(c & 0x1F);
                 if (aa) {
                     bindQuad();
-                    C3D_TexBind(0, &edgeBack);
+                    C3D_TexBind(0, &eBack);
                     // s = sat(16 (B.a - 0x90)): 0 where alpha(q) was 0 (B.a 0x80), 1 elsewhere (B.a at least 0xC0); debug 134217728
                     // s = 1 (B taken as opaque, the first 17.2 build); w = s * 125/255; RGB = B w + edge (1 - w), alpha = w + 130/255
                     // (NooDS sets only the edge alpha 0x20 where the back alpha is 0, and blends opaque alphas to opaque)
@@ -1621,6 +1685,38 @@ namespace {
                 C3D_StencilTest(false, GPU_ALWAYS, 0, 0, 0);
                 blendReplace();
                 C3D_DrawArrays(GPU_TRIANGLE_STRIP, 0, 4);
+                bindMain(0, 0);
+            }
+            if (lo) {
+                // Design 24: the marks over the 512 x 384 image: the full-image quad 0 of the high-resolution edge quads samples the
+                // 256 x 256 mark image at (x / 2, y / 2) (nearest); alpha 0 (no mark) fails the alpha test; RGBA replaced as E2 does
+                Pica3D::stage = 134;
+                C3D_FrameDrawOn(rt);
+                C3D_SetViewport(0, 0, RTW, RTH);
+                C3D_BindProgram(&edgeProgram);
+                C3D_Mtx m;
+                for (int r = 0; r < 4; r++) { m.r[r].x = clipFix[r * 4 + 0]; m.r[r].y = clipFix[r * 4 + 1]; m.r[r].z = clipFix[r * 4 + 2]; m.r[r].w = clipFix[r * 4 + 3]; }
+                C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, locEdgeProj, &m);
+                C3D_AttrInfo *ai = C3D_GetAttrInfo();
+                AttrInfo_Init(ai);
+                AttrInfo_AddLoader(ai, 0, GPU_FLOAT, 3);
+                AttrInfo_AddLoader(ai, 1, GPU_FLOAT, 2);
+                AttrInfo_AddLoader(ai, 2, GPU_FLOAT, 2);
+                C3D_BufInfo *bi = C3D_GetBufInfo();
+                BufInfo_Init(bi);
+                BufInfo_Add(bi, edgeQuads, sizeof(EVtx), 3, 0x210);
+                C3D_TexBind(0, &markTexL);
+                for (int k = 0; k < 6; k++) C3D_TexEnvInit(C3D_GetTexEnv(k));
+                C3D_TexEnv *c0 = C3D_GetTexEnv(0);
+                C3D_TexEnvSrc(c0, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(c0, C3D_Both, GPU_REPLACE);
+                C3D_DepthMap(true, -1.0f, 0.0f);
+                C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_COLOR);
+                C3D_AlphaTest(true, GPU_GREATER, 0);
+                C3D_StencilTest(false, GPU_ALWAYS, 0, 0, 0);
+                blendReplace();
+                C3D_DrawArrays(GPU_TRIANGLE_STRIP, 0, 4);
+                st.drawCalls++;
                 bindMain(0, 0);
             }
         }
@@ -1737,7 +1833,7 @@ namespace {
         a.fogFrames += d.fogFrames; a.fogDF1 += d.fogDF1; a.fogDF2 = std::max(a.fogDF2, d.fogDF2); a.fogDF3 += d.fogDF3;
         a.fogDF4a += d.fogDF4a; a.fogDF4b += d.fogDF4b; a.fogDF5 += d.fogDF5; a.fogDF7 += d.fogDF7;
         a.edgeFrames += d.edgeFrames; a.edgeDE1 += d.edgeDE1; a.edgeDE2 += d.edgeDE2; a.edgeDE2b += d.edgeDE2b; a.edgeDE3 += d.edgeDE3; a.edgeDE4 += d.edgeDE4;
-        a.edgeDE9 += d.edgeDE9; a.edgeDE10 += d.edgeDE10; a.edgeDE11 += d.edgeDE11; a.edgeArea += d.edgeArea; a.edgeScreen += d.edgeScreen;
+        a.edgeDE9 += d.edgeDE9; a.edgeDE10 += d.edgeDE10; a.edgeDE11 += d.edgeDE11; a.edgeArea += d.edgeArea; a.edgeScreen += d.edgeScreen; a.edgeLow += d.edgeLow;
         a.gpuDrawMs += d.gpuDrawMs; a.gpuDrawFrames += d.gpuDrawFrames;
         a.buildTicks += d.buildTicks; a.gpuTicks += d.gpuTicks; a.convTicks += d.convTicks; a.waitTicks += d.waitTicks;
     }
@@ -1823,6 +1919,7 @@ bool Pica3D::init() {
         int v;
         while (fgets(line, sizeof line, of)) {
             if (sscanf(line, "texscale=%d", &v) == 1) texScale = v;
+            else if (sscanf(line, "edgelo=%d", &v) == 1) edgeLow = v;   // design 24: edge marking at 256 x 192
             else if (sscanf(line, "texscalems=%d", &v) == 1) texScaleBudgetUs = (v < 0 ? 0 : v > 1000 ? 1000 : v) * 1000;
         }
         fclose(of);

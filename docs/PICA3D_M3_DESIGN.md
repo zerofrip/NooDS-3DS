@@ -2124,3 +2124,47 @@ Console results (`keep/aa`, builds: base = 3ds-port 4ce18bb, d7 = this code):
   (-0.3 %); SM64DS state 21.38, 21.39 / 21.28, 21.29 (-0.5 %, no draw skipped there; INFERENCE: `main` no longer matches the PGO
   profile of `PGO_3DS.md`, the build warns of a coverage mismatch for it).
 - Skipped draws over the 40 s runs: DQ9 v0 272, DQ9 v2 178, Solatorobo v1/v3 and SM64DS 0.
+
+## 24. Edge marking at the DS resolution (2026-12-13, `edgelo=1`, default off)
+
+Problem (console, measurement build `scratch/gpuprof`, `spec3d=0` so that `C3D_GetDrawingTime` is measured): the GPU's own time per
+3D frame is 60.6 ms in DQ9 v2, 39.8 ms in Solatorobo v3, 7.3 ms in SM64DS. Edge marking (design 17) is about 38 ms of DQ9's frame
+and 31 ms of Solatorobo's (debug 524288 off: 10.4 + 12.5 fog / 9.2 ms); fog about 12.5 ms in DQ9. Cut-off builds per stage (ms,
+DQ9 / Solatorobo): E0 6.5 / 5.2, EE 16.5 / 11.0 (the owner geometry four times, no depth test, area about 4.6 / 2.9 images), E1
+13.3 / 13.0 (about ten full-image quads), E2 1.4 / 1.4. Batching is not the cause: DQ9 has 45 batches per frame (split by texture
+190 of 225 per second); the edge passes turn them into about 330 draws. With edge marking off, loops/s rise by 21 % (DQ9 v2) and
+7 % (Solatorobo v3), so the GPU bounds these scenes.
+- Restricting the passes to a smaller area cannot help: the owner box is 100 % of the image and the owner triangle edges cross
+  86-90 % of the 16 x 16 tiles.
+- A scissor of a quarter of the image saves only 9 ms (DQ9 60.6 -> 51.6); a viewport of a quarter of the image (a quarter of the
+  fragments) saves 21 ms (60.6 -> 39.5; Solatorobo 39.8 -> 24.2). INFERENCE: the PICA discards scissored fragments late; about
+  13-15 ms of the edge passes do not depend on the area.
+
+Design: with `edgelo=1` (options.txt, read by `Pica3D::init`) a frame with edge marking draws the main pass a second time into a
+256 x 192 target `lrt` (colour and D24S8, cleared with the main target's values by the frame-start memory fill), and the whole
+edge pass (E0, EE, E1 with E1c, the anti-aliasing B, E2) runs on `lrt` with its own T2 (`edgeTexL`), B (`edgeBackL`) and edge
+quads (`edgeQuadsL`, 256 x 192 in a 256 x 256 texture: the same 3 / 4 height ratio, so the EE shader is unchanged). E2 writes into
+a mark image (`markTexL`, cleared to 0 first; E2's alpha is 255 or at least 130 / 255, so alpha 0 means no mark); one full-image
+quad then samples it with nearest filtering over the 512 x 384 image (alpha test > 0, RGBA replaced as E2 does). A mark therefore
+covers the 2 x 2 samples of its DS pixel: the outline is one DS pixel wide, as on the DS, and follows the DS pixel grid rather than
+the 512 x 384 polygon boundary. With `edgelo=0` the code takes the old path (the edge block uses the target, size, T2, B and quads
+of the context, the high-resolution ones). The texture coordinates of the second main pass keep their 512 x 384 half-sample
+offset (INFERENCE: a quarter of a DS sample, below the alpha-test effects measured here). The VRAM is allocated at the first
+frame that needs it; a failure leaves the option off for the run. Log: "low resolution N" at the end of the per-second edge line.
+
+Console results (builds in `keep/el`: base = 3ds-port 682787b, el1 = this code):
+- `edgelo=0` against base: frame traces (`trace=1`) DQ9 v2 206 lines, Solatorobo v3 198, Solatorobo v4 171, 0 differing; the
+  gx3dtests T11-T14 dumps (frames 690, 750, 810, 870) byte-identical.
+- `edgelo=1`, gx3dtests against the PC references (`markmatch.py`): every reference mark exact or one sample away except 24 of 1380
+  in frames 810 / 870; backend marks one sample away 1293-3344 (the second sample of each 2 x 2 mark), unmatched 164-375; differing
+  pixels 1.4-1.9 %, all but 19 within one sample of a reference boundary.
+- `edgelo=1` in the game states (frames 100 and 140 after the state load, 512 x 384 dumps, marks = pixels differing from the dump
+  with edge marking off): DQ9 v2 961 -> 1900 marked pixels, Solatorobo v3 about 2040 -> 4030, v4 about 2530 -> 5050; no change
+  outside the marks; marks farther than two samples from an `edgelo=0` mark: DQ9 0, Solatorobo v3 0, v4 76 and 94 (1.8 %);
+  `edgelo=0` marks farther than two samples from an `edgelo=1` mark: 0-2.
+- GPU ms per frame (`spec3d=0`): DQ9 v2 60.6 -> 38.3, Solatorobo v3 39.9 -> 23.0.
+- Loops/s, default options, task timing off (two rounds, `edgelo=0` / `edgelo=1`): DQ9 v2 8.36, 8.10 / 9.70, 9.49 (+17 %);
+  Solatorobo v3 7.94, 8.22 / 8.51, 8.50 (+5 %); Solatorobo v4 6.35, 6.54 / 6.96, 7.34 (+11 %). Edge marking off (one round): 10.58,
+  8.30, 8.02. The rounds took 3D dumps at frames 100 and 140 (before the averaged seconds 20-38).
+
+Default: off until the owner has compared the look (thicker, DS-grid outlines) on the console.
