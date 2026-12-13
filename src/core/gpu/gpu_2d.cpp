@@ -1162,13 +1162,17 @@ template <bool gbaMode> void Gpu2D::drawObjects(int line, bool window) {
 
             // Design 25 (DS, the pages of the line mapped): one map lookup per tile row (8 bytes, aligned, inside one 4 KB page); a
             // row of index 0 or wholly off screen draws nothing; the other pixels in the order and with the tests of the loop below
-            if (!gbaMode && core->memory.readMap9A[tileBase >> 12] && core->memory.readMap9A[(tileBase + (width / 8 - 1) * 64) >> 12]) {
+            // The two page pointers are read once: the emulation thread can change the ARM9 map while the 2D worker draws
+            const uint32_t lastRow = tileBase + (width / 8 - 1) * 64;
+            const uint8_t *page0 = gbaMode ? nullptr : core->memory.readMap9A[tileBase >> 12];
+            const uint8_t *page1 = gbaMode ? nullptr : core->memory.readMap9A[lastRow >> 12];
+            if (page0 && page1) {
                 const bool hflip = object[1] & BIT(12);
                 for (int t = 0; t < width / 8; t++) {
                     int left = hflip ? (x + width - t * 8 - 8) : (x + t * 8);   // leftmost screen x of the tile row
                     if (left + 8 <= 0 || left >= 256) continue;
                     uint32_t a = tileBase + t * 64;
-                    const uint8_t *row = core->memory.readMap9A[a >> 12] + (a & 0xFFF);
+                    const uint8_t *row = (((a >> 12) == (tileBase >> 12)) ? page0 : page1) + (a & 0xFFF);
                     uint64_t any = 0; memcpy(&any, row, 8);
                     if (!any) continue;
                     for (int k = 0; k < 8; k++) {
@@ -1223,13 +1227,17 @@ template <bool gbaMode> void Gpu2D::drawObjects(int line, bool window) {
 
             // Design 25 (DS, the pages of the line mapped): one map lookup per tile row (4 bytes, aligned, inside one 4 KB page); a
             // row of index 0 or wholly off screen draws nothing; the other pixels in the order and with the tests of the loop below
-            if (!gbaMode && core->memory.readMap9A[tileBase >> 12] && core->memory.readMap9A[(tileBase + (width / 8 - 1) * 32) >> 12]) {
+            // The two page pointers are read once: the emulation thread can change the ARM9 map while the 2D worker draws
+            const uint32_t lastRow = tileBase + (width / 8 - 1) * 32;
+            const uint8_t *page0 = gbaMode ? nullptr : core->memory.readMap9A[tileBase >> 12];
+            const uint8_t *page1 = gbaMode ? nullptr : core->memory.readMap9A[lastRow >> 12];
+            if (page0 && page1) {
                 const bool hflip = object[1] & BIT(12);
                 for (int t = 0; t < width / 8; t++) {
                     int left = hflip ? (x + width - t * 8 - 8) : (x + t * 8);   // leftmost screen x of the tile row
                     if (left + 8 <= 0 || left >= 256) continue;
                     uint32_t a = tileBase + t * 32;
-                    const uint8_t *row = core->memory.readMap9A[a >> 12] + (a & 0xFFF);
+                    const uint8_t *row = (((a >> 12) == (tileBase >> 12)) ? page0 : page1) + (a & 0xFFF);
                     uint64_t any = 0; memcpy(&any, row, 4);
                     if (!any) continue;
                     for (int k = 0; k < 8; k++) {

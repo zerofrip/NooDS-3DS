@@ -2188,6 +2188,8 @@ Changes (`Gpu2D`, DS lines only; the GBA path keeps the per-pixel tests):
 - Tiled sprites (not rotscale, 8-bit and 4-bit): when the ARM9 map has the pages of the line's tile rows, one lookup per tile row
   (8 or 4 bytes, aligned, inside one 4 KB page) replaces a `Memory::read` per pixel; a row of index 0 or wholly off screen draws
   nothing and is skipped; the other pixels keep the order and tests of the per-pixel loop, which stays for unmapped pages.
+  The two page pointers (first and last tile row; the rows of a line span at most two pages) are read once per sprite line and
+  never again after the test: the emulation thread can change the ARM9 map while the 2D worker draws (review 1).
 Rejected: one lookup per tile row inside the per-pixel loop (a tile check per pixel): slower on the PC (objects 0.199 -> 0.224 ms).
 
 Verification: PC frame traces (screen CRCs and CPU state per frame, RTC fixed, 600 frames) equal to 3ds-port for the standard set
