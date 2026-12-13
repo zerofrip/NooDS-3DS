@@ -86,6 +86,8 @@ private:
     uint32_t layers[2][256] = {};
     int8_t priorities[2][256] = {};
     int8_t blendBits[2][256] = {};
+    uint8_t winMask[256] = {};             // design 25: the window enable byte of each pixel of the line being drawn (DS lines)
+    const uint8_t *winMaskPtr = nullptr;   // winMask while it is valid for the line, else null (GBA lines: the per-pixel test)
 
     // Design 12m: per line a bit per object whose Y range (widened by 15 lines for vertical mosaic) contains the line, built from the
     // copy of the OAM in objOam (built on the first call, objValid, and again whenever the OAM differs from the copy); objSeen: an
