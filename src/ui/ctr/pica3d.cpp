@@ -150,14 +150,14 @@ namespace {
     bool lowInit() {
         lrt = C3D_RenderTargetCreate(LW, LH, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
         if (!lrt) return false;
-        if (!C3D_TexInitVRAM(&edgeTexL, 256, 256, GPU_RGBA8)) { C3D_RenderTargetDelete(lrt); return false; }
+        if (!C3D_TexInitVRAM(&edgeTexL, 256, 256, GPU_RGBA8)) { C3D_RenderTargetDelete(lrt); lrt = nullptr; return false; }
         C3D_TexSetFilter(&edgeTexL, GPU_NEAREST, GPU_NEAREST);
         C3D_TexSetWrap(&edgeTexL, GPU_CLAMP_TO_BORDER, GPU_CLAMP_TO_BORDER);
-        if (!C3D_TexInitVRAM(&markTexL, 256, 256, GPU_RGBA8)) { C3D_TexDelete(&edgeTexL); C3D_RenderTargetDelete(lrt); return false; }
+        if (!C3D_TexInitVRAM(&markTexL, 256, 256, GPU_RGBA8)) { C3D_TexDelete(&edgeTexL); C3D_RenderTargetDelete(lrt); lrt = nullptr; return false; }
         C3D_TexSetFilter(&markTexL, GPU_NEAREST, GPU_NEAREST);
         C3D_TexSetWrap(&markTexL, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
         edgeQuadsL = (EVtx *)linearAlloc(20 * sizeof(EVtx));
-        if (!edgeQuadsL) { C3D_TexDelete(&markTexL); C3D_TexDelete(&edgeTexL); C3D_RenderTargetDelete(lrt); return false; }
+        if (!edgeQuadsL) { C3D_TexDelete(&markTexL); C3D_TexDelete(&edgeTexL); C3D_RenderTargetDelete(lrt); lrt = nullptr; return false; }
         fillEdgeQuads(edgeQuadsL, 0, LW, 0, LH, LW, LH, 256);
         GSPGPU_FlushDataCache(edgeQuadsL, 20 * sizeof(EVtx));
         return true;
@@ -952,6 +952,8 @@ namespace {
         C3D_RenderTarget *tg = rt;
 
         Pica3D::stage = 120;
+        // Design 24: allocated outside the frame (C3D_RenderTargetDelete on a failure path panics inside one), as edgeInit
+        if (edgePass && edgeGroups && Pica3D::edgeLow && !lowTried) { lowTried = true; lowReady = lowInit(); }
         C3D_FrameBegin(0);
         // Clear: the DS clear colour and alpha (RGB5, alpha 5), depth, stencil. Stencil (design 14): bits 0-6 a state code, 0 stored
         // alpha 0, 1 alpha non-zero without a translucent ID, 2 + ID last written by a translucent polygon with that ID; bit 7 the shadow
@@ -963,7 +965,6 @@ namespace {
         uint32_t code = (ca == 0) ? 0 : (ca < 31) ? 2 + ((cc >> 24) & 0x3F) : 1;
         C3D_RenderTargetClear(tg, C3D_CLEAR_ALL, clr, cd | (code << 24));
         // Design 24: the low-resolution target gets the same clear (a memory fill: it runs before this frame's command list)
-        if (edgePass && edgeGroups && Pica3D::edgeLow && !lowTried) { lowTried = true; lowReady = lowInit(); }
         bool lo = edgePass && edgeGroups && Pica3D::edgeLow && lowReady;
         if (lo) C3D_RenderTargetClear(lrt, C3D_CLEAR_ALL, clr, cd | (code << 24));
         C3D_FrameDrawOn(tg);
@@ -1130,6 +1131,7 @@ namespace {
                 C3D_FrameDrawOn(lrt);
                 C3D_SetViewport(0, 0, LW, LH);
                 mainPass();
+                Pica3D::stage = 132;   // the watchdog's last step: the edge passes, not the last main-pass batch
                 st.edgeLow++;
             }
             uint32_t cid = (f.clearColor >> 24) & 0x3F;
