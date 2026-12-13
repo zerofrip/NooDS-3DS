@@ -43,7 +43,7 @@
 Pica3DStats Pica3D::stats;
 int Pica3D::debug = 0;
 int Pica3D::texScale = 0;
-int Pica3D::edgeLow = 0;
+int Pica3D::edgeLow = 1;   // design 24, default on since 2026-12-13 (owner); edgelo=0: the 512 x 384 edge marking
 int Pica3D::texScaleBudgetUs = 3000;
 volatile int Pica3D::stage = 0;
 
@@ -1921,7 +1921,7 @@ bool Pica3D::init() {
         int v;
         while (fgets(line, sizeof line, of)) {
             if (sscanf(line, "texscale=%d", &v) == 1) texScale = v;
-            else if (sscanf(line, "edgelo=%d", &v) == 1) edgeLow = v;   // design 24: edge marking at 256 x 192
+            else if (sscanf(line, "edgelo=%d", &v) == 1) edgeLow = v;   // design 24: edge marking at 256 x 192 (default 1)
             else if (sscanf(line, "texscalems=%d", &v) == 1) texScaleBudgetUs = (v < 0 ? 0 : v > 1000 ? 1000 : v) * 1000;
         }
         fclose(of);

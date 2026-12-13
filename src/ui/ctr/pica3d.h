@@ -63,7 +63,7 @@ namespace Pica3D {
     int probe(FILE *log);
     uint32_t imageCrc(uint32_t id);                   // CRC-32 of the 512 x 384 part of the high-resolution image `id` (console traces, 12c V4)
     extern int debug;
-    extern int edgeLow;                               // options.txt edgelo=1 (read by init): edge marking at 256 x 192 (design 24, default 0)
+    extern int edgeLow;                               // options.txt edgelo=1 (read by init): edge marking at 256 x 192 (design 24, default 1)
     const char *texScaleLine(double ticksPerMs, double frames);   // the per-second texscale log line ("" when off)
     extern int texScale;                              // options.txt texscale=1 (read by init): xBRZ 2x copies of the textures (default 0: off)
     extern int texScaleBudgetUs;                      // options.txt texscalems=N: scaling time per 3D frame (default 3 ms)

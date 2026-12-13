@@ -2125,7 +2125,7 @@ Console results (`keep/aa`, builds: base = 3ds-port 4ce18bb, d7 = this code):
   profile of `PGO_3DS.md`, the build warns of a coverage mismatch for it).
 - Skipped draws over the 40 s runs: DQ9 v0 272, DQ9 v2 178, Solatorobo v1/v3 and SM64DS 0.
 
-## 24. Edge marking at the DS resolution (2026-12-13, `edgelo=1`, default off)
+## 24. Edge marking at the DS resolution (2026-12-13, `edgelo=1`, default on)
 
 Problem (console, measurement build `scratch/gpuprof`, `spec3d=0` so that `C3D_GetDrawingTime` is measured): the GPU's own time per
 3D frame is 60.6 ms in DQ9 v2, 39.8 ms in Solatorobo v3, 7.3 ms in SM64DS. Edge marking (design 17) is about 38 ms of DQ9's frame
@@ -2167,4 +2167,5 @@ Console results (builds in `keep/el`: base = 3ds-port 682787b, el1 = this code):
   Solatorobo v3 7.94, 8.22 / 8.51, 8.50 (+5 %); Solatorobo v4 6.35, 6.54 / 6.96, 7.34 (+11 %). Edge marking off (one round): 10.58,
   8.30, 8.02. The rounds took 3D dumps at frames 100 and 140 (before the averaged seconds 20-38).
 
-Default: off until the owner has compared the look (thicker, DS-grid outlines) on the console.
+Default: on (owner approval of 2026-12-13); `edgelo=0` in options.txt restores the 512 x 384 edge marking. The measurements
+above were taken with the option set explicitly, so they hold for the new default.
