@@ -2169,3 +2169,35 @@ Console results (builds in `keep/el`: base = 3ds-port 682787b, el1 = this code):
 
 Default: on (owner approval of 2026-12-13); `edgelo=0` in options.txt restores the 512 x 384 edge marking. The measurements
 above were taken with the option set explicitly, so they hold for the new default.
+
+## 25. 2D scanline work: window mask, BLDY 0, sprite tile rows (2026-12-13)
+
+Measured first (console, `prof=1`, 3ds-port 4b48cad): the 2D thread needs per frame 24.7 ms in Solatorobo v3 (objects 8.4, backgrounds
+5.2, blend and output 10.1; engine B is drawn on every line there, 0 lines skipped) and the emulation waits 11.2 ms per frame for it;
+SM64DS 3.8 ms (wait 2.9), DQ9 v2 9.1 ms (wait 5.3). Solatorobo's lines (PC counters, removed again): engine A with windows on every
+line, BG mode 5 with text BGs only, blend mode 2 (brightness up); engine B without windows, blend mode 2, 1152 lines of 8-bit and
+330 of 4-bit tiled sprites per frame (about 52,000 sprite pixels); no rotscale, bitmap or extended BGs.
+
+Changes (`Gpu2D`, DS lines only; the GBA path keeps the per-pixel tests):
+- Window mask: with windows enabled, the window enable byte of every pixel is built once per line (`winMask`, `winMaskPtr`) after
+  the OBJ-window sprite pass, the only writer of the OBJ window bit 24 of the framebuffer line before the final copy; the BG pixel,
+  sprite pixel and blend tests read it instead of evaluating windows 0, 1, the OBJ window and the outside per pixel. The objects
+  are therefore drawn as before, the OBJ-window pass first, then the mask, then the other sprites.
+- BLDY 0: a brightness mode (2 or 3) with BLDY 0 changes no pixel (both cases are no-ops), so the blend loop takes mode 0's tests;
+  forced alpha blending (3D pixels, semi-transparent sprites) is the same in every mode.
+- Tiled sprites (not rotscale, 8-bit and 4-bit): when the ARM9 map has the pages of the line's tile rows, one lookup per tile row
+  (8 or 4 bytes, aligned, inside one 4 KB page) replaces a `Memory::read` per pixel; a row of index 0 or wholly off screen draws
+  nothing and is skipped; the other pixels keep the order and tests of the per-pixel loop, which stays for unmapped pages.
+  The two page pointers (first and last tile row; the rows of a line span at most two pages) are read once per sprite line and
+  never again after the test: the emulation thread can change the ARM9 map while the 2D worker draws (review 1).
+Rejected: one lookup per tile row inside the per-pixel loop (a tile check per pixel): slower on the PC (objects 0.199 -> 0.224 ms).
+
+Verification: PC frame traces (screen CRCs and CPU state per frame, RTC fixed, 600 frames) equal to 3ds-port for the standard set
+(`traces.sh`: six ROMs, the SM64DS, B2 and NSMB states, objtests, skiptests, spectests) and, with `SKIP2D=1` as on the console,
+Solatorobo v3/v4, DQ9 v0/v2, SM64DS, NSMB and B2 states (19 sets). PC 2D time per frame (`PROF2D`, 300 frames): Solatorobo v3
+0.558 -> 0.441 ms (blend 0.204 -> 0.108, backgrounds 0.115 -> 0.098), DQ9 v2 0.297 -> 0.287, SM64DS 0.130 -> 0.121.
+Console (one round, `cur` = 3ds-port 4b48cad, `f1` = this code): 2D per frame Solatorobo v3 24.7 -> 13.6 ms (objects 6.3,
+backgrounds 3.8, blend 3.6), wait 11.2 -> 1.9; v4 25.0 -> 13.4, wait 10.2 -> 2.8; DQ9 v2 9.1 -> 8.5, wait 5.3 -> 4.9; SM64DS
+unchanged (wait 2.9: the per-line synchronisation, not the amount of 2D work). Loops/s, default options: Solatorobo v3 9.31 -> 9.71
+(+4 %), v4 7.64 -> 7.93 (+4 %), DQ9 v2 10.34 -> 10.32, SM64DS 21.23 -> 21.36. INFERENCE: with the wait mostly gone, Solatorobo is
+now bound by the emulation thread and the GPU.

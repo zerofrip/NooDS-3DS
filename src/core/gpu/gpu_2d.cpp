@@ -114,6 +114,7 @@ void Gpu2D::updateWindows(int line) {
 
 void Gpu2D::drawGbaScanline(int line) {
     drawVersion++;   // design 12o
+    winMaskPtr = nullptr;   // design 25: the window mask is built only for DS lines
     // Clear layers with the backdrop (first palette index)
     uint32_t backdrop = U8TO16(palette, 0) & ~BIT(15);
     for (int i = 0; i < 240; i++) layers[0][i] = backdrop;
@@ -261,10 +262,27 @@ void Gpu2D::drawScanline(int line) {
 
     // Draw the objects, object window first if enabled
     uint64_t pt0 = Prof::now();
-    if (dispCnt & BIT(12)) {
-        if (dispCnt & BIT(15)) drawObjects<0>(line, true);
-        drawObjects<0>(line, false);
+    winMaskPtr = nullptr;
+    if ((dispCnt & BIT(12)) && (dispCnt & BIT(15))) drawObjects<0>(line, true);
+    // Design 25: with windows enabled, the enable byte of every pixel, built once per line after the OBJ window pass (the only
+    // writer of the OBJ window bit 24 of this framebuffer line before the final copy), the same per-pixel test as before
+    if (dispCnt & 0xE000) {
+        const uint32_t *fb = &framebuffer[line * 256];
+        for (int i = 0; i < 256; i++) {
+            uint8_t enabled;
+            if ((dispCnt & BIT(13)) && winVFlag[0] && (i >= winX1[0] && i < winX2[0]) != winHFlip[0])
+                enabled = winIn >> 0; // Window 0
+            else if ((dispCnt & BIT(14)) && winVFlag[1] && (i >= winX1[1] && i < winX2[1]) != winHFlip[1])
+                enabled = winIn >> 8; // Window 1
+            else if ((dispCnt & BIT(15)) && (fb[i] & BIT(24)))
+                enabled = winOut >> 8; // Object window
+            else
+                enabled = winOut >> 0; // Outside of windows
+            winMask[i] = enabled;
+        }
+        winMaskPtr = winMask;
     }
+    if (dispCnt & BIT(12)) drawObjects<0>(line, false);
 
     uint64_t pt1 = Prof::now();
     Prof::ticks[P_2D_OBJ] += pt1 - pt0;
@@ -324,8 +342,11 @@ void Gpu2D::drawScanline(int line) {
     uint64_t pt2 = Prof::now();
     Prof::ticks[P_2D_BG] += pt2 - pt1;
     struct BlendTimer { uint64_t t; ~BlendTimer() { Prof::ticks[P_2D_BLEND] += Prof::now() - t; } } blendTimer = { pt2 };
-    // Blend the layers to form the final image
-    for (int mode = (bldCnt >> 6) & 0x3, i = 0; i < 256; i++) {
+    // Blend the layers to form the final image. Design 25: a brightness mode with BLDY 0 changes no pixel (both cases below are
+    // no-ops), so it takes mode 0's tests (alpha blending of 3D and semi-transparent pixels is forced in every mode)
+    int blendMode = (bldCnt >> 6) & 0x3;
+    if (blendMode >= 2 && !bldY) blendMode = 0;
+    for (int mode = blendMode, i = 0; i < 256; i++) {
         // Design 12m: an opaque 3D pixel (alpha 31) stays as it is unless a brightness mode applies
         if (mode < 2 && (layers[0][i] & 0x4FC0000) == 0x4FC0000) continue;
         // Check if blending can/should be performed
@@ -365,19 +386,8 @@ void Gpu2D::drawScanline(int line) {
             }
         }
 
-        // Skip blending if the pixel is in the bounds of a window that has it disabled
-        if (dispCnt & 0xE000) { // Windows enabled
-            uint8_t enabled;
-            if ((dispCnt & BIT(13)) && winVFlag[0] && (i >= winX1[0] && i < winX2[0]) != winHFlip[0])
-                enabled = winIn >> 0; // Window 0
-            else if ((dispCnt & BIT(14)) && winVFlag[1] && (i >= winX1[1] && i < winX2[1]) != winHFlip[1])
-                enabled = winIn >> 8; // Window 1
-            else if ((dispCnt & BIT(15)) && (framebuffer[line * 256 + i] & BIT(24)))
-                enabled = winOut >> 8; // Object window
-            else
-                enabled = winOut >> 0; // Outside of windows
-            if (!(enabled & BIT(5))) continue;
-        }
+        // Skip blending if the pixel is in the bounds of a window that has it disabled (design 25: the line's mask)
+        if ((dispCnt & 0xE000) && winMaskPtr && !(winMaskPtr[i] & BIT(5))) continue;
 
         // Apply blending, using 18-bit colors in DS mode
         switch (mode) {
@@ -476,7 +486,8 @@ FORCE_INLINE void Gpu2D::drawBgPixel(int bg, int line, int x, uint32_t pixel) {
     // Skip the pixel if it's in the bounds of a window that has its layer disabled
     if (dispCnt & 0xE000) { // Windows enabled
         uint8_t enabled;
-        if ((dispCnt & BIT(13)) && winVFlag[0] && (x >= winX1[0] && x < winX2[0]) != winHFlip[0])
+        if (winMaskPtr) enabled = winMaskPtr[x];   // design 25: the line's mask (DS lines)
+        else if ((dispCnt & BIT(13)) && winVFlag[0] && (x >= winX1[0] && x < winX2[0]) != winHFlip[0])
             enabled = winIn >> 0; // Window 0
         else if ((dispCnt & BIT(14)) && winVFlag[1] && (x >= winX1[1] && x < winX2[1]) != winHFlip[1])
             enabled = winIn >> 8; // Window 1
@@ -511,7 +522,8 @@ FORCE_INLINE void Gpu2D::drawObjPixel(int line, int x, uint32_t pixel, int8_t pr
     // Skip the pixel if it's in the bounds of a window that has objects disabled
     if (dispCnt & 0xE000) { // Windows enabled
         uint8_t enabled;
-        if ((dispCnt & BIT(13)) && winVFlag[0] && (x >= winX1[0] && x < winX2[0]) != winHFlip[0])
+        if (winMaskPtr) enabled = winMaskPtr[x];   // design 25: the line's mask (DS lines)
+        else if ((dispCnt & BIT(13)) && winVFlag[0] && (x >= winX1[0] && x < winX2[0]) != winHFlip[0])
             enabled = winIn >> 0; // Window 0
         else if ((dispCnt & BIT(14)) && winVFlag[1] && (x >= winX1[1] && x < winX2[1]) != winHFlip[1])
             enabled = winIn >> 8; // Window 1
@@ -1148,6 +1160,34 @@ template <bool gbaMode> void Gpu2D::drawObjects(int line, bool window) {
                 pal = &palette[0x200];
             }
 
+            // Design 25 (DS, the pages of the line mapped): one map lookup per tile row (8 bytes, aligned, inside one 4 KB page); a
+            // row of index 0 or wholly off screen draws nothing; the other pixels in the order and with the tests of the loop below
+            // The two page pointers are read once: the emulation thread can change the ARM9 map while the 2D worker draws
+            const uint32_t lastRow = tileBase + (width / 8 - 1) * 64;
+            const uint8_t *page0 = gbaMode ? nullptr : core->memory.readMap9A[tileBase >> 12];
+            const uint8_t *page1 = gbaMode ? nullptr : core->memory.readMap9A[lastRow >> 12];
+            if (page0 && page1) {
+                const bool hflip = object[1] & BIT(12);
+                for (int t = 0; t < width / 8; t++) {
+                    int left = hflip ? (x + width - t * 8 - 8) : (x + t * 8);   // leftmost screen x of the tile row
+                    if (left + 8 <= 0 || left >= 256) continue;
+                    uint32_t a = tileBase + t * 64;
+                    const uint8_t *row = (((a >> 12) == (tileBase >> 12)) ? page0 : page1) + (a & 0xFFF);
+                    uint64_t any = 0; memcpy(&any, row, 8);
+                    if (!any) continue;
+                    for (int k = 0; k < 8; k++) {
+                        int j = t * 8 + k;
+                        int offset = hflip ? (x + width - j - 1) : (x + j);
+                        if (offset < 0 || offset >= 256) continue;
+                        uint8_t index = row[k];
+                        if (!index) continue;
+                        if (type == 2) framebuffer[line * 256 + offset] |= BIT(24);   // object window
+                        else drawObjPixel(line, offset, ((type == 1) << 25) | BIT(15) | U8TO16(pal, index * 2), priority);
+                    }
+                }
+                continue;
+            }
+
             // Draw a line of the object
             for (int j = 0; j < width; j++) {
                 // Determine the horizontal pixel offset based on whether or not the sprite is horizontally flipped
@@ -1184,6 +1224,34 @@ template <bool gbaMode> void Gpu2D::drawObjects(int line, bool window) {
             // Get the palette of the object
             // In 4-bit mode, the object can select from multiple 16-color palettes
             uint8_t *pal = &palette[0x200 + ((object[2] & 0xF000) >> 12) * 32];
+
+            // Design 25 (DS, the pages of the line mapped): one map lookup per tile row (4 bytes, aligned, inside one 4 KB page); a
+            // row of index 0 or wholly off screen draws nothing; the other pixels in the order and with the tests of the loop below
+            // The two page pointers are read once: the emulation thread can change the ARM9 map while the 2D worker draws
+            const uint32_t lastRow = tileBase + (width / 8 - 1) * 32;
+            const uint8_t *page0 = gbaMode ? nullptr : core->memory.readMap9A[tileBase >> 12];
+            const uint8_t *page1 = gbaMode ? nullptr : core->memory.readMap9A[lastRow >> 12];
+            if (page0 && page1) {
+                const bool hflip = object[1] & BIT(12);
+                for (int t = 0; t < width / 8; t++) {
+                    int left = hflip ? (x + width - t * 8 - 8) : (x + t * 8);   // leftmost screen x of the tile row
+                    if (left + 8 <= 0 || left >= 256) continue;
+                    uint32_t a = tileBase + t * 32;
+                    const uint8_t *row = (((a >> 12) == (tileBase >> 12)) ? page0 : page1) + (a & 0xFFF);
+                    uint64_t any = 0; memcpy(&any, row, 4);
+                    if (!any) continue;
+                    for (int k = 0; k < 8; k++) {
+                        int j = t * 8 + k;
+                        int offset = hflip ? (x + width - j - 1) : (x + j);
+                        if (offset < 0 || offset >= 256) continue;
+                        uint8_t index = (row[k / 2] >> ((k & 1) * 4)) & 0xF;
+                        if (!index) continue;
+                        if (type == 2) framebuffer[line * 256 + offset] |= BIT(24);   // object window
+                        else drawObjPixel(line, offset, ((type == 1) << 25) | BIT(15) | U8TO16(pal, index * 2), priority);
+                    }
+                }
+                continue;
+            }
 
             // Draw a line of the object
             for (int j = 0; j < width; j++) {
