@@ -430,6 +430,21 @@ void Gpu3D::processVertices() {
     memcpy(viewport, viewportNext, sizeof(viewport));
 }
 
+// Design 27: C's truncating int64 division n / d for d != 0, through the VFP's double division (the ARM11 has no integer divide; a
+// 64-bit division is a libgcc call). nd and dd are n and d as doubles, exact (|n|, |d| < 2^53). The double quotient is within one
+// of the true quotient; one correction step against the integer remainder makes the result exact. Quotients of 2^30 or more take the
+// integer division.
+static inline int64_t divTrunc(int64_t n, int64_t d, double nd, double dd) {
+    double qd = nd / dd;
+    if (!(qd > -1073741824.0 && qd < 1073741824.0)) return n / d;
+    int64_t q = (int32_t)qd;   // truncation toward zero
+    int64_t r = n - q * d;
+    bool same = (n < 0) == (d < 0);   // the true quotient is >= 0
+    if (r != 0 && (r < 0) != (n < 0)) q += same ? -1 : 1;                       // one past the true quotient
+    else if ((r < 0 ? -r : r) >= (d < 0 ? -d : d)) q += same ? 1 : -1;           // one short of it
+    return q;
+}
+
 void Gpu3D::transformVertices(Vertex *vertices, int first, int end) {
     // Scale the viewport based on the high-res 3D setting
     bool resShift = Settings::highRes3D;
@@ -444,11 +459,25 @@ void Gpu3D::transformVertices(Vertex *vertices, int first, int end) {
     // X coordinates are 9-bit and Y coordinates are 8-bit; invalid viewports can cause wraparound
     // Z coordinates (and depth values in general) are 24-bit
     for (int i = first; i < end; i++) {
-        if (vertices[i].w != 0) {
-            vertices[i].x = (( (int64_t)vertices[i].x + vertices[i].w) * w / (vertices[i].w * 2) + x) & xMask;
-            vertices[i].y = ((-(int64_t)vertices[i].y + vertices[i].w) * h / (vertices[i].w * 2) + y) & yMask;
-            vertices[i].z = (((((int64_t)vertices[i].z << 14) / vertices[i].w) + 0x3FFF) << 9);
+        int32_t vw = vertices[i].w;
+        if (vw == 0) continue;
+        int32_t vx = vertices[i].x, vy = vertices[i].y, vz = vertices[i].z;
+        int32_t w2 = (int32_t)((uint32_t)vw * 2);   // the 32-bit product of the former expression (vertices[i].w * 2)
+        if (w2 == 0) {
+            // w = -2^31: the former run-time division by zero. The empty asm hides the zero from the
+            // compiler, so it emits the same library division call as before instead of a trap.
+            int32_t zd = w2;
+            asm("" : "+r"(zd));
+            vertices[i].x = (( (int64_t)vx + vw) * w / zd + x) & xMask;
+            vertices[i].y = ((-(int64_t)vy + vw) * h / zd + y) & yMask;
+            vertices[i].z = (((((int64_t)vz << 14) / vw) + 0x3FFF) << 9);
+            continue;
         }
+        // Design 27: the same truncating divisions through divTrunc (every double operand below is exact)
+        double dw2 = (double)w2;
+        vertices[i].x = (divTrunc(( (int64_t)vx + vw) * w, w2, ((double)vx + vw) * w, dw2) + x) & xMask;
+        vertices[i].y = (divTrunc((-(int64_t)vy + vw) * h, w2, ((double)vw - vy) * h, dw2) + y) & yMask;
+        vertices[i].z = ((divTrunc((int64_t)vz * 16384, vw, (double)vz * 16384.0, (double)vw) + 0x3FFF) << 9);
     }
 }
 
@@ -543,8 +572,14 @@ void Gpu3D::addVertex() {
         clipDirty = false;
     }
 
-    // Transform the vertex
-    verticesIn[vertexCountIn] = verticesIn[vertexCountIn] * clip;
+    // Transform the vertex (design 27: Vertex::operator* with w = 4096, whose products w * m are m * 4096; no temporary copy)
+    Vertex &v = verticesIn[vertexCountIn];
+    const int32_t *m = clip.data;
+    int64_t vx = v.x, vy = v.y, vz = v.z;
+    v.x = (vx * m[0] + vy * m[4] + vz * m[8] + (int64_t)m[12] * 4096) >> 12;
+    v.y = (vx * m[1] + vy * m[5] + vz * m[9] + (int64_t)m[13] * 4096) >> 12;
+    v.z = (vx * m[2] + vy * m[6] + vz * m[10] + (int64_t)m[14] * 4096) >> 12;
+    v.w = (vx * m[3] + vy * m[7] + vz * m[11] + (int64_t)m[15] * 4096) >> 12;
 
     // Move to the next vertex
     vertexCountIn++;
