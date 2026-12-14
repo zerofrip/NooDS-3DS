@@ -868,6 +868,27 @@ template <typename T> T Memory::readFallback(bool arm7, uint32_t address) {
     if (!arm7) { // ARM9
         switch (address & 0xFF000000) {
         case 0x4000000: // I/O registers
+            // Design 29: a word read from the divider/square root block (0x4000280-0x40002BF) skips the register switch; the
+            // values are those of the switch (DIVCNT and SQRTCNT are 16-bit, their upper halves read as 0); unknown words keep the
+            // switch path (warning, 0)
+            if (sizeof(T) == 4 && (address & 0xFFFFFFC0) == 0x4000280) {
+                DivSqrt &ds = core->divSqrt;
+                switch ((address >> 2) & 0xF) {
+                    case 0x0: return ds.readDivCnt();
+                    case 0x4: return ds.readDivNumerL();
+                    case 0x5: return ds.readDivNumerH();
+                    case 0x6: return ds.readDivDenomL();
+                    case 0x7: return ds.readDivDenomH();
+                    case 0x8: return ds.readDivResultL();
+                    case 0x9: return ds.readDivResultH();
+                    case 0xA: return ds.readDivRemResultL();
+                    case 0xB: return ds.readDivRemResultH();
+                    case 0xC: return ds.readSqrtCnt();
+                    case 0xD: return ds.readSqrtResult();
+                    case 0xE: return ds.readSqrtParamL();
+                    case 0xF: return ds.readSqrtParamH();
+                }
+            }
             return ioRead9<T>(address);
 
         case 0x5000000: // Palettes
@@ -986,6 +1007,21 @@ template <typename T> void Memory::writeFallback(bool arm7, uint32_t address, T 
             if (sizeof(T) == 4 && (address & 0xFFFFFFC0) == 0x4000400 && !core->gbaMode) {
                 core->gpu3D.writeGxFifo(0xFFFFFFFF, value);
                 return;
+            }
+            // Design 29: a word written to a writable divider/square root register goes straight to DivSqrt with the masks of the
+            // switch (the 16-bit DIVCNT and SQRTCNT get the low half); the block is neither a 2D nor an engine B register
+            if (sizeof(T) == 4 && (address & 0xFFFFFFC0) == 0x4000280 && !core->gbaMode) {
+                DivSqrt &ds = core->divSqrt;
+                switch ((address >> 2) & 0xF) {
+                    case 0x0: ds.writeDivCnt(0xFFFF, value); return;
+                    case 0x4: ds.writeDivNumerL(0xFFFFFFFF, value); return;
+                    case 0x5: ds.writeDivNumerH(0xFFFFFFFF, value); return;
+                    case 0x6: ds.writeDivDenomL(0xFFFFFFFF, value); return;
+                    case 0x7: ds.writeDivDenomH(0xFFFFFFFF, value); return;
+                    case 0xC: ds.writeSqrtCnt(0xFFFF, value); return;
+                    case 0xE: ds.writeSqrtParamL(0xFFFFFFFF, value); return;
+                    case 0xF: ds.writeSqrtParamH(0xFFFFFFFF, value); return;
+                }
             }
             ioWrite9<T>(address, value);
             return;
