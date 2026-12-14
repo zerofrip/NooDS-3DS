@@ -2253,3 +2253,32 @@ Console (loops/s, mean of two rounds, default options otherwise; `base` = 3ds-po
 - DQ9 and Solatorobo are bound by the GPU and the emulation thread (section 25), so the lag gains nothing there and the cost above
   remains. A lag of the whole frame was 6 % slower in NSMB until the emulation helped at line 192 instead of waiting for the join.
 - Default `lag2d=191` (up to the whole frame); `lag2d=0` restores the line-by-line handshake.
+
+## 27. GX vertex transform: exact division through VFP, in-place clip transform (2026-12-14)
+
+The emulation thread spends roughly 9 ms per frame on GX commands in DQ9 (measured with a
+temporary per-command timer build; the timer itself costs about 0.27 µs per read, so earlier
+estimates were too high). Two cheap parts of that cost are changed, without changing any timing:
+
+- `transformVertices`: the three 64-bit integer divisions per vertex (`x`, `y`, `z`) go through
+  `divTrunc`, which divides in double precision and then corrects the quotient by one with the
+  integer remainder, so the result is exactly C's truncating `int64_t` division. When the double
+  quotient is outside ±2^30 or `w*2` is 0, the old integer expression is used.
+- `addVertex`: the vertex is multiplied by the clip matrix in place, with `w = 4096` folded in as
+  `m[12..15] * 4096`, instead of building a temporary vertex through `operator*`.
+
+Verification:
+
+- `divTrunc` against `/` on 40,000,000 random and edge-case inputs: 0 differences.
+- PC traces of 19 scenes: equal to the previous build with `THREAD2D=0` and with `THREAD2D=1 LAG2D=191`.
+
+Console (fps, 2 rounds, 8980605 → this change):
+
+| Scene | before | after |
+|---|---|---|
+| SM64 | 22.07 / 22.14 | 22.37 / 22.36 (+1.2%) |
+| Transition | 20.37 / 20.33 | 20.55 / 20.77 (+1.5%) |
+| NSMB | 35.55 / 35.71 | 35.56 / 35.57 (±0) |
+| B2 | 18.20 / 18.12 | 18.21 / 18.22 (+0.3%) |
+| DQ9 v2 | 10.17 / 10.16 | 10.23 / 10.24 (+0.7%) |
+| Solatorobo v3 | 9.91 / 9.93 | 10.13 / 10.13 (+2.1%) |
