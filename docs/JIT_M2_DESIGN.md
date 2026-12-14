@@ -3,7 +3,7 @@
 Status: proposal. Labels as in `JIT_M1_DESIGN.md`: FACT = read in this tree or measured; INFERENCE = derived, not measured; CHOICE = a
 parameter picked here. Scope: make `jit=2` faster than `jit=0` on the console while keeping J(Q) = B(Q) (M1 section 3.2). Sections 3
 and 4 design and verify M2a-M2c, section 5 M1e (ARM7 translation); M2d (superblocks) and M2t (Thumb) are outlined in section 6;
-section 7 is the review log.
+section 7 is the review log; section 8 measures where `jit=2` loses time (2026-12-14).
 
 ## 1. Facts
 
@@ -337,3 +337,72 @@ review): L1, L2 and L5 describe the slots and the link entry as implemented
 (three-word slots at the block start, the link entry before the normal entry with its own budget-failure exit). Revision 3 (during
 M2c): V2 (b) moved into the V1 loop test (the ROM cannot switch WRAMCNT under the default ARM7) and the mutations
 of V4 numbered; revision 3 PASS (notes applied: the part budgets, the V1 cross-reference).
+
+## 8. Where `jit=2` loses time (measurements of 2026-12-14, before M2d)
+
+Status: measurement and assessment; no code change. Build fcdc0c1 (designs 26 and 27, `lag2d=191`), console, `speed.sh` seconds
+10-38. The measurement code is on `scratch/jitprof` (6a67736, not for merge).
+
+Speed (FACT, loops/s, one session):
+
+| scene | `jit=0` | `jit=1` | `jit=2` |
+|---|---|---|---|
+| SM64DS state | 22.29 | 21.40 | 18.06 |
+| SM64DS transition | 20.46 | 19.36 | 16.23 |
+| NSMB | 35.64 | 34.80 | 32.29 |
+| DQ9 v2 | 10.17 | 9.62 | 8.78 |
+
+Counters of `jit=2` per second, SM64DS state (FACT): block entries from the dispatcher 39,385, chained entries 105,538, translated
+units 1.50 M, dispatches to short blocks 60,651, negative-table hits 9,182, budget skips 9,753, slow exits 6,234, ARM9 instructions
+interpreted 517,666, compiles 142 (with no flush; 89 of 132 are recompiles of an address compiled before, at 55 us each, 7.6 ms).
+
+Time per phase (FACT, phase sampler: the emulation thread stores a phase number, a thread on core 2 reads it every 50 us; about
+19,000 samples per second; percent of wall time, `jit=2`, SM64DS state at 17.2 loops/s with the sampler):
+
+| phase | SM64DS state | DQ9 v2 |
+|---|---|---|
+| ARM9 interpreted instructions | 14 | 19 |
+| translated block code (chains included) | 6.5 | 10 |
+| dispatcher: `run` entry and negative probe | 2.5 | 3.5 |
+| dispatcher: `lookup` | 5.5 | 7.5 |
+| dispatcher: `execute` before and after the call, linking | 2.5 | 4.5 |
+| dispatcher: `runSlice` loop between dispatches | 5 | 6.3 |
+| translation | 0.8 | 1.0 |
+| ARM7 slice (interpreted) | 12.5 | 3.9 |
+| everything else (tasks, frontend, waits) | 50 | 44 |
+
+INFERENCE from these:
+- The translated code is fast: 1.5 M units in 6.5 % of the time. The dispatcher costs about 16 % (SM64DS) and 23 % (DQ9), which is
+  about the whole gap to `jit=1`. Per dispatch (about 106,000 per second in SM64DS) that is about 1.5 us, three times the 0.5 us the
+  `minCost` choice assumed.
+- Timing single dispatcher parts with `svcGetSystemTick` is not reliable: every read costs about 0.5 us and evidently disturbs the
+  caches (a part of three instructions measured 0.57 us). Only the phase sampler and loops/s are used for decisions.
+- The block table (32,768 entries of 40 bytes per CPU, 2.6 MB for both) does not fit the 2 MB L2 cache; a direct-mapped 1,024-entry
+  front cache of the table (experiment `jithot=1`) gave SM64DS +0.5 % and DQ9 +3.7 %, so the table walk is a part of the lookup cost,
+  not all of it.
+
+Parameter experiments (FACT, loops/s, `jit=2`, the measurement build):
+
+| variant | SM64DS state | DQ9 v2 |
+|---|---|---|
+| `minCost` 16 (default), Q = 256 | 17.59 | 8.57 |
+| `minCost` 1 (every block translated: interpreted ARM9 instructions 197 K instead of 519 K) | 17.82 | 8.83 |
+| `minCost` 4 | 18.02 | 8.94 |
+| `minCost` 8 | 17.80 | 8.80 |
+| `minCost` 9999 (loop tails only) | 17.28 | 8.23 |
+| Q = 1024 | 18.22 | 8.97 |
+| Q = 4096 | 18.20 | 9.00 |
+| `minCost` 4 and Q = 4096 | 19.07 | 9.37 |
+
+Assessment:
+- No parameter choice reaches `jit=0` (22.29 and 10.17 in the same session). Translating all blocks removes 60 % of the interpreted
+  ARM9 instructions and gains 1 %: the cost of entering, leaving and finding blocks eats the gain.
+- Upper bound (INFERENCE): in `jit=1` the ARM9 takes about 25-30 % of the wall time in SM64DS. A JIT that runs that work four times
+  faster with no dispatch cost would gain about 20-25 % over `jit=1`; with the present coverage (74 % of the ARM9 units) and a dispatch
+  cost of a few percent, about 10 %, i.e. roughly the level of `jit=0` plus 5-10 %.
+- M2d as outlined in section 6 (superblocks) reduces the chain transitions, which are already the cheap path (link entry), and does
+  not touch the dispatcher cost that dominates. A useful M2d has to remove dispatches instead: a dispatcher in generated code that
+  looks blocks up in a small cache without returning to C++, the slice loop moved out of the per-instruction path, and translation of
+  the short blocks only where they can be linked. That is a redesign of M2a/M2c with its own verification (jittest, the T-J traces),
+  estimated at several sessions, for an expected gain of about 5-10 % over `jit=0` in ARM9-heavy scenes and none where the ARM7, the
+  tasks or the frontend dominate (the "everything else" share is 44-50 %).
