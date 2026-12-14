@@ -2333,7 +2333,7 @@ register keep the switch path (unknown-write warning). The block is neither a 2D
 register (no `noteIoB`).
 
 A matching read path (word reads of the same block straight from `DivSqrt`) was measured and dropped: B2 +0.3 %, Solatorobo v3
--2.1 % in both rounds (10.23 / 10.22 -> 9.99 / 9.88), which barely reads the block; INFERENCE: code placement in `readFallback`.
+-2.3 % / -3.3 % (10.23 / 10.22 -> 9.99 / 9.88; with the write path as well -2.1 %), a scene that barely reads the block; INFERENCE: code placement in `readFallback`.
 
 Verification:
 
