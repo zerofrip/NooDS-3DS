@@ -463,9 +463,13 @@ void Gpu3D::transformVertices(Vertex *vertices, int first, int end) {
         if (vw == 0) continue;
         int32_t vx = vertices[i].x, vy = vertices[i].y, vz = vertices[i].z;
         int32_t w2 = (int32_t)((uint32_t)vw * 2);   // the 32-bit product of the former expression (vertices[i].w * 2)
-        if (w2 == 0) {   // w = -2^31: the former expression as it was
-            vertices[i].x = (( (int64_t)vx + vw) * w / w2 + x) & xMask;
-            vertices[i].y = ((-(int64_t)vy + vw) * h / w2 + y) & yMask;
+        if (w2 == 0) {
+            // w = -2^31: the former run-time division by zero. The empty asm hides the zero from the
+            // compiler, so it emits the same library division call as before instead of a trap.
+            int32_t zd = w2;
+            asm("" : "+r"(zd));
+            vertices[i].x = (( (int64_t)vx + vw) * w / zd + x) & xMask;
+            vertices[i].y = ((-(int64_t)vy + vw) * h / zd + y) & yMask;
             vertices[i].z = (((((int64_t)vz << 14) / vw) + 0x3FFF) << 9);
             continue;
         }

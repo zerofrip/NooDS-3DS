@@ -2263,13 +2263,18 @@ estimates were too high). Two cheap parts of that cost are changed, without chan
 - `transformVertices`: the three 64-bit integer divisions per vertex (`x`, `y`, `z`) go through
   `divTrunc`, which divides in double precision and then corrects the quotient by one with the
   integer remainder, so the result is exactly C's truncating `int64_t` division. When the double
-  quotient is outside ±2^30 or `w*2` is 0, the old integer expression is used.
+  quotient is outside ±2^30, the integer division is used. `w*2` is the 32-bit product, as before
+  (the 8980605 object sign-extends `w << 1`); it is 0 only for `w = -2^31`, where the former build
+  called `__aeabi_ldivmod` with a zero divisor at run time. That branch keeps the same call: an
+  empty `asm` hides the zero from the compiler, which would otherwise turn a division by a known
+  zero into a trap at -O3. The new object has no `udf` in `transformVertices`.
 - `addVertex`: the vertex is multiplied by the clip matrix in place, with `w = 4096` folded in as
   `m[12..15] * 4096`, instead of building a temporary vertex through `operator*`.
 
 Verification:
 
 - `divTrunc` against `/` on 40,000,000 random and edge-case inputs: 0 differences.
+- `w = -2^31` cannot be compared on PC (both builds divide by zero); covered by the disassembly above.
 - PC traces of 19 scenes: equal to the previous build with `THREAD2D=0` and with `THREAD2D=1 LAG2D=191`.
 
 Console (fps, 2 rounds, 8980605 → this change):
