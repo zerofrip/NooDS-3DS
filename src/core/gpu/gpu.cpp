@@ -552,7 +552,8 @@ void Gpu::scanline355() {
     // Move to the next scanline
     switch (++vCount) {
     case 192: // End of visible scanlines
-        // Stop the threads now that the frame has been drawn (a lagging worker draws its remaining lines first)
+        // Stop the threads now that the frame has been drawn (a lagging worker's remaining lines are drawn first, with this thread's help)
+        if (lagMode) waitLag(191);
         if (thread) {
             running.store(false);
             joinWorker(thread);

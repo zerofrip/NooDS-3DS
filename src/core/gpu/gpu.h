@@ -88,15 +88,6 @@ private:
     void *thread = nullptr;               // 2D worker: std::thread on the PC, a libctru thread on core 2 of a New 3DS
     void *threadB = nullptr;              // optional second worker for engine B (Settings::threaded2D == 2; core 1 on the 3DS)
     std::atomic<int> drawingB;            // engine B: 0 idle, 1 requested, 2 the worker draws, 3 the emulation thread took it over
-    // Design 26: the last visible line requested from the lagging worker (-1: none); per engine the next line to draw and whether a
-    // thread draws it (the worker, or the emulation thread while it waits): each engine's lines in order, the two engines in parallel
-    std::atomic<int> lagReq;
-    std::atomic<int> lagNext[2];
-    std::atomic<bool> lagBusy[2];
-    int lagDoneLine() { return std::min(lagNext[0].load(), lagNext[1].load()) - 1; }
-    bool lagStep(int engine);
-    void waitLag(int line);
-    void lagReset();
 
     int frames = 0;
     bool gbaBlock = true;
@@ -108,12 +99,6 @@ private:
 
 public:
     uint32_t lineCount = 0;   // scanlines since start (NDS), for the engine B skip (Settings::skipStatic2D); not saved
-    uint32_t lineStamp[192] = {};   // design 26: lineCount when each visible line was started (the engine B skip of a line drawn later)
-
-    // Design 26: the 2D worker draws up to Settings::lag2D lines behind; an input of the 2D engines is changed only after it caught up
-    bool lagMode = false;
-    void sync2D() { if (lagMode && lagDoneLine() < lagReq.load()) waitLag(lagReq.load()); }
-    void stopWorkers();
 
 private:
     uint32_t dispCapCnt = 0;
@@ -127,4 +112,23 @@ private:
     void drawThreaded();
     void drawThreadedB();
     void drawLagged();
+
+public:
+    uint32_t lineStamp[192] = {};   // design 26: lineCount when each visible line was started (the engine B skip of a line drawn later)
+
+    // Design 26: the 2D worker draws up to Settings::lag2D lines behind; an input of the 2D engines is changed only after it caught up
+    bool lagMode = false;
+    void sync2D() { if (lagMode && lagDoneLine() < lagReq.load()) waitLag(lagReq.load()); }
+    void stopWorkers();
+
+private:
+    // Design 26: the last visible line requested from the lagging worker (-1: none); per engine the next line to draw and whether a
+    // thread draws it (the worker, or the emulation thread while it waits): each engine's lines in order, the two engines in parallel
+    std::atomic<int> lagReq;
+    std::atomic<int> lagNext[2];
+    std::atomic<bool> lagBusy[2];
+    int lagDoneLine() { return std::min(lagNext[0].load(), lagNext[1].load()) - 1; }
+    bool lagStep(int engine);
+    void waitLag(int line);
+    void lagReset();
 };

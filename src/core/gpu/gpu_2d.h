@@ -102,8 +102,6 @@ private:
     int internalY[2] = {};
     bool winHFlip[2] = {};
     bool winVFlag[2] = {};
-    uint8_t winVLine[192] = {};   // design 26: winVFlag of each visible line (bit 0: window 0), set when the line is started
-    uint8_t curWinV = 0;          // winVLine of the line being drawn
 
     uint32_t dispCnt = 0;
     uint16_t bgCnt[4] = {};
@@ -138,4 +136,7 @@ private:
     void drawExtendedGba(int bg, int line);
     void drawLarge(int bg, int line);
     template <bool gbaMode> void drawObjects(int line, bool window);
+
+    uint8_t winVLine[192] = {};   // design 26: winVFlag of each visible line (bit 0: window 0), set when the line is started
+    uint8_t curWinV = 0;          // winVLine of the line being drawn
 };

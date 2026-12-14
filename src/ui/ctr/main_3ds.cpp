@@ -81,7 +81,7 @@ static int g_view = 0;
 static int g_loadState = 0;
 static char g_statePath[320] = "/noods/states/unknown.state";   // FS:USER path of the running game's state
 static int g_stateAt = 0;   // options.txt stateat=N: save the state as ZL does at displayed frame N (automated tests)
-static int g_lag2D = 0;     // options.txt lag2d=N: with thread2d=1 the 2D worker may draw N lines behind (design 26; 0: line by line)
+static int g_lag2D = 191;   // options.txt lag2d=N: with thread2d=1 the 2D worker may draw N lines behind (design 26, default 191: up to the whole frame; 0: line by line)
 static int g_skip2D = 1;    // options.txt skip2d=0: draw every engine B scanline (Settings::skipStatic2D)
 static int g_spec3D = 1;    // options.txt spec3d=0: no speculative 3D submission (design 12c)
 static int g_spec3DBackoff = 1;   // options.txt spec3dbackoff=0: no pause after two cancels (verification runs)
