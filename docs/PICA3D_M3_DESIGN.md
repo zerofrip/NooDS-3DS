@@ -2287,3 +2287,38 @@ Console (fps, 2 rounds, 8980605 → this change):
 | B2 | 18.20 / 18.12 | 18.21 / 18.22 (+0.3%) |
 | DQ9 v2 | 10.17 / 10.16 | 10.23 / 10.24 (+0.7%) |
 | Solatorobo v3 | 9.91 / 9.93 | 10.13 / 10.13 (+2.1%) |
+
+## 28. Lazy divider/square root, GXFIFO word writes (2026-12-15)
+
+A phase sampler (temporary build: a core-2 thread reads a phase byte set by the emulation thread
+every 50 µs, and the ARM9 PC while it runs instructions) showed two I/O hot loops with `jit=0`:
+B2 saves and restores the divider registers 0x4000280-0x40002BC (every write recomputed the
+64-bit division), and Solatorobo and DQ9 send GX commands with `ldm r0!,{r2}; str r2,[r1]` to the
+GXFIFO (each store went through the whole `ioWrite9` register switch).
+
+- `DivSqrt`: a write to DIVCNT, DIVNUMER, DIVDENOM, SQRTCNT or SQRTPARAM sets `divDirty` or
+  `sqrtDirty` instead of computing. The result is computed when DIVCNT (division-by-zero bit),
+  DIV_RESULT, DIVREM_RESULT or SQRT_RESULT is read, and before `saveState`; `loadState` clears the
+  flags (the saved results are already current). The results depend only on the current
+  registers, so every read sees the same value as before. No other code reads the result fields.
+- `writeFallback` (ARM9, I/O): a 32-bit write to 0x4000400-0x400043F calls
+  `writeGxFifo(0xFFFFFFFF, value)` directly, outside GBA mode. Every word in that window is
+  `writeGxFifo` with the full mask in the register switch, as in the DMA path of design 12q; it is
+  neither a 2D register (no design 26 sync) nor an engine B register (no `noteIoB`).
+
+Verification:
+
+- PC traces of 19 scenes: equal to the previous build with `THREAD2D=0` and with `THREAD2D=1 LAG2D=191`.
+- B2 state, save in the middle of a frame: the saved states are byte-identical; 300 frames after
+  the save and 300 frames after loading it: 0 differences.
+
+Console (fps, 2 rounds, b969367 → this change):
+
+| Scene | before | after |
+|---|---|---|
+| SM64 | 22.29 / 22.23 | 22.32 / 22.33 (+0.3%) |
+| Transition | 20.66 / 20.53 | 20.48 / 20.46 (−0.6%, noise range) |
+| NSMB | 35.63 / 35.63 | 35.97 / 35.96 (+0.9%) |
+| B2 | 18.15 / 18.19 | 18.36 / 18.40 (+1.2%) |
+| DQ9 v2 | 10.20 / 10.12 | 10.32 / 10.32 (+1.6%) |
+| Solatorobo v3 | 10.07 / 10.12 | 10.16 / 10.24 (+1.0%) |
