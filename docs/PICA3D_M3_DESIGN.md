@@ -2201,3 +2201,55 @@ backgrounds 3.8, blend 3.6), wait 11.2 -> 1.9; v4 25.0 -> 13.4, wait 10.2 -> 2.8
 unchanged (wait 2.9: the per-line synchronisation, not the amount of 2D work). Loops/s, default options: Solatorobo v3 9.31 -> 9.71
 (+4 %), v4 7.64 -> 7.93 (+4 %), DQ9 v2 10.34 -> 10.32, SM64DS 21.23 -> 21.36. INFERENCE: with the wait mostly gone, Solatorobo is
 now bound by the emulation thread and the GPU.
+
+## 26. 2D worker lag (2026-12-14, `lag2d=N`, default 191)
+
+Measured first: after design 25 SM64DS still waited 2.9 ms per frame for the 2D worker with little 2D work (3.8 ms per frame): the
+line-by-line handshake (the worker may draw line L only between scanline 355 of L-1 and scanline 256 of L) costs a wait on every line.
+Writes to 2D inputs during the visible lines are rare (PC counter over 300 frames, ARM9 interpreter: SM64DS 1.0 line per frame with a
+2D register or palette write, DQ9 v2 2.7 lines with register writes, NSMB, B2 scene and Solatorobo v3 none; no VRAM or OAM writes in
+the visible lines in any of them), so the worker can run behind the emulation and the emulation waits only when an input changes.
+
+Design (`Gpu`, `thread2d=1`, NDS mode; GBA and `thread2d=2` keep their protocol):
+- Line L is queued at scanline 256 of L, where the single-thread path draws it (`lagReq`), so a write before that point reaches line
+  L and a later one line L+1, as with one thread. A first version queued at scanline 355 (the worker's old start): writes made after
+  `waitLine(L)` then reached line L+1 instead of L (skiptests: 41 frames differed from one thread).
+- The emulation waits at scanline 256 only when the worker is more than `lag2d` lines behind, or for line L itself when it is
+  captured (display capture reads the drawn line). At line 192 it helps draw the remaining lines, then joins the worker.
+- Barrier (`Gpu::sync2D`, all queued lines drawn) before every write to an input of the 2D drawing: `ioWrite9` for 0x4000000-0x400006F
+  (not DISPSTAT/VCOUNT), 0x4001000-0x400107F (the range of the engine B skip's `noteIoB`), VRAMCNT and POWCNT; `writeFallback` for
+  palette, OAM and VRAM. While the worker lags the ARM9 write maps hold no VRAM entries (`Memory::guardVram`, kept in
+  `vramSaveA/B` and put back at line 192; a remap of the VRAM range is guarded again), so every VRAM write from the CPU, the JIT
+  (it reloads the map entry and takes the slow path on null) or DMA reaches the barrier.
+- Per-line inputs that the emulation advances every line are snapshots: the window V flags (`Gpu2D::winVLine`, read as `curWinV`)
+  and the engine B skip stamp (`Gpu::lineStamp`, the `lineCount` of the line). The affine internal points are only advanced by the
+  drawing, in line order per engine.
+- Drawing is shared: per engine the next line (`lagNext`) and a busy flag (`lagBusy`); the worker and the waiting emulation thread
+  (engine B first, as the line-by-line path where the emulation takes over engine B) draw any engine's next queued line, so each
+  engine's lines stay in order and the two engines run in parallel. A first version let only the worker draw: NSMB dropped 8 %.
+- Lag mode ends with the worker drawing its lines and stopping (`Gpu::stopWorkers`) before a state load, before GBA mode and when a
+  TCM is mapped into the VRAM range (the guard would take its write entries; lag mode does not start while one is there); a state
+  save waits for the queued lines (review 1 found the GBA hang, the TCM case and the narrower engine B range).
+
+Verification: PC frame traces (the 19 sets of section 25) with lag 1, 2, 8 and 191 equal to the single-thread build, and with lag 0
+equal to 3ds-port; the existing line-by-line threaded mode is not deterministic itself (jittests, spectests, NSMB boot, skiptests
+differ between runs and from one thread). A mid-frame state save (frame 100, line 100) and load (frame 150, line 100) in the SM64DS
+state: the saved files are identical and all frames equal to one thread.
+
+Console (loops/s, mean of two rounds, default options otherwise; `base` = 3ds-port 3fff949):
+
+| Scene | base | lag2d=0 | lag2d=32 | lag2d=191 |
+|---|---|---|---|---|
+| Super Mario 64 DS gameplay | 21.43 | 21.22 (-1.0 %) | 22.03 (+2.8 %) | 22.13 (+3.3 %) |
+| Super Mario 64 DS level transition | 19.80 | 19.64 (-0.8 %) | 20.32 (+2.6 %) | 20.37 (+2.9 %) |
+| New Super Mario Bros. | 34.19 | 34.21 (+0.1 %) | 35.83 (+4.8 %) | 35.69 (+4.4 %) |
+| Pokemon Black 2 scene | 16.91 | 16.72 (-1.1 %) | 18.19 (+7.6 %) | 18.20 (+7.6 %) |
+| Dragon Quest IX state v2 | 10.37 | 10.25 (-1.1 %) | 10.17 (-1.9 %) | 10.21 (-1.5 %) |
+| Solatorobo state v3 | 10.03 | 9.78 (-2.5 %) | 9.94 (-0.9 %) | 9.94 (-0.9 %) |
+
+- The code costs 1-1.5 % with lag off, also without PGO (`PGO=off`: SM64DS 20.44 -> 20.12, B2 16.28 -> 16.12, DQ9 v2 9.81 -> 9.70);
+  the new members were moved to the ends of `Memory`, `Gpu` and `Gpu2D` (first placed between `writeMap9A` and `writeMap9B`) without
+  a change. The added work is a few instructions per line and per non-mapped write; INFERENCE: code placement.
+- DQ9 and Solatorobo are bound by the GPU and the emulation thread (section 25), so the lag gains nothing there and the cost above
+  remains. A lag of the whole frame was 6 % slower in NSMB until the emulation helped at line 192 instead of waiting for the join.
+- Default `lag2d=191` (up to the whole frame); `lag2d=0` restores the line-by-line handshake.

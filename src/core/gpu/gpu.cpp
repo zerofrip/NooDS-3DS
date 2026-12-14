@@ -64,10 +64,12 @@ Gpu::Gpu(Core *core): core(core) {
     running.store(false);
     drawing.store(0);
     drawingB.store(0);
+    lagReset();
 }
 
 Gpu::~Gpu() {
-    // Clean up the thread
+    // Clean up the thread (a lagging worker first draws its requested lines)
+    sync2D();
     if (thread) {
         running.store(false);
         joinWorker(thread);
@@ -381,7 +383,15 @@ void Gpu::gbaScanline308() {
 
 void Gpu::scanline256() {
     if (vCount < 192) {
-        if (thread && threadB) {
+        if (lagMode) {
+            // Design 26: the line is queued here, where the single-thread path draws it (a write before this point reaches the line, a
+            // later one the next line); wait only when the worker is more than lag2D lines behind, or for this line when it is captured
+            lagReq.store(vCount);
+            bool capture = displayCapture || (vCount == 0 && (dispCapCnt & BIT(31)));
+            int need = capture ? vCount : vCount - Settings::lag2D;
+            if (lagDoneLine() < need) waitLag(need);
+        }
+        else if (thread && threadB) {
             PROF_SCOPE(P_2D_WAIT);   // the emulation waiting for (or helping) the 2D threads
             // Engine B: take it over if its worker has not started the line, else wait for it
             int expected = 1;
@@ -542,7 +552,8 @@ void Gpu::scanline355() {
     // Move to the next scanline
     switch (++vCount) {
     case 192: // End of visible scanlines
-        // Stop the threads now that the frame has been drawn
+        // Stop the threads now that the frame has been drawn (a lagging worker's remaining lines are drawn first, with this thread's help)
+        if (lagMode) waitLag(191);
         if (thread) {
             running.store(false);
             joinWorker(thread);
@@ -552,6 +563,8 @@ void Gpu::scanline355() {
             joinWorker(threadB);
             threadB = nullptr;
         }
+        lagMode = false;
+        core->memory.guardVram(false);
 
         for (int i = 0; i < 2; i++) {
             // Set the V-blank flag
@@ -662,7 +675,11 @@ void Gpu::scanline355() {
         // Start the 2D thread if enabled
         if (Settings::threaded2D && frames == 0 && !thread) {
             running.store(true);
-            thread = startWorker(this, &Gpu::drawThreaded);
+            bool lag = Settings::lag2D > 0 && Settings::threaded2D == 1 && !core->memory.tcmInVram();   // design 26
+            lagReset();
+            thread = startWorker(this, lag ? &Gpu::drawLagged : &Gpu::drawThreaded);
+            lagMode = lag && thread;
+            if (lagMode) core->memory.guardVram(true);
             if (thread && Settings::threaded2D == 2) threadB = startWorker(this, &Gpu::drawThreadedB, true);
         }
         break;
@@ -672,8 +689,10 @@ void Gpu::scanline355() {
     core->gpu2D[0].updateWindows(vCount);
     core->gpu2D[1].updateWindows(vCount);
 
-    // Signal that the next scanline should start drawing
-    if (vCount < 192 && thread)
+    // Signal that the next scanline should start drawing (design 26: a lagging worker is given the line at scanline 256)
+    if (vCount < 192)
+        lineStamp[vCount] = lineCount;
+    if (vCount < 192 && thread && !lagMode)
         drawing.store(1);
     if (vCount < 192 && threadB)
         drawingB.store(1);
@@ -737,6 +756,58 @@ void Gpu::drawThreaded() {
         // Signal that the scanlines are finished
         drawing.store(0);
     }
+}
+
+void Gpu::lagReset() {
+    lagReq.store(-1);
+    for (int i = 0; i < 2; i++) {
+        lagNext[i].store(0);
+        lagBusy[i].store(false);
+    }
+}
+
+bool Gpu::lagStep(int engine) {
+    // Design 26: draw the engine's next requested line unless another thread is drawing one of its lines
+    bool expected = false;
+    if (!lagBusy[engine].compare_exchange_strong(expected, true)) return false;
+    int line = lagNext[engine].load();
+    bool draw = line <= lagReq.load();
+    if (draw) {
+        core->gpu2D[engine].drawScanline(line);
+        lagNext[engine].store(line + 1);
+    }
+    lagBusy[engine].store(false);
+    return draw;
+}
+
+void Gpu::drawLagged() {
+    // Design 26: draw the requested lines of both engines; after the stop (V-blank) the remaining requested lines are drawn before leaving
+    while (true) {
+        bool drew = lagStep(0);
+        drew |= lagStep(1);
+        if (drew) continue;
+        if (!running.load() && lagDoneLine() >= lagReq.load()) return;
+        std::this_thread::yield();
+    }
+}
+
+void Gpu::waitLag(int line) {
+    PROF_SCOPE(P_2D_WAIT);   // the emulation waiting for (or helping) the lagging 2D worker: engine B first, as the line-by-line path
+    while (lagDoneLine() < line) {
+        if (!lagStep(1) && !lagStep(0))
+            std::this_thread::yield();
+    }
+}
+
+void Gpu::stopWorkers() {
+    // Design 26: a state load replaces what the lagging worker reads; it finishes its lines and the frame is completed on this thread
+    if (!lagMode) return;
+    sync2D();
+    running.store(false);
+    joinWorker(thread);
+    thread = nullptr;
+    lagMode = false;
+    core->memory.guardVram(false);
 }
 
 void Gpu::drawThreadedB() {

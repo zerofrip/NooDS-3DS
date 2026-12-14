@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <thread>
@@ -110,4 +111,24 @@ private:
     void drawGbaThreaded();
     void drawThreaded();
     void drawThreadedB();
+    void drawLagged();
+
+public:
+    uint32_t lineStamp[192] = {};   // design 26: lineCount when each visible line was started (the engine B skip of a line drawn later)
+
+    // Design 26: the 2D worker draws up to Settings::lag2D lines behind; an input of the 2D engines is changed only after it caught up
+    bool lagMode = false;
+    void sync2D() { if (lagMode && lagDoneLine() < lagReq.load()) waitLag(lagReq.load()); }
+    void stopWorkers();
+
+private:
+    // Design 26: the last visible line requested from the lagging worker (-1: none); per engine the next line to draw and whether a
+    // thread draws it (the worker, or the emulation thread while it waits): each engine's lines in order, the two engines in parallel
+    std::atomic<int> lagReq;
+    std::atomic<int> lagNext[2];
+    std::atomic<bool> lagBusy[2];
+    int lagDoneLine() { return std::min(lagNext[0].load(), lagNext[1].load()) - 1; }
+    bool lagStep(int engine);
+    void waitLag(int line);
+    void lagReset();
 };

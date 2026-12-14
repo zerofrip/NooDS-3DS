@@ -314,8 +314,36 @@ void Memory::mapPage9(uint64_t address, bool tcm) {
     if (jitProtCount && write) jitMaskWrite(write);
 }
 
+bool Memory::tcmInVram() {
+    // Design 26: whether a TCM covers part of the VRAM range (its write map entries point to the TCM, which the guard must not take)
+    uint64_t dtcmLo = core->cp15.dtcmAddr, dtcmHi = dtcmLo + core->cp15.dtcmSize;
+    return core->cp15.itcmSize > 0x6000000 || (core->cp15.dtcmSize && dtcmLo < 0x7000000 && dtcmHi > 0x6000000);
+}
+
+void Memory::guardVram(bool on) {
+    // Design 26: take the VRAM entries out of the ARM9 write maps, or put them back
+    uint32_t base = 0x6000000 >> 12;
+    if (on && !vramGuard) {
+        memcpy(vramSaveA, &writeMap9A[base], sizeof(vramSaveA));
+        memcpy(vramSaveB, &writeMap9B[base], sizeof(vramSaveB));
+        memset(&writeMap9A[base], 0, sizeof(vramSaveA));
+        memset(&writeMap9B[base], 0, sizeof(vramSaveB));
+        vramGuard = true;
+    }
+    else if (!on && vramGuard) {
+        memcpy(&writeMap9A[base], vramSaveA, sizeof(vramSaveA));
+        memcpy(&writeMap9B[base], vramSaveB, sizeof(vramSaveB));
+        vramGuard = false;
+    }
+}
+
 void Memory::updateMap9(uint32_t start, uint32_t end, bool tcm) {
     PROF_COUNT(P_MAP9);
+    // Design 26: a remap of the VRAM range while it is guarded starts from the real entries and is guarded again afterwards
+    // A TCM moved into the range ends the lag mode (the lagging worker draws its lines and stops)
+    if (vramGuard && tcm && start < 0x7000000 && end > 0x6000000 && tcmInVram()) core->gpu.stopWorkers();
+    struct Reguard { Memory *m; bool g; ~Reguard() { if (g) m->guardVram(true); } } reguard { this, vramGuard && start < 0x7000000 && end > 0x6000000 };
+    if (reguard.g) guardVram(false);
     if (Jit::mutation != 7) Jit::unlink(0);   // M2 L5 / M1e E4: an ARM9 linked target's page pointer may change (mutation 7: not)
     // Design 12g: the VRAM range by period (only the outer non-TCM call; a direct TCM call, as from Cp15::write, takes the loop)
     if (!tcm && start == 0x6000000 && end == 0x7000000 && Settings::fastVramMap) {
@@ -956,11 +984,13 @@ template <typename T> void Memory::writeFallback(bool arm7, uint32_t address, T 
             return;
 
         case 0x5000000: // Palettes
+            core->gpu.sync2D();   // design 26
             data = &palette[address & 0x7FF];
             if (Settings::skipStatic2D && (address & 0x400) && memcmp(data, &value, sizeof(T))) core->gpu2D[1].markChanged();
             break;
 
         case 0x6000000: { // VRAM
+            core->gpu.sync2D();   // design 26 (only these writes: a VRAM page mapped for direct writes is not seen)
             VramMapping *mapping;
             bool engB = false;
             switch (address & 0xFFE00000) {
@@ -979,6 +1009,7 @@ template <typename T> void Memory::writeFallback(bool arm7, uint32_t address, T 
         }
 
         case 0x7000000: // OAM
+            core->gpu.sync2D();   // design 26
             data = &oam[address & 0x7FF];
             if (Settings::skipStatic2D && (address & 0x400) && memcmp(data, &value, sizeof(T))) core->gpu2D[1].markChanged();
             break;
@@ -1607,6 +1638,12 @@ void Memory::noteIoB(uint32_t address, uint32_t size, uint32_t value) {
 }
 
 template <typename T> void Memory::ioWrite9(uint32_t address, T value) {
+    // Design 26: a write to a register of the 2D engines waits for the lagging 2D worker (DISPSTAT and VCOUNT excepted)
+    if (core->gpu.lagMode) {
+        uint32_t o = address & 0xFFFFFF;
+        if ((o < 0x70 && (o & ~3) != 4) || (o >= 0x1000 && o < 0x1080) || (o >= 0x240 && o < 0x24A) || (o >= 0x304 && o < 0x308))
+            core->gpu.sync2D();
+    }
     if (Settings::skipStatic2D && !core->gbaMode) noteIoB(address, sizeof(T), value);
     // Write a value to one or more ARM9 I/O registers
     for (uint32_t i = 0; i < sizeof(T);) {

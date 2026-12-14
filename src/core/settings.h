@@ -38,6 +38,7 @@ public:
     static int fpsLimiter;
     static int frameskip;
     static int threaded2D;
+    static int lag2D;          // design 26: with one 2D worker (threaded2D 1), the lines it may draw behind the emulation (0: none)
     static int threaded3D;
     static int highRes3D;
     static int screenGhost;

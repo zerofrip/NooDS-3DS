@@ -88,6 +88,7 @@ bool SaveStates::saveState() {
 }
 
 void SaveStates::writeState(FILE *file) {
+    core->gpu.sync2D();   // design 26: the lagging 2D worker's lines are drawn first
     // Write the header
     fwrite(stateTag, sizeof(uint8_t), 4, file);
     fwrite(&stateVersion, sizeof(uint32_t), 1, file);
@@ -146,6 +147,9 @@ bool SaveStates::readState(FILE *file) {
     for (int i = 0; i < 4; i++)
         if (tag[i] != stateTag[i]) return false;
     if (version != stateVersion) return false;
+
+    // Design 26: the lagging 2D worker reads the state being replaced (the frame is completed on the emulation thread)
+    core->gpu.stopWorkers();
 
     // A speculative 3D frame (design 12c) was built from the state being replaced
     core->gpu3DRenderer.cancelSpec(SPEC_STATE_LOAD);

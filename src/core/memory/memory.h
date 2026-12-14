@@ -182,6 +182,14 @@ public:
 private:
     template <typename T> void ioWrite7(uint32_t address, T value);
     template <typename T> void ioWriteGba(uint32_t address, T value);
+
+public:
+    // Design 26: while the 2D worker lags, the ARM9 write maps have no VRAM entries (every VRAM write takes writeFallback, which waits
+    // for the worker); the entries are kept here and put back at the end of the visible lines
+    bool vramGuard = false;
+    uint8_t *vramSaveA[4096] = {}, *vramSaveB[4096] = {};
+    void guardVram(bool on);
+    bool tcmInVram();
 };
 
 template uint8_t Memory::read(bool arm7, uint32_t address, bool tcm);
