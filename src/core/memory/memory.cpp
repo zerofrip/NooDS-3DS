@@ -980,6 +980,13 @@ template <typename T> void Memory::writeFallback(bool arm7, uint32_t address, T 
     if (!arm7) { // ARM9
         switch (address & 0xFF000000) {
         case 0x4000000: // I/O registers
+            // Design 28: a word written to the GXFIFO window (0x4000400-0x400043F, every word writeGxFifo with the full mask) skips
+            // the register switch, as the DMA path of design 12q does; the window is not a 2D register (no design 26 sync) and not
+            // an engine B register (no noteIoB)
+            if (sizeof(T) == 4 && (address & 0xFFFFFFC0) == 0x4000400 && !core->gbaMode) {
+                core->gpu3D.writeGxFifo(0xFFFFFFFF, value);
+                return;
+            }
             ioWrite9<T>(address, value);
             return;
 

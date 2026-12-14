@@ -20,7 +20,9 @@
 #include "../core.h"
 
 void DivSqrt::saveState(FILE *file) {
-    // Write state data to the file
+    // Write state data to the file (design 28: the results are computed first)
+    if (divDirty) divide();
+    if (sqrtDirty) squareRoot();
     fwrite(&divCnt, sizeof(divCnt), 1, file);
     fwrite(&divNumer, sizeof(divNumer), 1, file);
     fwrite(&divDenom, sizeof(divDenom), 1, file);
@@ -41,9 +43,11 @@ void DivSqrt::loadState(FILE *file) {
     fread(&sqrtCnt, sizeof(sqrtCnt), 1, file);
     fread(&sqrtResult, sizeof(sqrtResult), 1, file);
     fread(&sqrtParam, sizeof(sqrtParam), 1, file);
+    divDirty = sqrtDirty = false;
 }
 
 void DivSqrt::divide() {
+    divDirty = false;
     // Set the division by zero bit based on the full 64-bit denominator, even in 32-bit mode
     divDenom ? (divCnt &= ~BIT(14)) : (divCnt |= BIT(14));
 
@@ -97,6 +101,7 @@ void DivSqrt::divide() {
 }
 
 void DivSqrt::squareRoot() {
+    sqrtDirty = false;
     // Calculate the square root result
     switch (sqrtCnt & 0x1) { // Square root mode
     case 0: // 32-bit
@@ -110,51 +115,51 @@ void DivSqrt::squareRoot() {
 }
 
 void DivSqrt::writeDivCnt(uint16_t mask, uint16_t value) {
-    // Write to the DIVCNT register and update the division result
+    // Write to the DIVCNT register (design 28: the result is computed when read)
     mask &= 0x0003;
     divCnt = (divCnt & ~mask) | (value & mask);
-    divide();
+    divDirty = true;
 }
 
 void DivSqrt::writeDivNumerL(uint32_t mask, uint32_t value) {
-    // Write to the DIVNUMER register and update the division result
+    // Write to the DIVNUMER register (design 28: the result is computed when read)
     divNumer = (divNumer & ~((uint64_t)mask)) | (value & mask);
-    divide();
+    divDirty = true;
 }
 
 void DivSqrt::writeDivNumerH(uint32_t mask, uint32_t value) {
-    // Write to the DIVNUMER register and update the division result
+    // Write to the DIVNUMER register (design 28: the result is computed when read)
     divNumer = (divNumer & ~((uint64_t)mask << 32)) | ((uint64_t)(value & mask) << 32);
-    divide();
+    divDirty = true;
 }
 
 void DivSqrt::writeDivDenomL(uint32_t mask, uint32_t value) {
-    // Write to the DIVDENOM register and update the division result
+    // Write to the DIVDENOM register (design 28: the result is computed when read)
     divDenom = (divDenom & ~((uint64_t)mask)) | (value & mask);
-    divide();
+    divDirty = true;
 }
 
 void DivSqrt::writeDivDenomH(uint32_t mask, uint32_t value) {
-    // Write to the DIVDENOM register and update the division result
+    // Write to the DIVDENOM register (design 28: the result is computed when read)
     divDenom = (divDenom & ~((uint64_t)mask << 32)) | ((uint64_t)(value & mask) << 32);
-    divide();
+    divDirty = true;
 }
 
 void DivSqrt::writeSqrtCnt(uint16_t mask, uint16_t value) {
-    // Write to the SQRTCNT register and update the square root result
+    // Write to the SQRTCNT register (design 28: the result is computed when read)
     mask &= 0x0001;
     sqrtCnt = (sqrtCnt & ~mask) | (value & mask);
-    squareRoot();
+    sqrtDirty = true;
 }
 
 void DivSqrt::writeSqrtParamL(uint32_t mask, uint32_t value) {
-    // Write to the DIVDENOM register and update the square root result
+    // Write to the DIVDENOM register (design 28: the result is computed when read)
     sqrtParam = (sqrtParam & ~((uint64_t)mask)) | (value & mask);
-    squareRoot();
+    sqrtDirty = true;
 }
 
 void DivSqrt::writeSqrtParamH(uint32_t mask, uint32_t value) {
-    // Write to the SQRTPARAM register and update the square root result
+    // Write to the SQRTPARAM register (design 28: the result is computed when read)
     sqrtParam = (sqrtParam & ~((uint64_t)mask << 32)) | ((uint64_t)(value & mask) << 32);
-    squareRoot();
+    sqrtDirty = true;
 }
