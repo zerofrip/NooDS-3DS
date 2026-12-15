@@ -2358,3 +2358,46 @@ Console (fps, 2 rounds, design 28 → this change):
 | B2 | 18.37 / 18.41 | 18.60 / 18.54 (+1.0%) |
 | DQ9 v2 | 10.29 / 10.33 | 10.33 / 10.31 (±0) |
 | Solatorobo v3 | 10.23 / 10.22 | 10.25 / 10.22 (±0) |
+
+## 30. Speculative frame built on core 2 (2026-12-15)
+
+The phase sampler (scratch measurement build, not merged) put `Gpu3DRenderer::speculate` -> pica3d `renderFrame` at 4.4 % (SM64),
+3.2 % (DQ9) and 6.7 % (Solatorobo) of the wall time, almost all of it the build (3.5-4.7 ms per 3D frame: polygon conversion,
+texture hashing and decoding, vertex/texture buffers); the GPU submission is 0.25-2.8 ms. The speculative frame's build now runs
+on a worker on the 2D core (`Settings::thread2DCore`, priority 0x2E, above the 2D worker's 0x2F); the GPU commands stay on the
+emulation thread.
+
+- `renderFrame` is split into `buildFrame` (everything up to the vertex/texture buffer flush; no citro3d call, statistics into a
+  given `Pica3DStats`, its outputs in a struct) and `submitFrame` (the rest from `C3D_FrameBegin`). The synchronous path calls both.
+- `speculate` (when `asyncReady`: `build3d=1`, the default; no `texscale`, no full dump, a 2D core configured) copies the frame,
+  records the VRAM generation, hands the frame to the worker and returns the id at once. `edgeInit` stays on the emulation thread.
+- The built frame is submitted from the emulation thread by the backend's new `poll` hook: once per scanline (`Gpu::scanline355`)
+  and in every iteration of `Gpu::waitLag` (the emulation thread drawing or waiting for the lagging 2D worker; without this the
+  submission waited 9 ms on average in DQ9, which ran 7 % slower than design 29). `commit` waits for the build and submits if
+  `poll` has not; `cancel` waits for it and drains the queue only if it was submitted.
+- Texture memory: texture/palette slots change only through VRAMCNT (design 12c P4), which bumps `vramGen`. If the generation
+  changed during a cancelled speculation, the texture cache entries the build touched are marked `stale` and decoded again at the
+  next use (the hash alone would not see a decode taken from the other mapping).
+- The worker touches only pica3d's build state (texture cache, vertex/texture buffers, the frame copy); the emulation thread does not
+  enter pica3d between `speculate` and the submission, except through `poll`/`commit`/`cancel`, which wait for the worker first.
+- `build3d=0` keeps the synchronous build; a PGO instrumented build (`noodsPgoDump`) also uses it.
+
+Measured on the console (DQ9 v2, same binary, `build3d=0` / `1`): 10.2 / 10.2 loops/s. DQ9 is bound by the GPU itself (39-62 ms
+from the submission to `finishFrame` including the wait), which this change does not shorten. SM64 22.0 / 22.8 in the same run.
+
+Verification:
+
+- PC traces of 19 scenes: equal to the previous build (the PC bench has no backend; `pollSpec` returns at once).
+- Console `trace=1` (frame CRCs including the 3D image CRC, CPU state per fetched frame) against design 29: SM64 299 3D frames,
+  transition 273, NSMB 548, B2 281, DQ9 v2 218, Solatorobo v3 214 / v4 183: 0 differences. All speculations commit in these scenes.
+
+Console (fps, 2 rounds, design 29 → this change):
+
+| Scene | before | after |
+|---|---|---|
+| SM64 | 22.30 / 22.33 | 24.61 / 24.60 (+10.3%) |
+| Transition | 20.85 / 20.44 | 22.26 / 22.87 (+9.3%) |
+| NSMB | 35.65 / 35.95 | 35.90 / 35.70 (±0) |
+| B2 | 18.57 / 18.57 | 18.86 / 18.89 (+1.6%) |
+| DQ9 v2 | 9.79 / 10.28 | 10.34 / 10.32 (round 1 base outlier; +0.4%) |
+| Solatorobo v3 | 10.21 / 10.21 | 10.58 / 10.57 (+3.6%) |

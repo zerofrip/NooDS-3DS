@@ -549,6 +549,7 @@ void Gpu::scanline256() {
 
 void Gpu::scanline355() {
     lineCount++;
+    core->gpu3DRenderer.pollSpec();   // design 30: a speculative frame built on another thread is submitted once built
     // Move to the next scanline
     switch (++vCount) {
     case 192: // End of visible scanlines
@@ -794,6 +795,7 @@ void Gpu::drawLagged() {
 void Gpu::waitLag(int line) {
     PROF_SCOPE(P_2D_WAIT);   // the emulation waiting for (or helping) the lagging 2D worker: engine B first, as the line-by-line path
     while (lagDoneLine() < line) {
+        core->gpu3DRenderer.pollSpec();   // design 30: a speculative frame built on core 2 meanwhile goes to the GPU now
         if (!lagStep(1) && !lagStep(0))
             std::this_thread::yield();
     }

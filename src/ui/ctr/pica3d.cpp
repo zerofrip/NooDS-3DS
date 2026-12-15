@@ -46,6 +46,8 @@ int Pica3D::texScale = 0;
 int Pica3D::edgeLow = 1;   // design 24, default on since 2026-12-13 (owner); edgelo=0: the 512 x 384 edge marking
 int Pica3D::texScaleBudgetUs = 3000;
 volatile int Pica3D::stage = 0;
+int Pica3D::asyncBuild = 1;   // design 30: options.txt build3d=0 builds a speculative frame on the emulation thread
+extern "C" void noodsPgoDump(void) __attribute__((weak));
 
 namespace {
     // CHOICE (console GPU hangs with one interleaved 40-byte buffer, 2026-11-30): the layout TWL-HD used on the console,
@@ -220,8 +222,10 @@ namespace {
     // hiWrap the wrap mode its border was built with; lastDecode / noScaleUntil keep textures that change every few frames unscaled
     struct TexEntry { C3D_Tex tex; uint64_t hash = 0; uint32_t seenFrame = 0, lastUse = 0, bytes = 0; bool ok = false;
                       C3D_Tex hi; bool hiAlloc = false, hiOk = false; uint32_t hiWrap = 0, lastDecode = 0, noScaleUntil = 0;
-                      bool alpha = true; };   // some texel's alpha below 255 (set by every decode; true until the first)
+                      bool alpha = true;      // some texel's alpha below 255 (set by every decode; true until the first)
+                      bool stale = false; };  // design 30: decoded while the VRAM mapping changed; the next use decodes again
     std::unordered_map<uint64_t, TexEntry> texCache;
+    Pica3DStats *curSt = &Pica3D::stats;   // design 30: where texture() counts (the build's statistics while a frame is built)
     uint32_t frameCounter = 0, texBytesTotal = 0;
     const uint32_t TEX_BUDGET = 16 << 20;
 
@@ -326,7 +330,7 @@ namespace {
         if (scale && e.lastDecode && frameCounter - e.lastDecode < 30) e.noScaleUntil = frameCounter + 300;
         e.lastDecode = frameCounter;
         e.hiOk = false;                                   // the old 2x copy no longer matches
-        if (scale && frameCounter < e.noScaleUntil) { scale = false; Pica3D::stats.texScaleSkipped++; }
+        if (scale && frameCounter < e.noScaleUntil) { scale = false; curSt->texScaleSkipped++; }
         // The queue's byte cap (a job queued for this key is replaced in texture(), so its bytes do not count)
         if (scale) {
             uint32_t own = 0;
@@ -338,14 +342,14 @@ namespace {
             if (scaleQueuedBytes - own + jobBytes(w, hgt) > SCALE_QUEUE_CAP) {
                 scale = false;
                 e.noScaleUntil = frameCounter + 60;
-                Pica3D::stats.texScaleQueueFull++;
+                curSt->texScaleQueueFull++;
             }
         }
         ScaleJob job;
         if (scale) {
             // A failed allocation leaves the texture unscaled (counted as no memory) instead of ending the app
             try { job.src.resize((w + 2 * SCALE_PAD) * (hgt + 2 * SCALE_PAD)); }
-            catch (const std::bad_alloc &) { scale = false; job.src = std::vector<uint32_t>(); Pica3D::stats.texScaleNoMem++; }
+            catch (const std::bad_alloc &) { scale = false; job.src = std::vector<uint32_t>(); curSt->texScaleNoMem++; }
             if (scale) { job.w = w; job.h = hgt; }
         }
         const int pw = w + 2 * SCALE_PAD;
@@ -443,7 +447,7 @@ namespace {
     }
 
     TexEntry *texture(Gpu3DRenderer *r, const _Polygon &p) {
-        Pica3DStats &st = Pica3D::stats;
+        Pica3DStats &st = *curSt;
         uint64_t key = texKey(p);
         TexEntry &e = texCache[key];
         e.lastUse = frameCounter;
@@ -456,11 +460,12 @@ namespace {
             // once that time has passed, which queues its job (a job is only queued by a decode)
             bool rescan = e.ok && h == e.hash && e.noScaleUntil && frameCounter >= e.noScaleUntil && !e.hiOk;
             if (rescan) { e.noScaleUntil = 0; e.lastDecode = 0; st.texScaleRescan++; }   // lastDecode 0: the rescan is not a change (animation check)
-            if (!e.ok || h != e.hash || rescan) {
+            if (!e.ok || h != e.hash || rescan || e.stale) {
                 uint64_t t1 = svcGetSystemTick();
                 Pica3D::stage = 105;
                 if (!decode(r, p, e)) return nullptr;
                 e.hash = h;
+                e.stale = false;
                 if (hasPendingScale) {
                     hasPendingScale = false;
                     pendingScale.key = key; pendingScale.hash = h;
@@ -709,17 +714,22 @@ namespace {
     struct Batch { int first, count; bool translucent; uint8_t id; bool newDepth; bool equal; TexEntry *tex; uint32_t wrap; uint8_t mode; bool wbuf;
                    uint8_t kind; bool groupStart; bool opq; bool fog; bool holes; };
 
-    uint32_t renderFrame(void *, const Render3DFrame &f, uint32_t *out) {
-        if (!ready) return 0;
+    // Design 30: the frame is built (batches, vertex buffers, textures; no GPU command) by buildFrame, on the emulation thread or,
+    // for a speculative frame, on the build worker, and submitted by submitFrame on the emulation thread. What the submission
+    // takes over from the build
+    struct BuildOut { int nb, nv, rectFirst; bool hasShadow, fogOn, fogPass, edgePass, wireSeen, edgeDE14; uint64_t nmIds, eqOpaqueIds;
+                      uint32_t cdepth, edgeGroups; } bo;
+    Batch batches[4096];   // the frame's batches (a static of renderFrame before design 30)
+
+    void buildFrame(const Render3DFrame &f, Pica3DStats &st) {
         Pica3D::stage = 100;
         uint64_t t0 = svcGetSystemTick();
-        Pica3DStats &st = Pica3D::stats;
+        curSt = &st;
         st.frames++;
         frameCounter++;
         updateToon(f.toonTable);
 
         // Vertex buffer: opaque polygons first, then the deferred ones (F5 order), fans after uncrossing (F2)
-        static Batch batches[4096];
         int nb = 0, nv = 0;
         // Shadow polygons (design 14): only frames with mode-3 polygons take the extra passes and split the opaque batches by ID
         bool hasShadow = false;
@@ -943,9 +953,19 @@ namespace {
         Pica3D::stage = 110;
         GSPGPU_FlushDataCache(vbuf, nv * sizeof(Vtx));
         GSPGPU_FlushDataCache(tbuf, nv * sizeof(VtxTc));
-        uint64_t t1 = svcGetSystemTick();
-        st.buildTicks += t1 - t0;
+        st.buildTicks += svcGetSystemTick() - t0;
+        curSt = &Pica3D::stats;
+        bo = { nb, nv, rectFirst, hasShadow, fogOn, fogPass, edgePass, wireSeen, edgeDE14, nmIds, eqOpaqueIds, cdepth, edgeGroups };
+    }
 
+    uint32_t submitFrame(const Render3DFrame &f, uint32_t *out, Pica3DStats &st) {
+        uint64_t t1 = svcGetSystemTick();
+        int nb = bo.nb, nv = bo.nv, rectFirst = bo.rectFirst;
+        bool hasShadow = bo.hasShadow, fogOn = bo.fogOn, fogPass = bo.fogPass, edgePass = bo.edgePass, wireSeen = bo.wireSeen, edgeDE14 = bo.edgeDE14;
+        uint64_t nmIds = bo.nmIds, eqOpaqueIds = bo.eqOpaqueIds;
+        uint32_t cdepth = bo.cdepth, edgeGroups = bo.edgeGroups;
+        (void)nv; (void)hasShadow; (void)fogOn; (void)fogPass; (void)edgePass; (void)wireSeen; (void)edgeDE14; (void)nmIds; (void)eqOpaqueIds;
+        (void)cdepth; (void)edgeGroups; (void)rectFirst; (void)out;
         uint32_t id = nextId;
         nextId = (nextId == 1) ? 2 : 1;
         lastId = id;
@@ -1819,8 +1839,62 @@ namespace {
         return id;
     }
 
+    uint32_t renderFrame(void *, const Render3DFrame &f, uint32_t *out) {
+        if (!ready) return 0;
+        buildFrame(f, Pica3D::stats);
+        return submitFrame(f, out, Pica3D::stats);
+    }
+
     // Speculative submission (design 12c P2, P5): one speculative frame, the image slot ids before it, and its statistics
     struct Spec { uint32_t id = 0, prevNext = 1, prevLast = 1; Pica3DStats delta; } spec;
+
+    // Design 30: build worker on core 2 (above the 2D worker, which yields while it waits for lines). One frame at a time: speculate
+    // hands it the frame (the renderer's speculation copies stay unchanged until commit or cancel), poll submits it once built
+    int buildState = 0;            // 0 none, 1 building on the worker, 2 built, 3 submitted
+    Thread buildThread = nullptr;
+    LightEvent buildGo, buildDone;
+    Render3DFrame buildF;
+    Pica3DStats buildSt;
+    uint32_t buildGen = 0;         // VRAM generation at the speculation
+
+    void buildEntry(void *) {
+        for (;;) {
+            LightEvent_Wait(&buildGo);
+            buildFrame(buildF, buildSt);
+            LightEvent_Signal(&buildDone);
+        }
+    }
+
+    bool asyncReady() {
+        if (!Pica3D::asyncBuild || Pica3D::texScale || Settings::dump3DFull || Settings::thread2DCore < 0) return false;
+        if (!buildThread) {
+            LightEvent_Init(&buildGo, RESET_ONESHOT);
+            LightEvent_Init(&buildDone, RESET_ONESHOT);
+            buildThread = threadCreate(buildEntry, nullptr, 64 * 1024, 0x2E, Settings::thread2DCore, true);
+            if (!buildThread) { Pica3D::asyncBuild = 0; return false; }
+        }
+        return true;
+    }
+
+    void waitBuilt() {
+        if (buildState != 1) return;
+        LightEvent_Wait(&buildDone);
+        buildState = 2;
+    }
+
+    void submitBuilt() {
+        // The built frame to the GPU; its statistics, the build's included, go to the delta as in speculate
+        Pica3DStats saved = Pica3D::stats;
+        Pica3D::stats = buildSt;
+        submitFrame(buildF, nullptr, Pica3D::stats);
+        spec.delta = Pica3D::stats;
+        Pica3D::stats = saved;
+        buildState = 3;
+    }
+
+    void poll(void *) {
+        if (buildState == 1 && LightEvent_TryWait(&buildDone)) { buildState = 2; submitBuilt(); }
+    }
     bool finishCommitted = false;   // the frame finishFrame finishes is a committed speculation (its queue ran long before)
 
     void addStats(Pica3DStats &a, const Pica3DStats &d) {
@@ -1844,6 +1918,18 @@ namespace {
         // The same build and submission as a render at 215, into the slot that render would take; the statistics go to the delta
         // (the frontend resets Pica3D::stats once per second, possibly before the validation). renderFrame does not touch `out`
         uint32_t pn = nextId, pl = lastId;
+        if (ready && asyncReady()) {
+            // Design 30: edgeInit allocates C3D targets, so it runs here as the build would run it; the id is the one submitFrame takes
+            bool edgePass = (f.disp3DCnt & BIT(5)) && !(Pica3D::debug & 524288);
+            if (edgePass && !edgeTried) { edgeTried = true; edgeReady = edgeInit(); }
+            buildF = f;
+            buildSt = Pica3DStats();
+            buildGen = f.renderer->vramGeneration();
+            spec.id = pn; spec.prevNext = pn; spec.prevLast = pl;
+            buildState = 1;
+            LightEvent_Signal(&buildGo);
+            return pn;
+        }
         Pica3DStats saved = Pica3D::stats;
         Pica3D::stats = Pica3DStats();
         uint32_t id = renderFrame(nullptr, f, nullptr);
@@ -1855,6 +1941,11 @@ namespace {
     }
 
     uint32_t commit(void *, uint32_t handle) {
+        if (buildState) {
+            waitBuilt();
+            if (buildState == 2) submitBuilt();
+            buildState = 0;
+        }
         addStats(Pica3D::stats, spec.delta);
         finishCommitted = true;
         return handle;
@@ -1864,8 +1955,20 @@ namespace {
         // Drain the queue (as finishFrame does) so the next build does not rewrite vbuf/tbuf, the toon texture or decoded textures
         // while the cancelled work still reads them; give the slot back. The texture cache's frameCounter is not rewound, so the
         // next build hashes every texture it uses again
-        C3D_FrameBegin(0);
-        C3D_FrameEnd(GX_CMDLIST_FLUSH);
+        bool submitted = true;
+        if (buildState) {
+            // Design 30: a frame still on the worker is waited for; one not submitted has no GPU work. A VRAM mapping change since the
+            // speculation may have changed the slots during the build: what it decoded is decoded again at the next use
+            waitBuilt();
+            submitted = buildState == 3;
+            buildState = 0;
+            if (buildF.renderer->vramGeneration() != buildGen)
+                for (auto &kv : texCache) if (kv.second.seenFrame == frameCounter) kv.second.stale = true;
+        }
+        if (submitted) {
+            C3D_FrameBegin(0);
+            C3D_FrameEnd(GX_CMDLIST_FLUSH);
+        }
         nextId = spec.prevNext;
         lastId = spec.prevLast;
     }
@@ -1922,6 +2025,7 @@ bool Pica3D::init() {
         while (fgets(line, sizeof line, of)) {
             if (sscanf(line, "texscale=%d", &v) == 1) texScale = v;
             else if (sscanf(line, "edgelo=%d", &v) == 1) edgeLow = v;   // design 24: edge marking at 256 x 192 (default 1)
+            else if (sscanf(line, "build3d=%d", &v) == 1) asyncBuild = v;   // design 30: speculative frames built on core 2 (default 1)
             else if (sscanf(line, "texscalems=%d", &v) == 1) texScaleBudgetUs = (v < 0 ? 0 : v > 1000 ? 1000 : v) * 1000;
         }
         fclose(of);
@@ -1949,7 +2053,9 @@ bool Pica3D::init() {
     be.speculate = speculate;
     be.commit = commit;
     be.cancel = cancel;
+    be.poll = poll;
     be.user = nullptr;
+    if (noodsPgoDump) asyncBuild = 0;   // PGO=gen: libgcov's thread-local state faults on core 2 (as the 2D worker)
     ready = true;
     return true;
 }
