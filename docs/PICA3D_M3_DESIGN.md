@@ -2421,3 +2421,43 @@ Console (fps, 2 rounds, design 29 → this change):
 
 Earlier builds of this change measured between +8.9 % and +10.3 % (SM64) and +2.8 % to +3.6 % (Solatorobo); the spread is not
 attributed.
+
+## 31. Late finish of the 3D frame with a lagging 2D worker (2026-12-16)
+
+DQ9 v2 is bound by the GPU: the frame submitted at scanline 215 was finished (`finishBackend`, `C3D_FrameBegin` waits for the GPU)
+at scanline 263, before line 0, on the emulation thread; the wait was 13-15 ms per 3D frame (`p3ddebug` with fog or edge marking off:
+0.6-2.6 ms, 11.2-11.4 loops/s). With a lagging 2D worker (design 26) the 3D lines are read only when the worker composes them, so
+the emulation thread now finishes the frame once the GPU has run it, overlapping the wait with the emulation of the next lines.
+
+- The backend gets an optional `gpuDone` hook (pica3d: `C3D_FrameBegin(C3D_FRAME_NONBLOCK)`; on success an empty frame is closed at
+  once, so `finishFrame`'s `C3D_FrameBegin` does not wait). Without it (PC, `late3d=0` in options.txt) nothing changes.
+- At scanline 263 the 2D worker is started first; then `deferFinish` sets `finishLate` instead of calling `finishBackend` when a frame
+  is pending, the backend has `gpuDone` and lag mode is on.
+- `pollSpec` (each scanline and each `waitLag` iteration, emulation thread) finishes the frame once `gpuDone` reports it.
+- The emulation thread also finishes it (blocking) when it needs it: `getLine` on the emulation thread (lines it draws itself, display
+  capture), and at scanline 192 before `waitLag(191)` (the frontend shows the 3D image after `runCore`, so no late frame is pending
+  between `runCore` calls: save states, exit and the image copies see a finished frame).
+- The 2D worker never calls the backend: its `getLine` spins (`yield`) until the emulation thread has finished the frame. The
+  emulation thread cannot wait for the worker without polling: `waitLag` (also from `sync2D`, `stopWorkers`) calls `pollSpec`, and
+  the GPU finishes the frame on its own, so the spin always ends.
+- A speculation (design 12c) needs `backendPending == 0`. A halt during a late frame is marked (`specDeferred`, as at VCOUNT >= 192,
+  12d Q2) and runs when the late frame is finished (`finishLateNow(true)`); the deferred call at 263 keeps the mark while the frame is
+  pending.
+
+Verification:
+
+- Console `trace=1` against design 29 (SM64, transition, NSMB, B2, DQ9 v2; Solatorobo v3/v4 as well, excluded states since
+  2026-12-15): 0 differences, including the 3D image CRCs.
+- PC: no backend `gpuDone`, the path is not taken.
+
+Console (loops/s, 2 rounds, same binary `late3d=0` / `1`):
+
+| Scene | late3d=0 | late3d=1 |
+|---|---|---|
+| SM64 | 24.32 / 24.25 | 24.26 / 24.23 (-0.2%) |
+| Transition | 22.09 / 22.04 | 22.04 / 22.00 (-0.2%) |
+| NSMB | 35.88 / 35.56 | 35.76 / 35.72 (+0.1%) |
+| B2 | 18.65 / 18.62 | 18.72 / 18.66 (+0.3%) |
+| DQ9 v2 | 10.32 / 10.31 | 11.22 / 11.23 (+8.8%) |
+
+DQ9 v2 GPU wait per 3D frame: 13.35 / 12.79 ms (late3d=0) → 0.60 / 0.60 ms.

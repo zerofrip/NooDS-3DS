@@ -118,6 +118,8 @@ public:
 
     // Design 26: the 2D worker draws up to Settings::lag2D lines behind; an input of the 2D engines is changed only after it caught up
     bool lagMode = false;
+    bool lagActive() { return lagMode; }
+    bool onWorker();                      // design 31: the calling thread is a 2D worker
     void sync2D() { if (lagMode && lagDoneLine() < lagReq.load()) waitLag(lagReq.load()); }
     void stopWorkers();
 
