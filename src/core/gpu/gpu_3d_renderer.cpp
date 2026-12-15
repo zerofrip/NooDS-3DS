@@ -168,6 +168,8 @@ Render3DFrame Gpu3DRenderer::currentFrame() {
     return f;
 }
 
+uint32_t Gpu3DRenderer::vramGeneration() { return core->memory.vramGen; }
+
 void Gpu3DRenderer::speculate(bool deferred) {
     if (deferred) {
         // Design 12d Q2: a halt marked at VCOUNT 192 or later, at the start of the next frame (its pending frame was finished just

@@ -2358,3 +2358,66 @@ Console (fps, 2 rounds, design 28 → this change):
 | B2 | 18.37 / 18.41 | 18.60 / 18.54 (+1.0%) |
 | DQ9 v2 | 10.29 / 10.33 | 10.33 / 10.31 (±0) |
 | Solatorobo v3 | 10.23 / 10.22 | 10.25 / 10.22 (±0) |
+
+## 30. Speculative frame built on core 2 (2026-12-15)
+
+The phase sampler (scratch measurement build, not merged) put `Gpu3DRenderer::speculate` -> pica3d `renderFrame` at 4.4 % (SM64),
+3.2 % (DQ9) and 6.7 % (Solatorobo) of the wall time, almost all of it the build (3.5-4.7 ms per 3D frame: polygon conversion,
+texture hashing and decoding, vertex/texture buffers); the GPU submission is 0.25-2.8 ms. The speculative frame's build now runs
+on a worker on the 2D core (`Settings::thread2DCore`, priority 0x2E, above the 2D worker's 0x2F); the GPU commands stay on the
+emulation thread.
+
+- `renderFrame` is split into `buildFrame` (everything up to the vertex/texture buffer flush; statistics into a given
+  `Pica3DStats`, its outputs in a struct) and `submitFrame` (the rest from `C3D_FrameBegin`). The synchronous path calls both.
+  `buildFrame` issues no GPU command and does not touch the citro3d context; the calls it keeps are texture allocation and
+  setup (`C3D_TexInit`, `C3D_TexSetFilter`, `C3D_TexFlush` in `decode`, `C3D_TexFlush` of the toon texture), `FogLut_FromArray`
+  and `GSPGPU_FlushDataCache`. `edgeInit` (render targets) moved out of it into `renderFrame` and `speculate`.
+- `speculate` (when `asyncReady`: `build3d=1`, the default; no `texscale`, no full dump, a 2D core configured) copies the frame,
+  records the VRAM generation, hands the frame to the worker and returns the id at once. `edgeInit` stays on the emulation thread.
+- The built frame is submitted from the emulation thread by the backend's new `poll` hook: once per scanline (`Gpu::scanline355`)
+  and in every iteration of `Gpu::waitLag` (the emulation thread drawing or waiting for the lagging 2D worker; without this the
+  submission waited 9 ms on average in DQ9, which ran 7 % slower than design 29). `commit` waits for the build and submits if
+  `poll` has not; `cancel` waits for it and drains the queue only if it was submitted.
+- Texture memory: texture/palette slots change only through VRAMCNT (design 12c P4), which bumps `vramGen`. If the generation
+  changed during a cancelled speculation, the texture cache entries the build touched are marked `stale` and decoded again at the
+  next use (the hash alone would not see a decode taken from the other mapping).
+- What the worker writes: the texture cache and its byte count, `frameCounter`, the vertex/texture buffers, the toon texture, the
+  fog table, `batches`, the build outputs and `curSt` (its own statistics, `buildSt`). While it builds, the emulation thread enters
+  pica3d only through `poll` (a non-blocking check; the submission follows the build), `commit`/`cancel` (they wait for the worker
+  first) and the frontend calls between `runCore` calls (`drawHiRes`, `image`, `overlay`, the per-second statistics and
+  `Pica3D::debug`/`stage`), which use the image copies, the display state and `Pica3D::stats`, not the build state. The build
+  reads `Pica3D::debug` through a copy taken in `renderFrame`/`speculate` (the frontend rewrites the word every loop). `finishFrame`
+  and texture eviction do not overlap a build (a speculation needs `backendPending == 0`); a state load cancels first.
+- `Pica3D::stage` (read by the watchdog) is written by the build only on the synchronous path.
+- At exit `Pica3D::quiesce` waits for a build still running before `C2D_Fini` and `C3D_Fini`.
+- The linear heap of libctru has no lock: the display state (`initDisplay`, lazy in `drawHiRes` before) is allocated in `init`,
+  and every runtime pica3d heap call (texture allocation in `decode` and for the `texscale` copies, eviction, `edgeInit`,
+  `lowInit`, the edge AA buffer, `initDisplay`) holds one `LightLock`.
+- The worker reads the texture/palette slot tables and VRAM through `Gpu3DRenderer::getTexture`/`getPalette`/`readTexture`
+  without synchronisation against `Memory::updateVram`. A VRAMCNT write during the build bumps `vramGen` first; such a
+  speculation is cancelled by the existing validation, and the entries it decoded are marked stale (the texture memory bullet above), so a torn read
+  never reaches a committed frame.
+- `build3d=0` keeps the synchronous build; a PGO instrumented build (`noodsPgoDump`) also uses it.
+
+Measured on the console (DQ9 v2, same binary, `build3d=0` / `1`): 10.2 / 10.2 loops/s. DQ9 is bound by the GPU itself (39-62 ms
+from the submission to `finishFrame` including the wait), which this change does not shorten. SM64 22.0 / 22.8 in the same run.
+
+Verification:
+
+- PC traces of 19 scenes: equal to the previous build (the PC bench has no backend; `pollSpec` returns at once).
+- Console `trace=1` (frame CRCs including the 3D image CRC, CPU state per fetched frame) against design 29: SM64 297 3D frames,
+  transition 271, NSMB 526, B2 278, DQ9 v2 216, Solatorobo v3 212 / v4 182: 0 differences. All speculations commit in these scenes.
+
+Console (fps, 2 rounds, design 29 → this change):
+
+| Scene | before | after |
+|---|---|---|
+| SM64 | 22.30 / 22.30 | 24.44 / 24.43 (+9.6%) |
+| Transition | 20.35 / 20.36 | 22.18 / 22.09 (+8.7%) |
+| NSMB | 35.85 / 35.85 | 35.90 / 35.85 (±0) |
+| B2 | 18.59 / 18.57 | 18.74 / 18.72 (+0.8%) |
+| DQ9 v2 | 10.29 / 10.28 | 10.27 / 10.27 (-0.1%) |
+| Solatorobo v3 | 10.20 / 10.20 | 10.51 / 10.49 (+2.9%) |
+
+Earlier builds of this change measured between +8.9 % and +10.3 % (SM64) and +2.8 % to +3.6 % (Solatorobo); the spread is not
+attributed.

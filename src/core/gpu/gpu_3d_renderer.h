@@ -32,7 +32,7 @@ struct _Polygon;
 class Gpu3DRenderer;
 
 // External 3D renderer (docs/PICA3D_M3_DESIGN.md section 2): the frontend renders the frame and fills the native samples
-struct Render3DFrame {                      // read-only view, valid during renderFrame()
+struct Render3DFrame {                      // read-only view, valid during renderFrame(); a speculation's copy until commit/cancel
     const _Polygon *polygons; int polygonCount;
     const Vertex *vertices; int vertexCount;
     uint16_t disp3DCnt; uint32_t clearColor; uint16_t clearDepth;
@@ -56,6 +56,10 @@ struct Render3DBackend {
     uint32_t (*speculate)(void *user, const Render3DFrame &frame) = nullptr;
     uint32_t (*commit)(void *user, uint32_t handle) = nullptr;
     void (*cancel)(void *user, uint32_t handle) = nullptr;
+    // Optional (design 30): called on the emulation thread once per scanline while a speculative frame is outstanding; a backend
+    // that builds the frame on another thread submits it from here once built. With it, the frame passed to `speculate` is read
+    // until `commit` or `cancel` (its lists and tables are the renderer's speculation copies)
+    void (*poll)(void *user) = nullptr;
 };
 
 // Speculative 3D submission (design 12c): causes of a cancel, and the counters (since the last reset by the frontend)
@@ -76,6 +80,8 @@ public:
     void clearDeferred() { specDeferred = false; }
     void cancelSpec(int cause);             // no-op without a speculative frame
     bool specPending() { return specHandle != 0; }
+    void pollSpec() { if (specHandle && backend->poll) backend->poll(backend->user); }   // design 30
+    uint32_t vramGeneration();                                                           // design 30: Memory::vramGen
     Render3DFrame currentFrame();           // the inputs a render at scanline 215 would read now
     uint32_t backendId = 0;
     std::atomic<int> backendPending{0};     // 1: submitted, not finished; 2: being finished
