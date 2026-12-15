@@ -2435,14 +2435,15 @@ the emulation thread now finishes the frame once the GPU has run it, overlapping
   is pending, the backend has `gpuDone` and lag mode is on.
 - `pollSpec` (each scanline and each `waitLag` iteration, emulation thread) finishes the frame once `gpuDone` reports it.
 - The emulation thread also finishes it (blocking) when it needs it: `getLine` on the emulation thread (lines it draws itself, display
-  capture), and at scanline 192 before `waitLag(191)` (the frontend shows the 3D image after `runCore`, so no late frame is pending
-  between `runCore` calls: save states, exit and the image copies see a finished frame).
+  capture), and at scanline 192 before `waitLag(191)`. `runCore` also returns at CPU halts and wakes, so a late frame can be pending
+  between those calls; but the frame is queued in the 192 handler after the finish, and the frontend's image draw, state save/load and
+  exit happen only once it has fetched a frame, so they see a finished frame.
 - The 2D worker never calls the backend: its `getLine` spins (`yield`) until the emulation thread has finished the frame. The
   emulation thread cannot wait for the worker without polling: `waitLag` (also from `sync2D`, `stopWorkers`) calls `pollSpec`, and
   the GPU finishes the frame on its own, so the spin always ends.
 - A speculation (design 12c) needs `backendPending == 0`. A halt during a late frame is marked (`specDeferred`, as at VCOUNT >= 192,
-  12d Q2) and runs when the late frame is finished (`finishLateNow(true)`); the deferred call at 263 keeps the mark while the frame is
-  pending.
+  12d Q2) and runs when the late frame is finished (`finishLateNow(true)`, on every finish path of a late frame: `pollSpec`,
+  `getLine` on the emulation thread, scanline 192); the deferred call at 263 keeps the mark while the frame is pending.
 
 Verification:
 

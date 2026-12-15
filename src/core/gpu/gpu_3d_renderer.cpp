@@ -136,6 +136,7 @@ uint32_t *Gpu3DRenderer::getLine(int line) {
     if (backendPending.load()) {
         // Design 31: the lagging worker waits for the emulation thread to finish a late frame
         if (finishLate.load() && core->gpu.onWorker()) { while (backendPending.load()) std::this_thread::yield(); }
+        else if (finishLate.load()) finishLateNow(true);   // the emulation thread: a halt marked meanwhile is speculated too
         else finishBackend();
     }
     // Get 2 lines when high-res is enabled, to ensure they're both finished

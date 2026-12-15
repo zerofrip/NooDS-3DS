@@ -1988,7 +1988,7 @@ namespace {
 
     bool gpuDone(void *) {
         // Design 31: the queue of the submitted frame has run (non-blocking). The empty frame that closes a successful check leaves
-        // finishFrame's C3D_FrameBegin nothing to wait for; C3D_GetDrawingTime then reports that empty frame
+        // finishFrame's C3D_FrameBegin nothing to wait for (it fires no queue callback: C3D_GetDrawingTime still reports the render)
         if (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) return false;
         C3D_FrameEnd(GX_CMDLIST_FLUSH);
         return true;
