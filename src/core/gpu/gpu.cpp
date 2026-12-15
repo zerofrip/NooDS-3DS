@@ -820,6 +820,7 @@ void Gpu::stopWorkers() {
     running.store(false);
     joinWorker(thread);
     thread = nullptr;
+    core->gpu3DRenderer.finishLateNow(true);   // design 31: a late frame needs lag mode; it is finished before lag mode ends
     lagMode = false;
     core->memory.guardVram(false);
 }
