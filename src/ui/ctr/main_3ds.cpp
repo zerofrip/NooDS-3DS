@@ -801,12 +801,12 @@ int main() {
     }
 
     logf("exit\n");
+    if (Settings::renderer3D) Pica3D::quiesce();   // design 30: no build on the worker during the heap frees below
     // PGO=gen: writing and merging the profile takes longer than the watchdog's 5 s (it killed the process mid-dump on the console)
     if (noodsPgoDump) { g_wdPause = true; noodsPgoDump(); logf("PGO profile written\n"); }
     if (g_log) fclose(g_log);
     C2D_TextBufDelete(g_textBuf);
     C2D_Fini();
-    if (Settings::renderer3D) Pica3D::quiesce();
     C3D_Fini();
     gfxExit();
     return 0;

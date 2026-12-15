@@ -2389,7 +2389,7 @@ emulation thread.
   reads `Pica3D::debug` through a copy taken in `renderFrame`/`speculate` (the frontend rewrites the word every loop). `finishFrame`
   and texture eviction do not overlap a build (a speculation needs `backendPending == 0`); a state load cancels first.
 - `Pica3D::stage` (read by the watchdog) is written by the build only on the synchronous path.
-- At exit `Pica3D::quiesce` waits for a build still running before `C3D_Fini`.
+- At exit `Pica3D::quiesce` waits for a build still running before `C2D_Fini` and `C3D_Fini`.
 - The linear heap of libctru has no lock: the display state (`initDisplay`, lazy in `drawHiRes` before) is allocated in `init`,
   and every runtime pica3d heap call (texture allocation in `decode` and for the `texscale` copies, eviction, `edgeInit`,
   `lowInit`, the edge AA buffer, `initDisplay`) holds one `LightLock`.

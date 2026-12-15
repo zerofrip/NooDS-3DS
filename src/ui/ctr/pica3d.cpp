@@ -2104,7 +2104,7 @@ static void displayInit() {
 }
 
 void Pica3D::quiesce() {
-    // Design 30: at exit, before C3D_Fini, a speculative build still running on the worker finishes (nothing is submitted)
+    // Design 30: at exit, before C2D_Fini/C3D_Fini, a speculative build still running on the worker finishes (nothing is submitted)
     if (buildState == 1) { LightEvent_Wait(&buildDone); buildState = 2; }
 }
 
