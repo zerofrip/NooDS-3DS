@@ -48,6 +48,7 @@ struct Pica3DStats {
 namespace Pica3D {
     extern Pica3DStats stats;
     bool init();                                      // shader, targets, buffers; false on failure
+    void quiesce();                                   // design 30: waits for a speculative build still running (exit)
     Render3DBackend *backend();
     C3D_Tex *image(uint32_t id);                      // high-resolution 3D image of a returned id (512 x 512, 512 x 384 used)
     void setClipFix(const float m[16]);               // orientation of the offscreen target (TEST T4)

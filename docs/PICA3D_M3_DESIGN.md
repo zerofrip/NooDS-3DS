@@ -2385,12 +2385,14 @@ emulation thread.
   fog table, `batches`, the build outputs and `curSt` (its own statistics, `buildSt`). While it builds, the emulation thread enters
   pica3d only through `poll` (a non-blocking check; the submission follows the build), `commit`/`cancel` (they wait for the worker
   first) and the frontend calls between `runCore` calls (`drawHiRes`, `image`, `overlay`, the per-second statistics and
-  `Pica3D::debug`/`stage`), which use the image copies, the display state and `Pica3D::stats`, not the build state. `finishFrame`
+  `Pica3D::debug`/`stage`), which use the image copies, the display state and `Pica3D::stats`, not the build state. The build
+  reads `Pica3D::debug` through a copy taken in `renderFrame`/`speculate` (the frontend rewrites the word every loop). `finishFrame`
   and texture eviction do not overlap a build (a speculation needs `backendPending == 0`); a state load cancels first.
-- The worker writes `Pica3D::stage` (read by the watchdog) only on the synchronous path.
+- `Pica3D::stage` (read by the watchdog) is written by the build only on the synchronous path.
+- At exit `Pica3D::quiesce` waits for a build still running before `C3D_Fini`.
 - The linear heap of libctru has no lock: the display state (`initDisplay`, lazy in `drawHiRes` before) is allocated in `init`,
-  and every runtime pica3d heap call (texture allocation in `decode`, eviction, `edgeInit`, `lowInit`, the edge AA buffer,
-  `initDisplay`) holds one `LightLock`.
+  and every runtime pica3d heap call (texture allocation in `decode` and for the `texscale` copies, eviction, `edgeInit`,
+  `lowInit`, the edge AA buffer, `initDisplay`) holds one `LightLock`.
 - The worker reads the texture/palette slot tables and VRAM through `Gpu3DRenderer::getTexture`/`getPalette`/`readTexture`
   without synchronisation against `Memory::updateVram`. A VRAMCNT write during the build bumps `vramGen` first; such a
   speculation is cancelled by the existing validation, and the entries it decoded are marked stale (the texture memory bullet above), so a torn read
@@ -2403,19 +2405,19 @@ from the submission to `finishFrame` including the wait), which this change does
 Verification:
 
 - PC traces of 19 scenes: equal to the previous build (the PC bench has no backend; `pollSpec` returns at once).
-- Console `trace=1` (frame CRCs including the 3D image CRC, CPU state per fetched frame) against design 29: SM64 298 3D frames,
-  transition 274, NSMB 543, B2 279, DQ9 v2 221, Solatorobo v3 216 / v4 183: 0 differences. All speculations commit in these scenes.
+- Console `trace=1` (frame CRCs including the 3D image CRC, CPU state per fetched frame) against design 29: SM64 297 3D frames,
+  transition 271, NSMB 526, B2 278, DQ9 v2 216, Solatorobo v3 212 / v4 182: 0 differences. All speculations commit in these scenes.
 
 Console (fps, 2 rounds, design 29 → this change):
 
 | Scene | before | after |
 |---|---|---|
-| SM64 | 22.38 / 22.31 | 24.34 / 24.35 (+8.9%) |
-| Transition | 20.49 / 20.41 | 22.09 / 21.99 (+7.8%) |
-| NSMB | 35.77 / 35.85 | 35.89 / 35.86 (+0.3%) |
-| B2 | 18.63 / 18.58 | 18.67 / 18.65 (+0.3%) |
-| DQ9 v2 | 10.30 / 10.30 | 10.30 / 10.30 (±0) |
-| Solatorobo v3 | 10.19 / 10.21 | 10.49 / 10.48 (+2.8%) |
+| SM64 | 22.30 / 22.30 | 24.44 / 24.43 (+9.6%) |
+| Transition | 20.35 / 20.36 | 22.18 / 22.09 (+8.7%) |
+| NSMB | 35.85 / 35.85 | 35.90 / 35.85 (±0) |
+| B2 | 18.59 / 18.57 | 18.74 / 18.72 (+0.8%) |
+| DQ9 v2 | 10.29 / 10.28 | 10.27 / 10.27 (-0.1%) |
+| Solatorobo v3 | 10.20 / 10.20 | 10.51 / 10.49 (+2.9%) |
 
-The build without the heap lock and with `initDisplay` still lazy measured SM64 +10.3 %, transition +9.3 %, B2 +1.6 %,
-Solatorobo +3.6 % in another session (not attributed; the lock is taken a few times per frame).
+Earlier builds of this change measured between +8.9 % and +10.3 % (SM64) and +2.8 % to +3.6 % (Solatorobo); the spread is not
+attributed.

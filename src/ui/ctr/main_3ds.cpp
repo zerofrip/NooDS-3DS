@@ -806,6 +806,7 @@ int main() {
     if (g_log) fclose(g_log);
     C2D_TextBufDelete(g_textBuf);
     C2D_Fini();
+    if (Settings::renderer3D) Pica3D::quiesce();
     C3D_Fini();
     gfxExit();
     return 0;

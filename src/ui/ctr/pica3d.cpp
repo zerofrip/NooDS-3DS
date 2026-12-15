@@ -51,6 +51,7 @@ extern "C" void noodsPgoDump(void) __attribute__((weak));
 // Design 30: libctru's linear (and VRAM) heap has no lock, and the build worker allocates textures (decode). Every pica3d heap call
 // that can run while the emulation thread or the worker may be in another one holds this lock (initDisplay runs in init)
 static LightLock heapLock;
+static int bDebug = 0;   // design 30: Pica3D::debug as of the frame's renderFrame/speculate, read by the build
 struct HeapGuard { HeapGuard() { LightLock_Lock(&heapLock); } ~HeapGuard() { LightLock_Unlock(&heapLock); } };
 
 namespace {
@@ -417,7 +418,9 @@ namespace {
                 TexEntry &e = it->second;
                 int W = 2 * j.w, H = 2 * j.h;
                 bool ok = e.hiAlloc;
-                if (!ok && C3D_TexInit(&e.hi, W, H, GPU_RGBA8)) {
+                bool hiOk = false;
+                if (!ok) { HeapGuard g; hiOk = C3D_TexInit(&e.hi, W, H, GPU_RGBA8); }
+                if (hiOk) {
                     C3D_TexSetFilter(&e.hi, GPU_NEAREST, GPU_NEAREST);
                     e.hiAlloc = ok = true;
                     e.bytes += W * H * 4;
@@ -466,7 +469,7 @@ namespace {
             if (rescan) { e.noScaleUntil = 0; e.lastDecode = 0; st.texScaleRescan++; }   // lastDecode 0: the rescan is not a change (animation check)
             if (!e.ok || h != e.hash || rescan || e.stale) {
                 uint64_t t1 = svcGetSystemTick();
-                Pica3D::stage = 105;
+                if (curSt == &Pica3D::stats) Pica3D::stage = 105;   // not from the build worker (design 30)
                 if (!decode(r, p, e)) return nullptr;
                 e.hash = h;
                 e.stale = false;
@@ -534,7 +537,7 @@ namespace {
         // position) + the fit at the vertex. debug 2: d = (0.5, yc) (before design 19)
         double dxk[10], dyk[10];
         for (int k = 0; k < n; k++) { dxk[k] = 0.5; dyk[k] = yc; }
-        if (!(Pica3D::debug & 2)) {
+        if (!(bDebug & 2)) {
             // Single precision, one reciprocal per edge and per row (the VFP11 divides cost 29 cycles in double, 15 in single)
             float fx0 = (float)x0, fy0 = (float)y0, ymin = (float)v[0]->y, ymax = ymin;
             float ex[10], ey[10], iey[10], ax[10], ay[10];   // edge j from a (above) to b: a, b - a, 1 / (b.y - a.y); ey 0: horizontal
@@ -613,7 +616,7 @@ namespace {
         auto gy = [&](double a1, double a2) { return (x1 * a2 - x2 * a1) * id; };
         bool flat = true;
         for (int k = 1; k < n; k++) flat &= v[k]->w == v[0]->w;
-        if (flat || (Pica3D::debug & 1048576)) {
+        if (flat || (bDebug & 1048576)) {
             // Affine: with all w equal the rule below gives this (q = 1, no clip scaling, no nudge). debug 1048576: for every polygon
             double sa = v[1]->s - v[0]->s, sb = v[2]->s - v[0]->s, ta = v[1]->t - v[0]->t, tb = v[2]->t - v[0]->t;
             double gsx = gx(sa, sb), gsy = gy(sa, sb), gtx = gx(ta, tb), gty = gy(ta, tb);
@@ -636,7 +639,7 @@ namespace {
         // overworld state 3-6 % different instead of 0.33 %: there NooDS's own values lie just below texel boundaries
         double spread = qmax / qmin - 1, e = 0.25 * (spread < 1 ? spread : 1);
         // s - s' = (grad(r).d - s * grad(q).d) / (q - grad(q).d), the same as s - (r - grad(r).d) / (q - grad(q).d)
-        bool scale = !noScale && !(Pica3D::debug & 2097152);
+        bool scale = !noScale && !(bDebug & 2097152);
         for (int k = 0; k < n; k++) {
             double gq = gqx * dxk[k] + gqy * dyk[k], gr = grx * dxk[k] + gry * dyk[k], gu = gux * dxk[k] + guy * dyk[k];
             double qq = q[k] - gq, den = qq > 0.5 * q[k] ? qq : 0.5 * q[k], r = 1.0 / den;
@@ -741,10 +744,10 @@ namespace {
         bool hasShadow = false;
         for (int i = 0; i < f.polygonCount && !hasShadow; i++) hasShadow = f.polygons[i].mode == 3;
         // Fog post-pass (design 16): DISP3DCNT bit 7 without bit 6 ("alpha only"); debug 16384 leaves it out (speed comparison)
-        bool fogOn = (f.disp3DCnt & BIT(7)) && !(Pica3D::debug & 16384);
+        bool fogOn = (f.disp3DCnt & BIT(7)) && !(bDebug & 16384);
         bool fogPass = fogOn && !(f.disp3DCnt & BIT(6));
         // Edge marking (design 17): DISP3DCNT bit 5; debug 524288 leaves it out (speed comparison)
-        bool edgePass = (f.disp3DCnt & BIT(5)) && !(Pica3D::debug & 524288);
+        bool edgePass = (f.disp3DCnt & BIT(5)) && !(bDebug & 524288);
         if (edgePass && !edgeReady) { st.edgeDE9++; edgePass = false; }   // edgeInit: renderFrame or speculate, before the build
         // Deviation counters D1-D6 (design 14). D2: NooDS's per-scanline mask group state mirrored on the CPU
         static bool lineBits[192], lineMask[192];
@@ -834,7 +837,7 @@ namespace {
                 // the PICA covered an extra row under nearly horizontal top edges, with texture coordinates outside the polygon (Pokemon B2
                 // state of 2026-12-01: a dark one-row line, the texture's opposite edge). Not a full half row: a centre exactly on an
                 // axis-aligned edge is outside for the PICA, so 0.5 lost the top rows (gx3dtests T1-T7). debug 1024: no shift
-                float ys = (Pica3D::debug & 1024) ? 0.0f : 7.0f / 16.0f;
+                float ys = (bDebug & 1024) ? 0.0f : 7.0f / 16.0f;
                 if (te) {
                     float x0 = v[0]->x, y0 = v[0]->y, x1 = v[1]->x - x0, y1 = v[1]->y - y0, x2 = v[2]->x - x0, y2 = v[2]->y - y0;
                     float det = x1 * y2 - x2 * y1;
@@ -871,7 +874,7 @@ namespace {
                             // The DS depth can be negative (nearest; Pokemon B2 battle sprites at z = -512, which the unsigned
                             // conversion put far outside the clip range): clamped to the 24-bit depth range
                             int32_t zc = std::min<int32_t>(std::max<int32_t>(s->z, 0), 0xFFFFFF);
-                            o.z = (Pica3D::debug & 4) ? -0.5f * w : -((float)zc / 16777216.0f) * w;
+                            o.z = (bDebug & 4) ? -0.5f * w : -((float)zc / 16777216.0f) * w;
                         }
                         o.w = w;
                         o.r = ((s->color >> 0) & 0x3F) / 63.0f;
@@ -1847,7 +1850,8 @@ namespace {
     uint32_t renderFrame(void *, const Render3DFrame &f, uint32_t *out) {
         if (!ready) return 0;
         bool edgePass = (f.disp3DCnt & BIT(5)) && !(Pica3D::debug & 524288);   // edgeInit allocates C3D targets: never on the worker
-        if (edgePass && !edgeTried) { edgeTried = true; edgeReady = edgeInit(); }
+        if (edgePass && !edgeTried) { HeapGuard g; edgeTried = true; edgeReady = edgeInit(); }
+        bDebug = Pica3D::debug;
         buildFrame(f, Pica3D::stats);
         return submitFrame(f, out, Pica3D::stats);
     }
@@ -1930,6 +1934,7 @@ namespace {
             bool edgePass = (f.disp3DCnt & BIT(5)) && !(Pica3D::debug & 524288);
             if (edgePass && !edgeTried) { HeapGuard g; edgeTried = true; edgeReady = edgeInit(); }
             buildF = f;
+            bDebug = Pica3D::debug;   // the build reads its own copy (the frontend rewrites the word every loop)
             buildSt = Pica3DStats();
             buildGen = f.renderer->vramGeneration();
             spec.id = pn; spec.prevNext = pn; spec.prevLast = pl;
@@ -2096,6 +2101,11 @@ static bool initDisplay() {
 
 static void displayInit() {
     if (!dispTried) { dispTried = true; HeapGuard g; dispReady = initDisplay(); }
+}
+
+void Pica3D::quiesce() {
+    // Design 30: at exit, before C3D_Fini, a speculative build still running on the worker finishes (nothing is submitted)
+    if (buildState == 1) { LightEvent_Wait(&buildDone); buildState = 2; }
 }
 
 void Pica3D::drawHiRes(uint32_t id, const uint8_t *mask, float x, float y, float scale, int screenWidth) {
