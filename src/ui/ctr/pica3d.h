@@ -67,6 +67,7 @@ namespace Pica3D {
     extern int edgeLow;                               // options.txt edgelo=1 (read by init): edge marking at 256 x 192 (design 24, default 1)
     const char *texScaleLine(double ticksPerMs, double frames);   // the per-second texscale log line ("" when off)
     extern int texScale;                              // options.txt texscale=1 (read by init): xBRZ 2x copies of the textures (default 0: off)
+    extern int lateFinish;                            // options.txt late3d=0|1 (read by init): design 31 late finish (default 1)
     extern int asyncBuild;                            // options.txt build3d=0|1 (read by init): speculative frames built on core 2 (design 30, default 1)
     extern int texScaleBudgetUs;                      // options.txt texscalems=N: scaling time per 3D frame (default 3 ms)
     extern volatile int stage;                        // last step reached (watchdog log)                                 // bit 0: depth test always; bit 1: viewport 512 x 512; bit 2: z = -w / 2

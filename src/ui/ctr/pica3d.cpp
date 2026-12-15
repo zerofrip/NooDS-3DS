@@ -47,6 +47,7 @@ int Pica3D::edgeLow = 1;   // design 24, default on since 2026-12-13 (owner); ed
 int Pica3D::texScaleBudgetUs = 3000;
 volatile int Pica3D::stage = 0;
 int Pica3D::asyncBuild = 1;   // design 30: options.txt build3d=0 builds a speculative frame on the emulation thread
+int Pica3D::lateFinish = 1;   // design 31: options.txt late3d=0 finishes every frame at the end of the DS frame
 extern "C" void noodsPgoDump(void) __attribute__((weak));
 // Design 30: libctru's linear (and VRAM) heap has no lock, and the build worker allocates textures (decode). Every pica3d heap call
 // that can run while the emulation thread or the worker may be in another one holds this lock (initDisplay runs in init)
@@ -1985,6 +1986,14 @@ namespace {
         lastId = spec.prevLast;
     }
 
+    bool gpuDone(void *) {
+        // Design 31: the queue of the submitted frame has run (non-blocking). The empty frame that closes a successful check leaves
+        // finishFrame's C3D_FrameBegin nothing to wait for (it fires no queue callback: C3D_GetDrawingTime still reports the render)
+        if (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) return false;
+        C3D_FrameEnd(GX_CMDLIST_FLUSH);
+        return true;
+    }
+
     void finishFrame(void *, uint32_t *out) {
         // Wait for the submitted render, transfer and copy, then write the native samples
         Pica3DStats &st = Pica3D::stats;
@@ -2041,6 +2050,7 @@ bool Pica3D::init() {
             if (sscanf(line, "texscale=%d", &v) == 1) texScale = v;
             else if (sscanf(line, "edgelo=%d", &v) == 1) edgeLow = v;   // design 24: edge marking at 256 x 192 (default 1)
             else if (sscanf(line, "build3d=%d", &v) == 1) asyncBuild = v;   // design 30: speculative frames built on core 2 (default 1)
+            else if (sscanf(line, "late3d=%d", &v) == 1) lateFinish = v;   // design 31: late finish with a lagging 2D worker (default 1)
             else if (sscanf(line, "texscalems=%d", &v) == 1) texScaleBudgetUs = (v < 0 ? 0 : v > 1000 ? 1000 : v) * 1000;
         }
         fclose(of);
@@ -2069,6 +2079,7 @@ bool Pica3D::init() {
     be.commit = commit;
     be.cancel = cancel;
     be.poll = poll;
+    be.gpuDone = lateFinish ? gpuDone : nullptr;
     be.user = nullptr;
     if (noodsPgoDump) asyncBuild = 0;   // PGO=gen: libgcov's thread-local state faults on core 2 (as the 2D worker)
     displayInit();   // design 30: allocates; before any build can run on the worker (it was lazy in drawHiRes)

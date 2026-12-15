@@ -48,6 +48,16 @@ static void *startWorker(Gpu *gpu, void (Gpu::*fn)(), bool second = false) {
 #endif
 }
 
+bool Gpu::onWorker() {
+#ifdef __3DS__
+    Thread t = threadGetCurrent();
+    return t && (t == (Thread)thread || t == (Thread)threadB);
+#else
+    std::thread::id id = std::this_thread::get_id();
+    return (thread && ((std::thread *)thread)->get_id() == id) || (threadB && ((std::thread *)threadB)->get_id() == id);
+#endif
+}
+
 static void joinWorker(void *t) {
 #ifdef __3DS__
     threadJoin((Thread)t, U64_MAX);
@@ -554,6 +564,7 @@ void Gpu::scanline355() {
     switch (++vCount) {
     case 192: // End of visible scanlines
         // Stop the threads now that the frame has been drawn (a lagging worker's remaining lines are drawn first, with this thread's help)
+        core->gpu3DRenderer.finishLateNow(true);   // design 31: a late 3D frame is finished by now (the frontend shows its image)
         if (lagMode) waitLag(191);
         if (thread) {
             running.store(false);
@@ -666,14 +677,7 @@ void Gpu::scanline355() {
         core->gpu2D[0].reloadRegisters();
         core->gpu2D[1].reloadRegisters();
 
-        // A 3D backend's frame (submitted 48 scanlines ago) is finished here, on the emulation thread, before line 0 is drawn
-        if (core->gpu3DRenderer.backendPending.load())
-            core->gpu3DRenderer.finishBackend();
-
-        // Design 12d Q2: a halt at VCOUNT 192 or later is speculated now, its pending frame being finished
-        core->gpu3DRenderer.speculate(true);
-
-        // Start the 2D thread if enabled
+        // Start the 2D thread if enabled (it draws a line only once scanline 256 has queued it)
         if (Settings::threaded2D && frames == 0 && !thread) {
             running.store(true);
             bool lag = Settings::lag2D > 0 && Settings::threaded2D == 1 && !core->memory.tcmInVram();   // design 26
@@ -683,6 +687,14 @@ void Gpu::scanline355() {
             if (lagMode) core->memory.guardVram(true);
             if (thread && Settings::threaded2D == 2) threadB = startWorker(this, &Gpu::drawThreadedB, true);
         }
+
+        // A 3D backend's frame (submitted 48 scanlines ago) is finished here, on the emulation thread, before line 0 is drawn; design 31:
+        // with a lagging worker later, once the GPU has run it
+        if (core->gpu3DRenderer.backendPending.load() && !core->gpu3DRenderer.deferFinish())
+            core->gpu3DRenderer.finishBackend();
+
+        // Design 12d Q2: a halt at VCOUNT 192 or later is speculated now, its pending frame being finished (design 31: or once finished)
+        core->gpu3DRenderer.speculate(true);
         break;
     }
 

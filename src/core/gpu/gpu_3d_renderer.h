@@ -60,6 +60,9 @@ struct Render3DBackend {
     // that builds the frame on another thread submits it from here once built. With it, the frame passed to `speculate` is read
     // until `commit` or `cancel` (its lists and tables are the renderer's speculation copies)
     void (*poll)(void *user) = nullptr;
+    // Optional (design 31): non-blocking, on the emulation thread: true once the GPU has run the submitted frame (finishFrame will not
+    // wait). With it, a lagging 2D worker (design 26) lets the frame finish after line 0 instead of at the end of the frame
+    bool (*gpuDone)(void *user) = nullptr;
 };
 
 // Speculative 3D submission (design 12c): causes of a cancel, and the counters (since the last reset by the frontend)
@@ -80,7 +83,15 @@ public:
     void clearDeferred() { specDeferred = false; }
     void cancelSpec(int cause);             // no-op without a speculative frame
     bool specPending() { return specHandle != 0; }
-    void pollSpec() { if (specHandle && backend->poll) backend->poll(backend->user); }   // design 30
+    // Design 30: submits a speculative frame built on another thread; design 31: finishes a late frame once the GPU has run it.
+    // Emulation thread, once per scanline and while it waits for the lagging 2D worker
+    void pollSpec() {
+        if (specHandle && backend->poll) backend->poll(backend->user);
+        if (finishLate.load(std::memory_order_relaxed) && backend->gpuDone(backend->user)) finishLateNow(true);
+    }
+    bool deferFinish();                     // design 31: at the end of the frame, instead of finishBackend; false: not deferrable
+    void finishLateNow(bool spec);          // design 31: finishes a late frame (blocking); spec: run a halt marked meanwhile
+    std::atomic<bool> finishLate{false};    // design 31: the pending frame finishes after line 0 (set and cleared by the emulation thread)
     uint32_t vramGeneration();                                                           // design 30: Memory::vramGen
     Render3DFrame currentFrame();           // the inputs a render at scanline 215 would read now
     uint32_t backendId = 0;

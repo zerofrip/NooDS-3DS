@@ -114,10 +114,31 @@ void Gpu3DRenderer::finishBackend() {
         backendPending.store(0);
     }
     while (backendPending.load() == 2) std::this_thread::yield();
+    finishLate.store(false);
+}
+
+bool Gpu3DRenderer::deferFinish() {
+    // Design 31: with a lagging 2D worker the 3D lines are read later than line 0; the emulation thread finishes the frame once the
+    // GPU has run it (pollSpec), or when it needs it itself (getLine, V-blank, the next render). The worker never finishes it: the
+    // backend's calls stay on the emulation thread
+    if (!backendPending.load() || !backend->gpuDone || !core->gpu.lagActive()) return false;
+    finishLate.store(true);
+    return true;
+}
+
+void Gpu3DRenderer::finishLateNow(bool spec) {
+    if (!finishLate.load()) return;
+    finishBackend();
+    if (spec) speculate(true);   // a halt marked while the frame was pending (12d Q2's path)
 }
 
 uint32_t *Gpu3DRenderer::getLine(int line) {
-    if (backendPending.load()) finishBackend();
+    if (backendPending.load()) {
+        // Design 31: the lagging worker waits for the emulation thread to finish a late frame
+        if (finishLate.load() && core->gpu.onWorker()) { while (backendPending.load()) std::this_thread::yield(); }
+        else if (finishLate.load()) finishLateNow(true);   // the emulation thread: a halt marked meanwhile is speculated too
+        else finishBackend();
+    }
     // Get 2 lines when high-res is enabled, to ensure they're both finished
     if (resShift) {
         uint32_t *data = getLine1(line * 2);
@@ -175,6 +196,7 @@ void Gpu3DRenderer::speculate(bool deferred) {
         // Design 12d Q2: a halt marked at VCOUNT 192 or later, at the start of the next frame (its pending frame was finished just
         // before); the geometry engine is still halted (only the swap at 192 un-halts it)
         if (!specDeferred) return;
+        if (finishLate.load()) return;   // design 31: the late frame is still pending; its finish runs this (the mark is kept)
         specDeferred = false;
         if (!core->gpu3D.shouldSwap()) return;
     }
@@ -183,7 +205,7 @@ void Gpu3DRenderer::speculate(bool deferred) {
     if (!Settings::spec3D || Settings::frameskip != 0 || !usesBackend() || !backend->finishFrame || !backend->speculate ||
         Settings::dump3DFull == 3 || Settings::dump3DFull == 4)
         return;
-    if (!deferred && core->gpu.readVCount() >= 192) {
+    if (!deferred && (core->gpu.readVCount() >= 192 || finishLate.load())) {   // design 31: or a late frame still pending
         // 12d Q2: the frame of the coming 215 may be rendered or pending; the halt waits for line 0. Marking does not cancel an
         // outstanding speculative frame (it is validated at the coming 215)
         specDeferred = true;
