@@ -2322,3 +2322,39 @@ Console (fps, 2 rounds, b969367 → this change):
 | B2 | 18.15 / 18.19 | 18.36 / 18.40 (+1.2%) |
 | DQ9 v2 | 10.20 / 10.12 | 10.32 / 10.32 (+1.6%) |
 | Solatorobo v3 | 10.07 / 10.12 | 10.16 / 10.24 (+1.0%) |
+
+## 29. Divider/square root word writes (2026-12-15)
+
+After design 28 the B2 scene still sends every divider save/restore word through the `ioWrite9` register switch (6 % of the wall
+time in `io9write`). `writeFallback` (ARM9, I/O, outside GBA mode) now passes a 32-bit write to a writable word of
+0x4000280-0x40002BF straight to `DivSqrt`, with the masks the switch passes: DIVCNT and SQRTCNT (16-bit) get `0xFFFF` and the low
+half (the switch has no register at +2), DIVNUMER/DIVDENOM/SQRTPARAM get the full mask. The result words and the words with no
+register keep the switch path (unknown-write warning). The block is neither a 2D register (no design 26 sync) nor an engine B
+register (no `noteIoB`).
+
+A matching read path (word reads of the same block straight from `DivSqrt`) was measured and dropped: B2 +0.3 %, Solatorobo v3
+-2.3 % / -3.3 % (10.23 / 10.22 -> 9.99 / 9.88; with the write path as well -2.1 %), a scene that barely reads the block; INFERENCE: code placement in `readFallback`.
+
+Verification:
+
+- PC traces of 19 scenes: equal to the previous build with `THREAD2D=0`, and with `THREAD2D=1` in the lag mode (lag 191) equal to
+  the previous build and to one thread.
+- B2 state, save in the middle of a frame: the saved states are byte-identical; 300 frames after the save and after the load: 0
+  differences.
+
+Correction to the trace runs of sections 26-28: the PC bench (`noods-bench/bench.cpp`) never set `Settings::lag2D`, whose core
+default is 0, so its `THREAD2D=1 LAG2D=191` runs were the line-by-line threaded mode, not the lag mode. That mode is not
+deterministic (section 26: jittests, spectests, NSMB boot, skiptests); ThreadSanitizer shows the cause (the ARM9 writes BG VRAM
+through the write map while `drawThreaded` reads it). A copy of the bench that sets `lag2D` from `LAG2D`
+(`keep/mkbench_lag.sh`, measurement only) gives the lag-mode traces above; design 28 there is also equal to one thread in all 19.
+
+Console (fps, 2 rounds, design 28 → this change):
+
+| Scene | before | after |
+|---|---|---|
+| SM64 | 22.27 / 22.26 | 22.36 / 22.31 (+0.3%) |
+| Transition | 20.41 / 20.41 | 19.64 / 20.59 (round 1 outlier; round 2 +0.9%) |
+| NSMB | 35.84 / 35.86 | 34.69 / 35.94 (round 1 outlier; round 2 +0.2%) |
+| B2 | 18.37 / 18.41 | 18.60 / 18.54 (+1.0%) |
+| DQ9 v2 | 10.29 / 10.33 | 10.33 / 10.31 (±0) |
+| Solatorobo v3 | 10.23 / 10.22 | 10.25 / 10.22 (±0) |

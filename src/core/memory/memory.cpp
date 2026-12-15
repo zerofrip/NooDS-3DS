@@ -987,6 +987,21 @@ template <typename T> void Memory::writeFallback(bool arm7, uint32_t address, T 
                 core->gpu3D.writeGxFifo(0xFFFFFFFF, value);
                 return;
             }
+            // Design 29: a word written to a writable divider/square root register goes straight to DivSqrt with the masks of the
+            // switch (the 16-bit DIVCNT and SQRTCNT get the low half); the block is neither a 2D nor an engine B register
+            if (sizeof(T) == 4 && (address & 0xFFFFFFC0) == 0x4000280 && !core->gbaMode) {
+                DivSqrt &ds = core->divSqrt;
+                switch ((address >> 2) & 0xF) {
+                    case 0x0: ds.writeDivCnt(0xFFFF, value); return;
+                    case 0x4: ds.writeDivNumerL(0xFFFFFFFF, value); return;
+                    case 0x5: ds.writeDivNumerH(0xFFFFFFFF, value); return;
+                    case 0x6: ds.writeDivDenomL(0xFFFFFFFF, value); return;
+                    case 0x7: ds.writeDivDenomH(0xFFFFFFFF, value); return;
+                    case 0xC: ds.writeSqrtCnt(0xFFFF, value); return;
+                    case 0xE: ds.writeSqrtParamL(0xFFFFFFFF, value); return;
+                    case 0xF: ds.writeSqrtParamH(0xFFFFFFFF, value); return;
+                }
+            }
             ioWrite9<T>(address, value);
             return;
 
