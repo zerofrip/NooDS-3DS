@@ -48,6 +48,10 @@ int Pica3D::texScaleBudgetUs = 3000;
 volatile int Pica3D::stage = 0;
 int Pica3D::asyncBuild = 1;   // design 30: options.txt build3d=0 builds a speculative frame on the emulation thread
 extern "C" void noodsPgoDump(void) __attribute__((weak));
+// Design 30: libctru's linear (and VRAM) heap has no lock, and the build worker allocates textures (decode). Every pica3d heap call
+// that can run while the emulation thread or the worker may be in another one holds this lock (initDisplay runs in init)
+static LightLock heapLock;
+struct HeapGuard { HeapGuard() { LightLock_Lock(&heapLock); } ~HeapGuard() { LightLock_Unlock(&heapLock); } };
 
 namespace {
     // CHOICE (console GPU hangs with one interleaved 40-byte buffer, 2026-11-30): the layout TWL-HD used on the console,
@@ -316,7 +320,7 @@ namespace {
     // DS row t is stored at texture row t, and the vertex v coordinate is 1 - t / size (as uploadScreen in main_3ds)
     bool decode(Gpu3DRenderer *r, const _Polygon &p, TexEntry &e) {
         if (!e.ok) {
-            if (!C3D_TexInit(&e.tex, p.sizeS, p.sizeT, GPU_RGBA8)) return false;
+            { HeapGuard g; if (!C3D_TexInit(&e.tex, p.sizeS, p.sizeT, GPU_RGBA8)) return false; }
             C3D_TexSetFilter(&e.tex, GPU_NEAREST, GPU_NEAREST);
             e.ok = true;
             e.bytes = p.sizeS * p.sizeT * 4;
@@ -649,6 +653,7 @@ namespace {
         if (texBytesTotal <= TEX_BUDGET) return;
         for (auto it = texCache.begin(); it != texCache.end() && texBytesTotal > TEX_BUDGET * 3 / 4; ) {
             if (frameCounter - it->second.lastUse > 60 && it->second.ok) {
+                HeapGuard g;
                 C3D_TexDelete(&it->second.tex);
                 if (it->second.hiAlloc) C3D_TexDelete(&it->second.hi);
                 texBytesTotal -= it->second.bytes;
@@ -722,7 +727,8 @@ namespace {
     Batch batches[4096];   // the frame's batches (a static of renderFrame before design 30)
 
     void buildFrame(const Render3DFrame &f, Pica3DStats &st) {
-        Pica3D::stage = 100;
+        bool mainThread = &st == &Pica3D::stats;   // the worker builds into its own statistics and leaves the watchdog's stage alone
+        if (mainThread) Pica3D::stage = 100;
         uint64_t t0 = svcGetSystemTick();
         curSt = &st;
         st.frames++;
@@ -739,8 +745,7 @@ namespace {
         bool fogPass = fogOn && !(f.disp3DCnt & BIT(6));
         // Edge marking (design 17): DISP3DCNT bit 5; debug 524288 leaves it out (speed comparison)
         bool edgePass = (f.disp3DCnt & BIT(5)) && !(Pica3D::debug & 524288);
-        if (edgePass && !edgeTried) { edgeTried = true; edgeReady = edgeInit(); }
-        if (edgePass && !edgeReady) { st.edgeDE9++; edgePass = false; }
+        if (edgePass && !edgeReady) { st.edgeDE9++; edgePass = false; }   // edgeInit: renderFrame or speculate, before the build
         // Deviation counters D1-D6 (design 14). D2: NooDS's per-scanline mask group state mirrored on the CPU
         static bool lineBits[192], lineMask[192];
         if (hasShadow) { memset(lineBits, 0, sizeof(lineBits)); memset(lineMask, 0, sizeof(lineMask)); }
@@ -950,7 +955,7 @@ namespace {
             if (wireSeen) st.edgeDE10++;
             if (de11) st.edgeDE11++;
         }
-        Pica3D::stage = 110;
+        if (mainThread) Pica3D::stage = 110;
         GSPGPU_FlushDataCache(vbuf, nv * sizeof(Vtx));
         GSPGPU_FlushDataCache(tbuf, nv * sizeof(VtxTc));
         st.buildTicks += svcGetSystemTick() - t0;
@@ -973,7 +978,7 @@ namespace {
 
         Pica3D::stage = 120;
         // Design 24: allocated outside the frame (C3D_RenderTargetDelete on a failure path panics inside one), as edgeInit
-        if (edgePass && edgeGroups && Pica3D::edgeLow && !lowTried) { lowTried = true; lowReady = lowInit(); }
+        if (edgePass && edgeGroups && Pica3D::edgeLow && !lowTried) { HeapGuard g; lowTried = true; lowReady = lowInit(); }
         C3D_FrameBegin(0);
         // Clear: the DS clear colour and alpha (RGB5, alpha 5), depth, stencil. Stencil (design 14): bits 0-6 a state code, 0 stored
         // alpha 0, 1 alpha non-zero without a translucent ID, 2 + ID last written by a translucent polygon with that ID; bit 7 the shadow
@@ -1399,7 +1404,7 @@ namespace {
             bool aa = (f.disp3DCnt & BIT(4)) && !(Pica3D::debug & 8388608);
             if (aa && !bTried) {
                 bTried = true;
-                bReady = C3D_TexInitVRAM(&eBack, ETS, ETS, GPU_RGBA8);
+                { HeapGuard g; bReady = C3D_TexInitVRAM(&eBack, ETS, ETS, GPU_RGBA8); }
                 if (bReady) { C3D_TexSetFilter(&eBack, GPU_NEAREST, GPU_NEAREST); C3D_TexSetWrap(&eBack, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE); }
             }
             if (aa && !bReady) { aa = false; st.edgeDE2b++; }
@@ -1841,6 +1846,8 @@ namespace {
 
     uint32_t renderFrame(void *, const Render3DFrame &f, uint32_t *out) {
         if (!ready) return 0;
+        bool edgePass = (f.disp3DCnt & BIT(5)) && !(Pica3D::debug & 524288);   // edgeInit allocates C3D targets: never on the worker
+        if (edgePass && !edgeTried) { edgeTried = true; edgeReady = edgeInit(); }
         buildFrame(f, Pica3D::stats);
         return submitFrame(f, out, Pica3D::stats);
     }
@@ -1921,7 +1928,7 @@ namespace {
         if (ready && asyncReady()) {
             // Design 30: edgeInit allocates C3D targets, so it runs here as the build would run it; the id is the one submitFrame takes
             bool edgePass = (f.disp3DCnt & BIT(5)) && !(Pica3D::debug & 524288);
-            if (edgePass && !edgeTried) { edgeTried = true; edgeReady = edgeInit(); }
+            if (edgePass && !edgeTried) { HeapGuard g; edgeTried = true; edgeReady = edgeInit(); }
             buildF = f;
             buildSt = Pica3DStats();
             buildGen = f.renderer->vramGeneration();
@@ -2016,7 +2023,10 @@ namespace {
     }
 }
 
+static void displayInit();
+
 bool Pica3D::init() {
+    LightLock_Init(&heapLock);
     // options.txt texscale=0|1 and texscalems=N (docs/TEXSCALE_3DS.md), read here rather than in main_3ds's readOptions: that
     // function is inlined into main(), and new branches there would cost main() its PGO profile
     if (FILE *of = fopen("sdmc:/noods/options.txt", "r")) {
@@ -2056,6 +2066,7 @@ bool Pica3D::init() {
     be.poll = poll;
     be.user = nullptr;
     if (noodsPgoDump) asyncBuild = 0;   // PGO=gen: libgcov's thread-local state faults on core 2 (as the 2D worker)
+    displayInit();   // design 30: allocates; before any build can run on the worker (it was lazy in drawHiRes)
     ready = true;
     return true;
 }
@@ -2083,9 +2094,13 @@ static bool initDisplay() {
     return dquad != nullptr;
 }
 
+static void displayInit() {
+    if (!dispTried) { dispTried = true; HeapGuard g; dispReady = initDisplay(); }
+}
+
 void Pica3D::drawHiRes(uint32_t id, const uint8_t *mask, float x, float y, float scale, int screenWidth) {
     if (Pica3D::debug & 8) return;          // debug: no merge
-    if (!dispTried) { dispTried = true; dispReady = initDisplay(); }
+    displayInit();
     C3D_Tex *img = Pica3D::image(id);
     if (!img || !dispReady) return;
     // Mask: A8, 255 where the composited native pixel came from the 3D layer (F4), Morton order, row y at texture row y

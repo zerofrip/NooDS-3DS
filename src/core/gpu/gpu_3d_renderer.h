@@ -32,7 +32,7 @@ struct _Polygon;
 class Gpu3DRenderer;
 
 // External 3D renderer (docs/PICA3D_M3_DESIGN.md section 2): the frontend renders the frame and fills the native samples
-struct Render3DFrame {                      // read-only view, valid during renderFrame()
+struct Render3DFrame {                      // read-only view, valid during renderFrame(); a speculation's copy until commit/cancel
     const _Polygon *polygons; int polygonCount;
     const Vertex *vertices; int vertexCount;
     uint16_t disp3DCnt; uint32_t clearColor; uint16_t clearDepth;
