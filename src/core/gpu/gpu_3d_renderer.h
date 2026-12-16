@@ -91,7 +91,7 @@ public:
     }
     bool deferFinish();                     // design 31: at the end of the frame, instead of finishBackend; false: not deferrable
     void finishLateNow(bool spec);          // design 31: finishes a late frame (blocking); spec: run a halt marked meanwhile
-    std::atomic<bool> finishLate{false};    // design 31: the pending frame finishes after line 0 (set and cleared by the emulation thread)
+    std::atomic<bool> finishLate{false};    // design 31: the pending frame finishes after line 0 (set by the emulation thread; finishBackend clears it)
     uint32_t vramGeneration();                                                           // design 30: Memory::vramGen
     Render3DFrame currentFrame();           // the inputs a render at scanline 215 would read now
     uint32_t backendId = 0;

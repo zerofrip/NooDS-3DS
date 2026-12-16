@@ -2462,3 +2462,8 @@ Console (loops/s, 2 rounds, same binary `late3d=0` / `1`):
 | DQ9 v2 | 10.32 / 10.31 | 11.22 / 11.23 (+8.8%) |
 
 DQ9 v2 GPU wait per 3D frame: 13.35 / 12.79 ms (late3d=0) → 0.60 / 0.60 ms.
+
+Follow-up (review notes): `Gpu::stopWorkers` (state load, GBA mode, a TCM moved into VRAM) finishes a late frame after the join,
+before lag mode ends (`sync2D` polls only while lines are outstanding, and a late frame needs lag mode); `Core::enterGbaMode` now
+cancels the speculative frame after `stopWorkers`, whose late finish may start one (state load already used this order). Console
+traces: equal to design 29 in 7 scenes.
