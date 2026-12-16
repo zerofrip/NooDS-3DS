@@ -2480,11 +2480,12 @@ scanline 263.
   with the LCDs on, the frame queued at 192 has no buffer of its own; `borrowTop` names the engine of the first half and the halves
   are read from `gpu2D[borrowTop]` and `gpu2D[!borrowTop]`.
 - `Gpu::materialize` copies every queued borrowed frame into a (recycled, design 12o) buffer: at scanline 263 before the next frame is
-  drawn, on entering GBA mode (its scanlines draw into the same framebuffers) and at the start of `getFrame`. A frame fetched in time
-  is never copied.
+  drawn, on entering GBA mode (its scanlines draw into the same framebuffers), on a state load (the loaded `vCount` or GBA mode may
+  draw before the fetch) and at the start of `getFrame`. A frame fetched in time by `getFrameNative` (the 3D backend's path) is never
+  copied; `getFrame` (3DS without the backend) still copies every frame, as before.
 - `getFrameNative` reads a borrowed half from its engine (the comparison with the previous frame and the conversion are unchanged)
   and recycles only a buffer of its own. The draw-version keys (design 12o) are computed at 192 as before.
-- State load does not write the 2D framebuffers; the queue is shared with the frontend under the existing mutex (the 3DS frontend
+- The queue is shared with the frontend under the existing mutex (the 3DS frontend
   uses it from the emulation thread only).
 
 Verification: console `trace=1` (the CRCs of the fetched frames and the 3D images) against design 29 in 7 scenes: 0 differences.
@@ -2495,7 +2496,7 @@ Console (loops/s, 2 rounds, 3ds-port 6827995 → this change):
 | Scene | before | after |
 |---|---|---|
 | SM64 | 24.31 / 24.35 | 25.77 / 25.76 (+5.9%) |
-| Transition | 22.30 / 22.36 | 23.81 / 23.91 (+6.8%) |
+| Transition | 22.30 / 22.36 | 23.81 / 23.91 (+6.9%) |
 | NSMB | 35.66 / 35.67 | 37.70 / 37.71 (+5.7%) |
 | B2 | 18.70 / 18.69 | 19.55 / 19.55 (+4.6%) |
 | DQ9 v2 | 11.22 / 11.21 | 11.44 / 11.44 (+2.0%) |

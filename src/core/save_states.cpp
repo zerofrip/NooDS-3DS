@@ -150,6 +150,7 @@ bool SaveStates::readState(FILE *file) {
 
     // Design 26: the lagging 2D worker reads the state being replaced (the frame is completed on the emulation thread)
     core->gpu.stopWorkers();
+    core->gpu.materialize();   // design 32: the loaded state may draw (vCount, GBA mode) before a queued frame is fetched
 
     // A speculative 3D frame (design 12c) was built from the state being replaced
     core->gpu3DRenderer.cancelSpec(SPEC_STATE_LOAD);
