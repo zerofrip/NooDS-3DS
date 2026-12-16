@@ -376,6 +376,7 @@ void Core::schedule(SchedTask task, uint32_t cycles) {
 void Core::enterGbaMode() {
     // Switch to GBA mode (a speculative 3D frame, design 12c, is dropped; after stopWorkers, whose late finish, design 31, may start one)
     gpu.stopWorkers();   // design 26: the GBA scanline tasks use the line-by-line protocol (a lagging worker draws its lines and stops)
+    gpu.materialize();   // design 32: the GBA scanlines draw into the 2D framebuffers a queued frame may borrow
     gpu3DRenderer.cancelSpec(SPEC_OTHER);
     gbaMode = true;
     interpreter[0].halt(2);

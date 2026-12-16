@@ -2467,3 +2467,38 @@ Follow-up (review notes): `Gpu::stopWorkers` (state load, GBA mode, a TCM moved 
 before lag mode ends (`sync2D` polls only while lines are outstanding, and a late frame needs lag mode); `Core::enterGbaMode` now
 cancels the speculative frame after `stopWorkers`, whose late finish may start one (state load already used this order). Console
 traces: equal to design 29 in 7 scenes.
+
+## 32. Frame queue without a copy for the 3DS frontend (2026-12-16)
+
+A phase sampler with sub-phases of `Gpu::scanline355` (scratch measurement build, not merged) put the V-blank copy of the two 2D
+framebuffers into the frame queue (2 x 192 KB `memcpy` per frame) at 2.0-3.4 % of the wall time in every scene. The 3DS frontend
+fetches the frame (`getFrameNative`, or `getFrame` without the 3D backend) on the emulation thread right after the `runCore` call that
+queued it, and the 2D framebuffers are written only by `drawScanline`/`drawGbaScanline`, i.e. not between the V-blank at 192 and
+scanline 263.
+
+- `Gpu::inlineFetch` (set by the 3DS frontend after creating the core; other frontends fetch from another thread and keep the copy):
+  with the LCDs on, the frame queued at 192 has no buffer of its own; `borrowTop` names the engine of the first half and the halves
+  are read from `gpu2D[borrowTop]` and `gpu2D[!borrowTop]`.
+- `Gpu::materialize` copies every queued borrowed frame into a (recycled, design 12o) buffer: at scanline 263 before the next frame is
+  drawn, on entering GBA mode (its scanlines draw into the same framebuffers), on a state load (the loaded `vCount` or GBA mode may
+  draw before the fetch) and at the start of `getFrame`. A frame fetched in time by `getFrameNative` (the 3D backend's path) is never
+  copied; `getFrame` (3DS without the backend) still copies every frame, as before.
+- `getFrameNative` reads a borrowed half from its engine (the comparison with the previous frame and the conversion are unchanged)
+  and recycles only a buffer of its own. The draw-version keys (design 12o) are computed at 192 as before.
+- The queue is shared with the frontend under the existing mutex (the 3DS frontend
+  uses it from the emulation thread only).
+
+Verification: console `trace=1` (the CRCs of the fetched frames and the 3D images) against design 29 in 7 scenes: 0 differences.
+PC: the bench frontend does not set `inlineFetch`.
+
+Console (loops/s, 2 rounds, 3ds-port 6827995 → this change):
+
+| Scene | before | after |
+|---|---|---|
+| SM64 | 24.31 / 24.35 | 25.77 / 25.76 (+5.9%) |
+| Transition | 22.30 / 22.36 | 23.81 / 23.91 (+6.9%) |
+| NSMB | 35.66 / 35.67 | 37.70 / 37.71 (+5.7%) |
+| B2 | 18.70 / 18.69 | 19.55 / 19.55 (+4.6%) |
+| DQ9 v2 | 11.22 / 11.21 | 11.44 / 11.44 (+2.0%) |
+
+The gain is larger than the sampled share of the copy; the copy also evicted 384 KB of the shared L2 cache each frame (not measured).
