@@ -37,13 +37,17 @@ static const uint32_t keyMap[12] = {
 static FILE *g_log = nullptr;
 
 static void logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+// Design 34: every line was flushed to the SD card (about 20 writes per second from the statistics, 4-6 ms per loop); in the main
+// loop the lines are buffered and written once per loop by the fflush at its top (the statistics once per second). Start-up, state
+// loads and the watchdog still flush at once
+static bool g_logSync = true;
 static void logf(const char *fmt, ...) {
     if (!g_log) return;
     va_list ap;
     va_start(ap, fmt);
     vfprintf(g_log, fmt, ap);
     va_end(ap);
-    fflush(g_log);
+    if (g_logSync) fflush(g_log);
 }
 
 static uint32_t crc32(const uint8_t *d, size_t n) {
@@ -314,6 +318,7 @@ int main() {
     osSetSpeedupEnable(true);
     mkdir("sdmc:/noods", 0777);
     g_log = fopen("sdmc:/noods/log.txt", "w");
+    if (g_log) setvbuf(g_log, nullptr, _IOFBF, 16384);   // design 34: one second of statistics in one write
 
     C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
     C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
@@ -521,6 +526,7 @@ int main() {
         linearFree(linPtr);
     }
     threadCreate(watchdog, nullptr, 8192, 0x18, -2, true);
+    g_logSync = false;   // design 34
     while (aptMainLoop()) {
         g_beat++;
         Pica3D::stage = 1;
