@@ -37,13 +37,17 @@ static const uint32_t keyMap[12] = {
 static FILE *g_log = nullptr;
 
 static void logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+// Design 34: every line was flushed to the SD card (about 20 writes per second from the statistics, 3-6 ms per loop); in the main
+// loop the lines are buffered and written once per loop by the fflush at its top (the statistics once per second). Start-up, the
+// state save/load windows (watchdog paused), the teardown after the loop and the watchdog itself still flush every line
+static volatile bool g_logSync = true;
 static void logf(const char *fmt, ...) {
     if (!g_log) return;
     va_list ap;
     va_start(ap, fmt);
     vfprintf(g_log, fmt, ap);
     va_end(ap);
-    fflush(g_log);
+    if (g_logSync) fflush(g_log);
 }
 
 static uint32_t crc32(const uint8_t *d, size_t n) {
@@ -314,6 +318,7 @@ int main() {
     osSetSpeedupEnable(true);
     mkdir("sdmc:/noods", 0777);
     g_log = fopen("sdmc:/noods/log.txt", "w");
+    if (g_log) setvbuf(g_log, nullptr, _IOFBF, 16384);   // design 34: one second of statistics in one write
 
     C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
     C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
@@ -520,6 +525,7 @@ int main() {
         free(heapPtr);
         linearFree(linPtr);
     }
+    g_logSync = false;   // design 34 (before the watchdog thread starts)
     threadCreate(watchdog, nullptr, 8192, 0x18, -2, true);
     while (aptMainLoop()) {
         g_beat++;
@@ -529,6 +535,7 @@ int main() {
         uint32_t held = hidKeysHeld();
         if ((hidKeysDown() & KEY_ZL) || (g_stateAt && totalFrames == g_stateAt && !(g_stateAt = 0))) {
             g_wdPause = true;
+            g_logSync = true;   // design 34: the watchdog is paused, so every step line reaches the card at once
             SaveStates::trace = [](int step, long pos) {
                 static uint64_t last = 0; uint64_t now = svcGetSystemTick();
                 logf("state step %d at %ld: %.0f ms\n", step, pos, last ? (now - last) / (double)(SYSCLOCK_ARM11 / 1000) : 0.0); last = now;
@@ -546,16 +553,19 @@ int main() {
             g_wdPause = false;
             logf("state save took %.0f ms\n", (svcGetSystemTick() - ts) / (double)(SYSCLOCK_ARM11 / 1000));
             logf("state save: %s\n", ok ? "ok" : "failed");
+            g_logSync = false;
             snprintf(g_note, sizeof g_note, ok ? "  state saved" : "  state save failed");
             g_noteUntil = svcGetSystemTick() + 3ULL * SYSCLOCK_ARM11;
         }
         else if ((hidKeysDown() & KEY_ZR) || (g_loadAt && totalFrames == g_loadAt && !(g_loadAt = 0))) {
             g_wdPause = true;
+            g_logSync = true;   // design 34: see the save branch
             SaveStates::trace = nullptr;
             uint64_t ts = svcGetSystemTick();
             const char *res = loadStateFast(core, g_statePath);
             g_wdPause = false;
             logf("state load took %.0f ms: %s\n", (svcGetSystemTick() - ts) / (double)(SYSCLOCK_ARM11 / 1000), res);
+            g_logSync = false;
             snprintf(g_note, sizeof g_note, "  state load: %s", res);
             g_noteUntil = svcGetSystemTick() + 3ULL * SYSCLOCK_ARM11;
         }
@@ -801,6 +811,7 @@ int main() {
         drawTicks += svcGetSystemTick() - td0;
     }
 
+    g_logSync = true;   // design 34: teardown (PGO dump with the watchdog paused) flushes every line
     logf("exit\n");
     if (Settings::renderer3D) Pica3D::quiesce();   // design 30: no build on the worker during the heap frees below
     // PGO=gen: writing and merging the profile takes longer than the watchdog's 5 s (it killed the process mid-dump on the console)

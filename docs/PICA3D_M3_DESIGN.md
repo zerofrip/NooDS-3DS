@@ -2536,3 +2536,31 @@ Console (loops/s, 2 rounds, same binary `lazy3d=0` / `1`):
 | DQ9 v2 | 11.62 / 11.63 | 11.77 / 11.76 (+1.2%) |
 
 SM64 does not gain (not attributed; its 2D worker may be the limit once the conversion moves there).
+
+## 34. Log lines buffered in the main loop of the 3DS frontend (2026-12-17)
+
+Untimed parts of the 3DS frontend loop (measurement build, timers between the timed phases) showed 3.2-5.9 ms per loop between the
+upload of the frame and the draw. The cause was `logf` in `src/ui/ctr/main_3ds.cpp`: it flushed `sdmc:/noods/log.txt` after every
+line, and the per-second statistics write about 20 lines, so about 20 SD writes per second were spent on the emulation thread.
+
+- `logf` flushes only while `g_logSync` (volatile) is set. It is set during start-up, cleared before the watchdog thread is created
+  just before the main loop, set again for the ZL/ZR (`stateat`/`loadat`) state save and load windows, where the watchdog is paused
+  (their step and result lines reach the card at once), and set again after the loop (teardown, PGO dump with the watchdog paused).
+- The log file gets a 16 KB fully buffered stream (`setvbuf`), so one second of statistics fits into one write.
+- In the main loop the existing `fflush` at the top of every loop writes the buffered lines once (a no-op when nothing was logged);
+  the watchdog's own flush and close, the start-up state-load trace and the other explicit flushes are unchanged.
+- Trade-off: on a crash inside one loop the log lines of that loop can be lost (at most one loop; on a hang the watchdog flushes
+  them). The JIT self-tests at start-up write with `fprintf` directly, so a crash inside them can lose up to 16 KB of results (it
+  was the default stream buffer before).
+
+Verification: console `trace=1` against design 29 in 7 scenes: 0 differences (fetched frames and 3D image CRCs).
+
+Console (loops/s, 2 rounds, design 33 binary vs design 34):
+
+| Scene | design 33 | design 34 |
+|---|---|---|
+| SM64 | 26.08 / 26.01 | 28.01 / 27.98 (+7.5%) |
+| Transition | 24.22 / 24.20 | 26.38 / 26.44 (+9.1%) |
+| NSMB | 38.13 / 38.11 | 40.86 / 40.77 (+7.1%) |
+| B2 | 21.00 / 21.03 | 22.61 / 22.67 (+7.7%) |
+| DQ9 v2 | 11.77 / 11.76 | 13.04 / 13.04 (+10.8%) |
