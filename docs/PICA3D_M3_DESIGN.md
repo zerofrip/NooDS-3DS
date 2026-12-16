@@ -2519,7 +2519,8 @@ the worker, so the conversion now happens per line where the line is read.
   overwrite them; at most one frame is pending, so two copies suffice. `finishFrame` makes the copy it finished `readLin`.
 - The thread converting may run on another core than the one that invalidated the copy at the finish (the 2D worker on core 2): each
   core invalidates the copy once per finished frame (`svcInvalidateProcessDataCache`, per processor id) before it converts a line.
-- `lazy3d=0` in options.txt (and a full diagnostic dump, `dump3d` full modes) keeps the conversion in `finishFrame`. The `convert`
+- `lazy3d=0` in options.txt, a full diagnostic dump (`dump3d` full modes) and a failed allocation of `lin2` keep the conversion in
+  `finishFrame`. The `convert`
   figure of the per-second pica3d line is 0 with the per-line conversion.
 
 Verification: console `trace=1` against design 29 in 7 scenes: 0 differences (fetched frames and 3D image CRCs). PC: no backend.
