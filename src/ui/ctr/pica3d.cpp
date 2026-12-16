@@ -48,6 +48,7 @@ int Pica3D::texScaleBudgetUs = 3000;
 volatile int Pica3D::stage = 0;
 int Pica3D::asyncBuild = 1;   // design 30: options.txt build3d=0 builds a speculative frame on the emulation thread
 int Pica3D::lateFinish = 1;   // design 31: options.txt late3d=0 finishes every frame at the end of the DS frame
+int Pica3D::lazyConvert = 1;   // design 33: options.txt lazy3d=0 converts the native samples in finishFrame
 extern "C" void noodsPgoDump(void) __attribute__((weak));
 // Design 30: libctru's linear (and VRAM) heap has no lock, and the build worker allocates textures (decode). Every pica3d heap call
 // that can run while the emulation thread or the worker may be in another one holds this lock (initDisplay runs in init)
@@ -73,6 +74,12 @@ namespace {
     Vtx *vbuf = nullptr;
     VtxTc *tbuf = nullptr;
     uint32_t *lin = nullptr;              // linear copy of the 512 x 512 target
+    // Design 33 (lazyConvert): a second linear copy; a frame is transferred into the one the finished frame (readLin) does not use,
+    // and its native samples are converted per line on first use (convertLine)
+    uint32_t *lin2 = nullptr;
+    uint32_t *readLin = nullptr;
+    uint32_t finishSerial = 0, invSerial[4] = {};
+    uint32_t *linTarget() { return !lin2 ? lin : readLin == lin ? lin2 : lin; }
     uint32_t nextId = 1;
     uint32_t lastId = 1;                  // id of the last submitted frame (diagnostic copy dump)
     float clipFix[16] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1 };
@@ -1833,7 +1840,7 @@ namespace {
         // Transfer the target (tiled) to the linear buffer. The draw commands are split off with GX_CMDLIST_FLUSH first:
         // C3D_SyncDisplayTransfer splits without flushing the command list, and C3D_FrameEnd(GX_CMDLIST_FLUSH) does not flush
         // the linear heap, so the GPU could read stale commands (the random console GPU hangs of 2026-11-30)
-        C3D_FrameSplit(GX_CMDLIST_FLUSH); C3D_SyncDisplayTransfer((u32 *)rt->frameBuf.colorBuf, GX_BUFFER_DIM(RTW, RTH), (u32 *)lin, GX_BUFFER_DIM(RTW, RTH),
+        C3D_FrameSplit(GX_CMDLIST_FLUSH); C3D_SyncDisplayTransfer((u32 *)rt->frameBuf.colorBuf, GX_BUFFER_DIM(RTW, RTH), (u32 *)linTarget(), GX_BUFFER_DIM(RTW, RTH),
             GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
             GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
         // Copy into the texture used by the display merge (rows 0..383 of the 512 x 512 texture). The render buffer and an RGBA8
@@ -1994,6 +2001,23 @@ namespace {
         return true;
     }
 
+    void convertLine(void *, uint32_t *out, int line) {
+        // Design 33: native line `line` (row 2 line of the 512 x 384 copy), on the thread that reads it first. Its core's data cache
+        // may still hold lines of this copy from two frames ago: each core invalidates the copy once per finished frame
+        uint32_t cpu = (uint32_t)svcGetProcessorID() & 3;
+        if (invSerial[cpu] != finishSerial) {
+            svcInvalidateProcessDataCache(CUR_PROCESS_HANDLE, (u32)readLin, 512 * RTH * 4);
+            invSerial[cpu] = finishSerial;
+        }
+        const uint32_t *s = readLin + line * 2 * RTW;
+        uint32_t *d = out + line * 2 * 512;
+        for (int x = 0; x < 512; x += 2) {
+            uint32_t p = s[x];
+            uint32_t r = p >> 24, g = (p >> 16) & 0xFF, b = (p >> 8) & 0xFF, a = p & 0xFF;
+            d[x] = BIT(26) | (r >> 2) | ((g >> 2) << 6) | ((b >> 2) << 12) | ((a >> 2) << 18);
+        }
+    }
+
     void finishFrame(void *, uint32_t *out) {
         // Wait for the submitted render, transfer and copy, then write the native samples
         Pica3DStats &st = Pica3D::stats;
@@ -2006,15 +2030,24 @@ namespace {
         finishCommitted = false;
         C3D_FrameEnd(GX_CMDLIST_FLUSH);
         Pica3D::stage = 160;
-        GSPGPU_InvalidateDataCache(lin, 512 * 512 * 4);
+        uint32_t *src = linTarget();   // the copy this frame was transferred into
+        GSPGPU_InvalidateDataCache(src, 512 * RTH * 4);
         uint64_t t2 = svcGetSystemTick();
         st.waitTicks += t2 - t1;
+        if (lin2) {
+            // Design 33: the lines are converted on first use (convertLine); the copy stays until the next finishFrame
+            readLin = src;
+            finishSerial++;
+            evictTextures();
+            st.texBytes = texBytesTotal;
+            return;
+        }
 
         // Native samples (2x, 2y) of the 512 x 384 image (row order: TEST T4)
         int step = Settings::dump3DFull ? 1 : 2;   // diagnostic full dump: every sample of the 512 x 384 image
         for (int y = 0; y < 384; y += step) {
             for (int x = 0; x < 512; x += step) {
-                uint32_t p = lin[y * RTW + x];
+                uint32_t p = src[y * RTW + x];
                 uint32_t r = p >> 24, g = (p >> 16) & 0xFF, b = (p >> 8) & 0xFF, a = p & 0xFF;
                 out[y * 512 + x] = BIT(26) | (r >> 2) | ((g >> 2) << 6) | ((b >> 2) << 12) | ((a >> 2) << 18);
             }
@@ -2026,7 +2059,7 @@ namespace {
             if (++finished == Settings::dump3DFrame) {
                 GSPGPU_InvalidateDataCache(copies[lastId - 1].data, 512 * 512 * 4);
                 if (FILE *f = fopen("sdmc:/noods/copydump.bin", "wb")) {
-                    fwrite(lin, 4, 512 * 384, f);
+                    fwrite(src, 4, 512 * 384, f);
                     fwrite(copies[lastId - 1].data, 4, 512 * 512, f);
                     fclose(f);
                 }
@@ -2051,6 +2084,7 @@ bool Pica3D::init() {
             else if (sscanf(line, "edgelo=%d", &v) == 1) edgeLow = v;   // design 24: edge marking at 256 x 192 (default 1)
             else if (sscanf(line, "build3d=%d", &v) == 1) asyncBuild = v;   // design 30: speculative frames built on core 2 (default 1)
             else if (sscanf(line, "late3d=%d", &v) == 1) lateFinish = v;   // design 31: late finish with a lagging 2D worker (default 1)
+            else if (sscanf(line, "lazy3d=%d", &v) == 1) lazyConvert = v;   // design 33: native samples converted per line on use (default 1)
             else if (sscanf(line, "texscalems=%d", &v) == 1) texScaleBudgetUs = (v < 0 ? 0 : v > 1000 ? 1000 : v) * 1000;
         }
         fclose(of);
@@ -2073,6 +2107,7 @@ bool Pica3D::init() {
     if (!tbuf) return false;
     lin = (uint32_t *)linearAlloc(512 * 512 * 4);
     if (!vbuf || !lin) return false;
+    if (lazyConvert && !Settings::dump3DFull) lin2 = (uint32_t *)linearAlloc(512 * 512 * 4);   // design 33 (none: eager conversion)
     be.renderFrame = renderFrame;
     be.finishFrame = finishFrame;
     be.speculate = speculate;
@@ -2080,6 +2115,7 @@ bool Pica3D::init() {
     be.cancel = cancel;
     be.poll = poll;
     be.gpuDone = lateFinish ? gpuDone : nullptr;
+    be.convertLine = lin2 ? convertLine : nullptr;
     be.user = nullptr;
     if (noodsPgoDump) asyncBuild = 0;   // PGO=gen: libgcov's thread-local state faults on core 2 (as the 2D worker)
     displayInit();   // design 30: allocates; before any build can run on the worker (it was lazy in drawHiRes)

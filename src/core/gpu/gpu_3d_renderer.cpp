@@ -30,6 +30,8 @@ Gpu3DRenderer::Gpu3DRenderer(Core *core): core(core) {
     // This is mainly in case 3D is requested before the threads have a chance to start
     for (int i = 0; i < 192 * 2; i++)
         ready[i].store(3);
+    for (int i = 0; i < 192; i++)
+        convState[i].store(2);   // design 33: nothing to convert before the first finished frame
     specPolygons = new _Polygon[2048];
     specVertices = new Vertex[6144];
 }
@@ -105,11 +107,30 @@ void Gpu3DRenderer::dumpNative() {
     fclose(f);
 }
 
+void Gpu3DRenderer::convertRow(int line) {
+    // Design 33: the first reader of a line converts it, a concurrent reader waits for it. The states are reset in finishBackend,
+    // before backendPending is cleared: a reader of the new frame waits for that in getLine, and every reader of the previous frame
+    // has finished (the 2D workers are joined at scanline 192; the frame is finished at 263 or later, design 31)
+    if (convState[line].load(std::memory_order_acquire) == 2) return;
+    uint8_t expected = 0;
+    if (convState[line].compare_exchange_strong(expected, 1)) {
+        backend->convertLine(backend->user, framebuffer[0], line);
+        convState[line].store(2, std::memory_order_release);
+    }
+    else {
+        while (convState[line].load(std::memory_order_acquire) != 2) std::this_thread::yield();
+    }
+}
+
 void Gpu3DRenderer::finishBackend() {
     // The first caller (emulation thread or the 2D thread) waits for the GPU and converts; a second caller waits for it
     int expected = 1;
     if (backendPending.compare_exchange_strong(expected, 2)) {
         backend->finishFrame(backend->user, framebuffer[0]);
+        if (backend->convertLine) {   // design 33: no reader of the previous frame's lines runs now (see convertRow)
+            for (int i = 0; i < 192; i++) convState[i].store(0, std::memory_order_relaxed);
+            if (dumpDue()) convertAll();
+        }
         if (dumpDue()) dumpNative();
         backendPending.store(0);
     }
@@ -139,6 +160,7 @@ uint32_t *Gpu3DRenderer::getLine(int line) {
         else if (finishLate.load()) finishLateNow(true);   // the emulation thread: a halt marked meanwhile is speculated too
         else finishBackend();
     }
+    if (line < 192 && convState[line].load(std::memory_order_acquire) != 2) convertRow(line);   // design 33
     // Get 2 lines when high-res is enabled, to ensure they're both finished
     if (resShift) {
         uint32_t *data = getLine1(line * 2);

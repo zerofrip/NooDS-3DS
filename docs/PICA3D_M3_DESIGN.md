@@ -2502,3 +2502,37 @@ Console (loops/s, 2 rounds, 3ds-port 6827995 → this change):
 | DQ9 v2 | 11.22 / 11.21 | 11.44 / 11.44 (+2.0%) |
 
 The gain is larger than the sampled share of the copy; the copy also evicted 384 KB of the shared L2 cache each frame (not measured).
+
+## 33. Native samples of the 3D frame converted per line on use (2026-12-16)
+
+`finishFrame` converted the 256 x 192 native samples of the 512 x 384 linear copy into the renderer's buffer (`out`, word
+(2y) * 512 + 2x) on the emulation thread: 2.4-2.6 ms per 3D frame. With a lagging 2D worker (design 26) the 3D lines are read by
+the worker, so the conversion now happens per line where the line is read.
+
+- Backend hook `convertLine(out, line)` (optional). With it `finishFrame` waits for the GPU, invalidates the copy and converts
+  nothing; `Gpu3DRenderer::getLine` calls `convertRow(line)` first. Per native line an atomic state (0 not converted, 1 being
+  converted, 2 converted): the first reader converts, a concurrent reader waits. `finishBackend` resets the states before it clears
+  `backendPending` (a reader of the new frame waits for that in `getLine`; the readers of the previous frame are done: the 2D
+  workers are joined at scanline 192 and the frame is finished at 263 or later). A due native dump converts every line first.
+- pica3d keeps two linear copies (`lin`, `lin2`, 1 MB each). A frame is transferred into the one the finished frame (`readLin`) does
+  not use, so a speculative frame submitted while the lines of the finished frame are still being read (design 12c/30) does not
+  overwrite them; at most one frame is pending, so two copies suffice. `finishFrame` makes the copy it finished `readLin`.
+- The thread converting may run on another core than the one that invalidated the copy at the finish (the 2D worker on core 2): each
+  core invalidates the copy once per finished frame (`svcInvalidateProcessDataCache`, per processor id) before it converts a line.
+- `lazy3d=0` in options.txt, a full diagnostic dump (`dump3d` full modes) and a failed allocation of `lin2` keep the conversion in
+  `finishFrame`. The `convert`
+  figure of the per-second pica3d line is 0 with the per-line conversion.
+
+Verification: console `trace=1` against design 29 in 7 scenes: 0 differences (fetched frames and 3D image CRCs). PC: no backend.
+
+Console (loops/s, 2 rounds, same binary `lazy3d=0` / `1`):
+
+| Scene | lazy3d=0 | lazy3d=1 |
+|---|---|---|
+| SM64 | 26.03 / 26.06 | 26.05 / 26.03 (±0) |
+| Transition | 24.21 / 24.24 | 24.37 / 24.48 (+0.8%) |
+| NSMB | 38.20 / 38.21 | 38.16 / 38.15 (-0.1%) |
+| B2 | 19.81 / 19.77 | 21.13 / 21.09 (+6.7%) |
+| DQ9 v2 | 11.62 / 11.63 | 11.77 / 11.76 (+1.2%) |
+
+SM64 does not gain (not attributed; its 2D worker may be the limit once the conversion moves there).
