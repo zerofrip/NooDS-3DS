@@ -41,6 +41,11 @@ public:
     void loadState(FILE *file);
 
     bool getFrame(uint32_t *out, bool gbaCrop);
+    // Design 32: the frontend fetches frames on the emulation thread between runCore calls. The frame queued at V-blank then refers
+    // to the 2D engines' framebuffers (no copy); materialize copies a frame still queued before they are drawn again (scanline 263,
+    // GBA mode)
+    bool inlineFetch = false;
+    void materialize();
     // Native composited frame (256 x 384, RGB8), per pixel 1 where the composited pixel came from the 3D layer, the backend id of the 3D
     // image and the screen it belongs to (true: top). Returns false when no frame is queued.
     // texOrder (optional): the same pixels byte-swapped (0xRRGGBBAA words, the PICA RGBA8 texel order) for a GPU upload
@@ -73,7 +78,9 @@ private:
         uint32_t id3D = 0;                  // backend image of the 3D layer (docs/PICA3D_M3_DESIGN.md section 7)
         uint64_t key[2] = {};               // design 12o: per half (engine + 1) | draw version << 2, 3 = LCDs off, 0 = unknown
         bool full = false;                  // design 12o: a 256 x 384 buffer (the NDS push, or a GBA frame expanded by getFrameNative); only these are recycled
+        int borrowTop = -1;                 // design 32: >= 0: no copy (framebuffer null), the halves are gpu2D[borrowTop] and gpu2D[!borrowTop]
     };
+    bool borrowed = false;                  // design 32: a queued frame may borrow the 2D framebuffers
     std::vector<uint32_t *> pool;           // design 12o: recycled 256 x 384 frame buffers (under mutex)
     uint32_t *fetchPrev = nullptr;          // design 12o: getFrameNative's previous raw frame, its validity and keys per half
     bool fetchValid[2] = {};

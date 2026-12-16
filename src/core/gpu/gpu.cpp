@@ -149,7 +149,8 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
     if (!ready.load())
         return false;
 
-    // Get the next queued buffers
+    // Get the next queued buffers (design 32: a borrowed frame is copied first)
+    materialize();
     Buffers &buffers = framebuffers.front();
 
     if (gbaCrop) {
@@ -610,12 +611,20 @@ void Gpu::scanline355() {
         if (frames == 0 && framebuffers.size() < 2) {
             // Copy the completed sub-framebuffers to a new framebuffer
             Buffers buffers;
-            // Design 12o: a recycled buffer (every word is written below) and per half the source with its draw version
-            mutex.lock();
-            if (!pool.empty()) { buffers.framebuffer = pool.back(); pool.pop_back(); }
-            mutex.unlock();
-            if (!buffers.framebuffer) buffers.framebuffer = new uint32_t[256 * 192 * 2];
             buffers.full = true;
+            // Design 32: with a frontend that fetches on this thread the frame borrows the 2D framebuffers until scanline 263
+            bool borrow = inlineFetch && (powCnt1 & BIT(0));
+            if (borrow) {
+                buffers.borrowTop = (powCnt1 & BIT(15)) ? 0 : 1;
+                borrowed = true;
+            }
+            else {
+                // Design 12o: a recycled buffer (every word is written below) and per half the source with its draw version
+                mutex.lock();
+                if (!pool.empty()) { buffers.framebuffer = pool.back(); pool.pop_back(); }
+                mutex.unlock();
+                if (!buffers.framebuffer) buffers.framebuffer = new uint32_t[256 * 192 * 2];
+            }
             if (powCnt1 & BIT(0)) {
                 int top = (powCnt1 & BIT(15)) ? 0 : 1;   // the engine whose framebuffer is copied to the first half
                 buffers.key[0] = ((uint64_t)core->gpu2D[top].drawVersion << 2) | (top + 1);
@@ -624,7 +633,10 @@ void Gpu::scanline355() {
             else {
                 buffers.key[0] = buffers.key[1] = 3;
             }
-            if (powCnt1 & BIT(0)) { // LCDs enabled
+            if (borrow) {
+                // design 32: no copy
+            }
+            else if (powCnt1 & BIT(0)) { // LCDs enabled
                 if (powCnt1 & BIT(15)) { // Display swap
                     memcpy(&buffers.framebuffer[0], core->gpu2D[0].getFramebuffer(), 256 * 192 * sizeof(uint32_t));
                     memcpy(&buffers.framebuffer[256 * 192], core->gpu2D[1].getFramebuffer(), 256 * 192 * sizeof(uint32_t));
@@ -672,6 +684,9 @@ void Gpu::scanline355() {
         break;
 
     case 263: // End of frame
+        // Design 32: a frame still queued gets its own copy before the 2D engines draw the next one
+        materialize();
+
         // Start the next frame
         vCount = 0;
         core->gpu2D[0].reloadRegisters();
@@ -855,6 +870,26 @@ void Gpu::writePowCnt1(uint16_t mask, uint16_t value) {
     powCnt1 = (powCnt1 & ~mask) | (value & mask);
 }
 
+void Gpu::materialize() {
+    // Design 32: every queued frame that borrows the 2D framebuffers gets a (recycled) buffer of its own
+    if (!borrowed) return;
+    mutex.lock();
+    for (size_t n = framebuffers.size(); n > 0; n--) {
+        Buffers b = framebuffers.front();
+        framebuffers.pop();
+        if (b.borrowTop >= 0) {
+            if (!pool.empty()) { b.framebuffer = pool.back(); pool.pop_back(); }
+            else b.framebuffer = new uint32_t[256 * 192 * 2];
+            memcpy(&b.framebuffer[0], core->gpu2D[b.borrowTop].getFramebuffer(), 256 * 192 * sizeof(uint32_t));
+            memcpy(&b.framebuffer[256 * 192], core->gpu2D[!b.borrowTop].getFramebuffer(), 256 * 192 * sizeof(uint32_t));
+            b.borrowTop = -1;
+        }
+        framebuffers.push(b);
+    }
+    borrowed = false;
+    mutex.unlock();
+}
+
 bool Gpu::getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *top3D, uint32_t *texOrder, int *changed) {
     if (!ready.load())
         return false;
@@ -862,6 +897,7 @@ bool Gpu::getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *
     Buffers buffers = framebuffers.front();
     framebuffers.pop();
     ready.store(!framebuffers.empty());
+    if (framebuffers.empty()) borrowed = false;
     mutex.unlock();
     if (!buffers.full) {
         // A GBA frame (the GBA push queues 256 x 160 RGB5 words): build both screens the way getFrame does without cropping (the
@@ -897,7 +933,9 @@ bool Gpu::getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *
     if (changed) *changed = 0;
     else fetchValid[0] = fetchValid[1] = false;   // a call without changed does not keep the raw frames: the next comparison must not use them
     for (int half = 0; half < 2; half++) {
-        const uint32_t *src = &buffers.framebuffer[half * 256 * 192];
+        // Design 32: a borrowed half is read from its 2D engine (fetched before scanline 263, so not drawn meanwhile)
+        const uint32_t *src = buffers.borrowTop >= 0 ? core->gpu2D[half ? !buffers.borrowTop : buffers.borrowTop].getFramebuffer()
+                                                     : &buffers.framebuffer[half * 256 * 192];
         uint32_t *prev = &fetchPrev[half * 256 * 192];
         // Design 12o: the same known source with the same draw version holds the same pixels (key 0: unknown, never skipped)
         if (changed && fetchValid[half] && buffers.key[half] && fetchKey[half] == buffers.key[half]) continue;
@@ -908,8 +946,9 @@ bool Gpu::getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *
             if (same) { fetchKey[half] = buffers.key[half]; continue; }
         }
         if (changed) { *changed |= 1 << half; memcpy(prev, src, 256 * 192 * 4); fetchValid[half] = true; fetchKey[half] = buffers.key[half]; }
-        for (int i = half * 256 * 192, end = i + 256 * 192; i < end; i++) {
-            uint32_t v = buffers.framebuffer[i];
+        for (int j = 0; j < 256 * 192; j++) {
+            int i = half * 256 * 192 + j;
+            uint32_t v = src[j];
             uint32_t c = 0xFF000000 | (lut[(v >> 12) & 0x3F] << 16) | (lut[(v >> 6) & 0x3F] << 8) | lut[v & 0x3F];
             rgb8[i] = c;
             mask3D[i] = (v >> 26) & 1;
@@ -919,7 +958,8 @@ bool Gpu::getFrameNative(uint32_t *rgb8, uint8_t *mask3D, uint32_t *id3D, bool *
     *id3D = buffers.id3D;
     *top3D = buffers.top3D;
     mutex.lock();   // design 12o: recycle the buffer (at most 4 kept)
-    if (pool.size() < 4) pool.push_back(buffers.framebuffer); else delete[] buffers.framebuffer;   // always full size here
+    if (!buffers.framebuffer) {}   // design 32: borrowed
+    else if (pool.size() < 4) pool.push_back(buffers.framebuffer); else delete[] buffers.framebuffer;   // always full size here
     mutex.unlock();
     delete[] buffers.hiRes3D;
     return true;

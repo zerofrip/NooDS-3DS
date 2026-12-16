@@ -372,6 +372,7 @@ int main() {
     Core *core = nullptr;
     try {
         core = new Core(rom);
+        core->gpu.inlineFetch = true;   // design 32: frames are fetched below, between runCore calls on this thread
     } catch (CoreError e) {
         logf("core init failed: %d\n", (int)e);
         std::vector<std::string> lines = { "Core init failed (error " + std::to_string((int)e) + ")", "Missing BIOS or a bad ROM?", "Press START." };
