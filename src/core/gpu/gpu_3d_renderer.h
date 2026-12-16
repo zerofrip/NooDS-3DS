@@ -63,6 +63,10 @@ struct Render3DBackend {
     // Optional (design 31): non-blocking, on the emulation thread: true once the GPU has run the submitted frame (finishFrame will not
     // wait). With it, a lagging 2D worker (design 26) lets the frame finish after line 0 instead of at the end of the frame
     bool (*gpuDone)(void *user) = nullptr;
+    // Optional (design 33): with it finishFrame writes nothing into `out`; the core calls convertLine(out, line) once per native line
+    // (y < 192) of each finished frame before that line is first read, on the thread reading it (the emulation thread or a 2D worker).
+    // The backend keeps the finished frame's image until the next finishFrame
+    void (*convertLine)(void *user, uint32_t *out, int line) = nullptr;
 };
 
 // Speculative 3D submission (design 12c): causes of a cancel, and the counters (since the last reset by the frontend)
@@ -96,6 +100,10 @@ public:
     Render3DFrame currentFrame();           // the inputs a render at scanline 215 would read now
     uint32_t backendId = 0;
     std::atomic<int> backendPending{0};     // 1: submitted, not finished; 2: being finished
+    // Design 33: per native line of the finished frame with a convertLine backend: 0 not converted, 1 being converted, 2 converted
+    std::atomic<uint8_t> convState[192];
+    void convertRow(int line);
+    void convertAll() { for (int i = 0; i < 192; i++) convertRow(i); }
     void finishBackend();
     int frameNo = 0;                        // 3D frames drawn (drawScanline(0) calls)
     void dumpNative();
