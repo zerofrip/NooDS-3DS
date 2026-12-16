@@ -2543,12 +2543,15 @@ Untimed parts of the 3DS frontend loop (measurement build, timers between the ti
 upload of the frame and the draw. The cause was `logf` in `src/ui/ctr/main_3ds.cpp`: it flushed `sdmc:/noods/log.txt` after every
 line, and the per-second statistics write about 20 lines, so about 20 SD writes per second were spent on the emulation thread.
 
-- `logf` flushes only while `g_logSync` is set. It is set during start-up and cleared just before the main loop.
+- `logf` flushes only while `g_logSync` (volatile) is set. It is set during start-up, cleared before the watchdog thread is created
+  just before the main loop, set again for the ZL/ZR (`stateat`/`loadat`) state save and load windows, where the watchdog is paused
+  (their step and result lines reach the card at once), and set again after the loop (teardown, PGO dump with the watchdog paused).
 - The log file gets a 16 KB fully buffered stream (`setvbuf`), so one second of statistics fits into one write.
 - In the main loop the existing `fflush` at the top of every loop writes the buffered lines once (a no-op when nothing was logged);
-  the watchdog, the state-load trace and the other explicit flushes are unchanged.
-- Trade-off: on a crash inside one loop the log lines of that loop can be lost (at most one loop; the watchdog still flushes on a
-  hang).
+  the watchdog's own flush and close, the start-up state-load trace and the other explicit flushes are unchanged.
+- Trade-off: on a crash inside one loop the log lines of that loop can be lost (at most one loop; on a hang the watchdog flushes
+  them). The JIT self-tests at start-up write with `fprintf` directly, so a crash inside them can lose up to 16 KB of results (it
+  was the default stream buffer before).
 
 Verification: console `trace=1` against design 29 in 7 scenes: 0 differences (fetched frames and 3D image CRCs).
 
