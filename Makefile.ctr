@@ -180,7 +180,7 @@ $(OUTPUT).elf	:	$(OFILES) ld/3dsx.ld
 ld/3dsx.ld	:	$(DEVKITARM)/arm-none-eabi/lib/3dsx.ld
 	@mkdir -p ld
 	@grep -q '^[[:space:]]*\*(\.text)$$' $< || { echo "$<: no *(.text) line to put .text.hot before" >&2; exit 1; }
-	@sed 's/^\([[:space:]]*\)\*(\.text)$$/\1*(.text.hot .text.hot.*)\n\1*(.text)/' $< > $@
+	@sed 's/^\([[:space:]]*\)\*(\.text)$$/\1*(.text.hot .text.hot.*)\n\1*(.text)/' $< > $@.tmp && mv $@.tmp $@
 
 $(OFILES_SRC)	:	$(HFILES_BIN)
 

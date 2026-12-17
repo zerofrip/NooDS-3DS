@@ -2585,12 +2585,14 @@ ARM11 performance counters on core 0 (the emulation thread, `pmu=N`, 3ds-port at
 Data cache and TLB misses are negligible; mispredicts cost about 3%. Data dependency stalls (load-use in the interpreter) are inherent
 to interpreting. The instruction fetch stalls follow the instruction cache misses, and the link spread the hot code: with
 `-ffunction-sections` and `-fprofile-use` GCC puts the functions the profile marks hot into `.text.hot.*`, but devkitARM's
-`3dsx.ld` takes `*(.text) *(.text.*)` per object, so the 322 KB of hot functions lay interleaved with the other 1.17 MB of code.
+`3dsx.ld` takes `*(.text) *(.text.*)` per object, so the linked hot functions (270, 207,524 bytes) lay interleaved with the other linked code (1,994 functions,
+1,143,488 bytes; sizes of the linked `.text.hot.*` and other `.text.*` input sections in the link map, without the sections
+`--gc-sections` discards).
 
 - `Makefile.ctr` generates `$(BUILD)/ld/3dsx.ld` from `$(DEVKITARM)/arm-none-eabi/lib/3dsx.ld` with `*(.text.hot .text.hot.*)`
   inserted before `*(.text)`, and links with `-B$(TOPDIR)/$(BUILD)/ld/` so `3dsx.specs` finds it first. No devkitARM file is copied
   into the repository; the build fails if the `*(.text)` line is missing from a future devkitARM script. The ELF depends on the
-  generated script. Hot code now lies in one range from the start of `.text` (0x100000-0x131144).
+  generated script. Hot code now lies in one range directly after `.crt0`/`.init`: the first hot function starts at 0x1000ac, the last at 0x131144.
 - `PGO=off` and `PGO=gen` emit no `.text.hot`, so their layout is unchanged.
 
 Effect, core 0 per loop: instruction cache misses B2 0.310 -> 0.282 M (-9%), DQ9 v2 0.318 -> 0.261 M (-18%); instruction buffer
