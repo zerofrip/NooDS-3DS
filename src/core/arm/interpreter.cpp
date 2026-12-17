@@ -157,8 +157,8 @@ template <bool _arm7, int shift> void Interpreter::runCoreSingle(Core &core) {
     Interpreter &arm = core.interpreter[_arm7];
     while (core.running.exchange(true)) {
         // Run a CPU until the next scheduled task
-        // Design 37: the CPU's position in a local (no instruction reads or writes it: halt() sets it, but this loop overwrites
-        // that as the original did) and the global time in a local stored once per instruction (handlers read it, none writes it)
+        // Design 37: the CPU's position in a local (no instruction reads it; halt() writes it, but this loop overwrote
+        // that value before as well) and the global time in a local stored once per instruction (handlers read it, none writes it)
         uint32_t cyc = arm.cycles, global = std::max(core.globalCycles, cyc);
         core.globalCycles = global;
         core.nextEvent = core.events[0].cycles;
