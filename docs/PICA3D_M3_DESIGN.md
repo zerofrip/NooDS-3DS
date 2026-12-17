@@ -2564,3 +2564,51 @@ Console (loops/s, 2 rounds, design 33 binary vs design 34):
 | NSMB | 38.13 / 38.11 | 40.86 / 40.77 (+7.1%) |
 | B2 | 21.00 / 21.03 | 22.61 / 22.67 (+7.7%) |
 | DQ9 v2 | 11.77 / 11.76 | 13.04 / 13.04 (+10.8%) |
+
+## 36. Hot code placed first in the 3DS link (2026-12-17)
+
+Section 35 is the rejected BG experiment on `work/bg` (not merged); the number is kept so the two documents do not clash.
+
+ARM11 performance counters on core 0 (the emulation thread, `pmu=N`, 3ds-port at design 34), per loop:
+
+| | B2 | DQ9 v2 |
+|---|---|---|
+| cycles | 33.8 M | 59.3 M |
+| instructions (IPC) | 16.3 M (0.48) | 32.2 M (0.54) |
+| instruction buffer stall | 6.0 M (18%) | 6.2 M (10%) |
+| data dependency stall | 7.6 M (22%) | 13.8 M (23%) |
+| branches / mispredicted | 2.35 M / 0.13 M (5.5%) | 4.27 M / 0.25 M (5.8%) |
+| instruction cache misses | 0.310 M | 0.318 M |
+| data cache read misses | 0.080 M | 0.087 M |
+| data micro TLB / main TLB misses | 0.29 M / 0.001 M | 0.49 M / 0.001 M |
+
+Data cache and TLB misses are negligible; mispredicts cost about 3%. Data dependency stalls (load-use in the interpreter) are inherent
+to interpreting. The instruction fetch stalls follow the instruction cache misses, and the link spread the hot code: with
+`-ffunction-sections` and `-fprofile-use` GCC puts the functions the profile marks hot into `.text.hot.*`, but devkitARM's
+`3dsx.ld` takes `*(.text) *(.text.*)` per object, so the linked hot functions (270, 207,524 bytes) lay interleaved with the other linked code (1,994 functions,
+1,143,488 bytes; sizes of the linked `.text.hot.*` and other `.text.*` input sections in the link map, without the sections
+`--gc-sections` discards).
+
+- `Makefile.ctr` generates `$(BUILD)/ld/3dsx.ld` from `$(DEVKITARM)/arm-none-eabi/lib/3dsx.ld` with `*(.text.hot .text.hot.*)`
+  inserted before `*(.text)`, and links with `-B$(TOPDIR)/$(BUILD)/ld/` so `3dsx.specs` finds it first. No devkitARM file is copied
+  into the repository; the build fails if the `*(.text)` line is missing from a future devkitARM script. The ELF depends on the
+  generated script. Hot code now lies in one range directly after `.crt0`/`.init`: the first hot function starts at 0x1000ac, the last at 0x131144.
+- `PGO=off` and `PGO=gen` emit no `.text.hot`, so their layout is unchanged.
+
+Effect, core 0 per loop: instruction cache misses B2 0.310 -> 0.282 M (-9%), DQ9 v2 0.318 -> 0.261 M (-18%); instruction buffer
+stalls B2 5.98 -> 5.51 M, DQ9 v2 6.21 -> 4.85 M.
+
+Console (loops/s, 2 rounds, design 34 binary vs design 36):
+
+| Scene | design 34 | design 36 |
+|---|---|---|
+| SM64 | 28.11 / 28.09 | 28.67 / 28.66 (+2.0%) |
+| Transition | 27.17 / 27.00 | 26.96 / 26.98 (-0.4%) |
+| NSMB | 40.50 / 40.61 | 40.27 / 40.26 (-0.7%) |
+| B2 | 22.74 / 22.73 | 22.95 / 22.94 (+0.9%) |
+| DQ9 v2 | 12.91 / 12.90 | 13.26 / 13.26 (+2.7%) |
+
+Verification: the build is byte-identical to the measured one; console `trace=1` against design 29 in 5 scenes (SM64, transition,
+NSMB, B2, DQ9 v2): 0 differences.
+
+The slowest scene gains most; NSMB and the transition lose under 1% (the layout moves their mix of hot and cold code too).
