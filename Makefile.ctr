@@ -82,7 +82,9 @@ CFLAGS		+=	$(INCLUDE) -D__3DS__
 CXXFLAGS	:=	$(CFLAGS) -fno-rtti -std=gnu++17 -DLOG_LEVEL=0
 
 ASFLAGS		:=	-g $(ARCH)
-LDFLAGS		=	-specs=3dsx.specs -g $(PGOFLAGS) $(ARCH) -Wl,-Map,$(notdir $*.map)
+# -B: the linker script that 3dsx.specs names (3dsx.ld) is found first in the build directory's ld/ (rule below): devkitARM's
+# 3dsx.ld with the functions that -fprofile-use marks hot (.text.hot.*) placed first, together, instead of spread through .text
+LDFLAGS		=	-B$(TOPDIR)/$(BUILD)/ld/ -specs=3dsx.specs -g $(PGOFLAGS) $(ARCH) -Wl,-Map,$(notdir $*.map)
 
 LIBS		:=	-lcitro2d -lcitro3d -lctru -lm
 LIBDIRS		:=	$(CTRULIB)
@@ -170,7 +172,15 @@ DEPENDS	:=	$(OFILES:.o=.d)
 # main targets
 #---------------------------------------------------------------------------------
 $(OUTPUT).3dsx	:	$(OUTPUT).elf
-$(OUTPUT).elf	:	$(OFILES)
+$(OUTPUT).elf	:	$(OFILES) ld/3dsx.ld
+
+# hot code first (docs/PICA3D_M3_DESIGN.md section 36): one contiguous range instead of interleaved with cold code, fewer
+# instruction cache misses on the emulation thread. Generated from devkitARM's script, so a devkitARM update is picked up; the
+# build fails if its .text line is no longer there, rather than silently linking without the change
+ld/3dsx.ld	:	$(DEVKITARM)/arm-none-eabi/lib/3dsx.ld
+	@mkdir -p ld
+	@grep -q '^[[:space:]]*\*(\.text)$$' $< || { echo "$<: no *(.text) line to put .text.hot before" >&2; exit 1; }
+	@sed 's/^\([[:space:]]*\)\*(\.text)$$/\1*(.text.hot .text.hot.*)\n\1*(.text)/' $< > $@
 
 $(OFILES_SRC)	:	$(HFILES_BIN)
 
