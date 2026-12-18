@@ -2612,3 +2612,48 @@ Verification: the build is byte-identical to the measured one; console `trace=1`
 NSMB, B2, DQ9 v2): 0 differences.
 
 The slowest scene gains most; NSMB and the transition lose under 1% (the layout moves their mix of hot and cold code too).
+
+## 37. Interpreter run loops keep the time in locals (2026-12-18)
+
+Where the emulation thread spends its time with `jit=0` (the 3DS default), measured on the console with a phase sampler on core 2
+(50 µs; measurement branch `scratch/ph0`, not merged), percent of samples:
+
+| Scene | ARM9 | ARM7 | memory fallback | GX | scanline tasks | getFrame | frontend |
+|---|---|---|---|---|---|---|---|
+| SM64 | 43 | 14 | 4 | 10-12 | 9 | 5 | 6 |
+| NSMB | 23 | 15 | 2 | 0 | 27 | 18 | 11 |
+| B2 | 61-65 | 10 | 7.7 | 1 | 3.5 | 2 | 6-9 |
+| DQ9 v2 | 61-66 | 4 | 4.5 | 7-9 | 5-6 | 2.5 | 6-10 |
+
+Instructions per loop (ARM9 / ARM7): SM64 87K / 28K, NSMB 32K / 21K, B2 135K / 21K, DQ9 v2 329K / 17K. One interpreted instruction
+costs 160-270 ns (about 130-220 ARM11 cycles at IPC about 0.5). The memory fallback (I/O registers) is dominated by work that has to
+be done: GXFIFO writes in DQ9 v2 (about 3,400 per frame), the divider and square root registers in B2 (about 500 each per frame).
+
+Most of the per-instruction cost is inherent to the interpreter (pipeline refill, the handler, the condition and cycle accounting);
+the pipeline buffer has to stay for self-modifying code. What the run loops could drop is memory traffic: `runCoreSingle` loaded and
+stored `arm.cycles` and `core.globalCycles` per instruction, `runCoreNds` loaded `core.globalCycles` several times per step.
+
+- `runCoreSingle` keeps the CPU's position and the global time in locals. The global time is still stored once per instruction,
+  because handlers read it (scheduling); none writes it. The position is stored after the loop: `halt()` sets it, but the loop
+  overwrote that value before as well.
+- `runCoreNds` keeps the global time in a local and stores it when it changes. The CPU positions stay in memory, because an
+  instruction of one CPU can wake the other (`unhalt()` sets its position to 0).
+
+Console (loops/s, 2 rounds, 3ds-port at design 36 vs design 37, PGO):
+
+| Scene | design 36 | design 37 |
+|---|---|---|
+| SM64 | 28.08 / 27.14 | 27.36 / 27.36 (-0.9%) |
+| Transition | 27.07 / 25.88 | 27.37 / 26.25 (+1.3%) |
+| NSMB | 40.54 / 39.25 | 40.89 / 39.49 (+0.7%) |
+| B2 | 22.85 / 22.87 | 23.07 / 23.07 (+0.9%) |
+| DQ9 v2 | 13.12 / 12.73 | 13.48 / 13.36 (+3.8%) |
+
+A first `PGO=off` prototype with only the `runCoreSingle` change gained +0.6% to +2.4% in all 5 scenes against `PGO=off` at
+design 36. SM64's design 36 rounds differ by 3.4%, so its -0.9% is within the noise.
+
+Verification: PC traces of 17 scene sets (600 frames each) are identical to design 36; console `trace=1` against design 29 in 5 scenes
+(SM64, transition, NSMB, B2, DQ9 v2): 0 differences.
+
+The gain is small, as expected: the loops were a minor part of the per-instruction cost. Larger gains need a JIT tuned for the
+ARM11 (M2d, on hold) or a restructured interpreter.

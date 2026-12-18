@@ -157,10 +157,16 @@ template <bool _arm7, int shift> void Interpreter::runCoreSingle(Core &core) {
     Interpreter &arm = core.interpreter[_arm7];
     while (core.running.exchange(true)) {
         // Run a CPU until the next scheduled task
-        core.globalCycles = std::max(core.globalCycles, arm.cycles);
+        // Design 37: the CPU's position in a local (no instruction reads it; halt() writes it, but this loop overwrote
+        // that value before as well) and the global time in a local stored once per instruction (handlers read it, none writes it)
+        uint32_t cyc = arm.cycles, global = std::max(core.globalCycles, cyc);
+        core.globalCycles = global;
         core.nextEvent = core.events[0].cycles;
-        while (NEXT_EVENT(core) > arm.cycles)
-            arm.cycles = (core.globalCycles += arm.runOpcode() << shift);
+        while (NEXT_EVENT(core) > cyc) {
+            cyc = (global += arm.runOpcode() << shift);
+            core.globalCycles = global;
+        }
+        arm.cycles = cyc;
 
         // Jump to the next task and run all that are scheduled now
         core.globalCycles = core.events[0].cycles;
@@ -216,12 +222,15 @@ void Interpreter::runCoreNds(Core &core) {
     while (core.running.exchange(true)) {
         // Run the ARM9 and half-speed ARM7 until the next scheduled task
         core.nextEvent = core.events[0].cycles;
-        while (NEXT_EVENT(core) > core.globalCycles) {
-            if (core.globalCycles >= arm9.cycles)
-                arm9.cycles = core.globalCycles + arm9.runOpcode();
-            if (core.globalCycles >= arm7.cycles)
-                arm7.cycles = core.globalCycles + (arm7.runOpcode() << 1);
-            core.globalCycles = std::min<uint32_t>(arm9.cycles, arm7.cycles);
+        // Design 37: the global time in a local, stored when it changes (handlers read it, none writes it). The CPU positions
+        // stay in memory: an instruction of one CPU can wake the other (unhalt() sets its position to 0)
+        uint32_t global = core.globalCycles;
+        while (NEXT_EVENT(core) > global) {
+            if (global >= arm9.cycles)
+                arm9.cycles = global + arm9.runOpcode();
+            if (global >= arm7.cycles)
+                arm7.cycles = global + (arm7.runOpcode() << 1);
+            core.globalCycles = global = std::min<uint32_t>(arm9.cycles, arm7.cycles);
         }
 
         // Jump to the next task and run all that are scheduled now
