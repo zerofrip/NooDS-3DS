@@ -2660,7 +2660,7 @@ ARM11 (M2d, on hold) or a restructured interpreter.
 
 ## 38. 3D mask of the GPU merge converted by tiles, only when it changed (2026-12-20)
 
-Background: the JIT (docs/JIT_M3_DESIGN.md section 9) and a prototype ARM9 fetch without the pipeline words (`scratch/fx`, +0.7 to
+Background: the JIT (docs/JIT_M3_DESIGN.md section 9 on branch `work/m3`, not merged) and a prototype ARM9 fetch without the pipeline words (`scratch/fx`, +0.7 to
 +0.8% in B2/DQ9, below its +3% bar) did not speed up the CPU part; `-O2`/`-Os` instead of `-O3` (hot code 207 -> 155/111 KB) was
 slower in all scenes (`scratch/o2`, -1.3 to -4.3%). The frontend timers (`scratch/fe`) showed that most of "draw+vsync" (B2 1.9 ms
 per loop) was neither `C2D_Prepare`, `C3D_FrameBegin`, the text nor `C3D_FrameEnd`: it was `Pica3D::drawHiRes` converting the
@@ -2680,7 +2680,7 @@ Console (loops/s, 2 rounds, 3ds-port at design 37 vs design 38, PGO):
 
 | Scene | design 37 | design 38 |
 |---|---|---|
-| SM64 | 28.06 / 28.06 | 28.76 / 28.85 (+2.6%) |
+| SM64 | 28.06 / 28.06 | 28.76 / 28.85 (+2.7%) |
 | Transition | 27.04 / 26.66 | 28.05 / 27.95 (+4.3%) |
 | NSMB | 40.54 / 40.66 | 40.99 / 40.80 (+0.7%) |
 | B2 | 22.87 / 22.89 | 23.68 / 23.67 (+3.5%) |
