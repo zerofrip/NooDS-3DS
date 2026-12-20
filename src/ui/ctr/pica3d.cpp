@@ -29,6 +29,7 @@
 #include <unordered_map>
 #include "pica3d.h"
 #include "xbrz/xbrz.h"
+#include "mask_morton.h"
 #include <deque>
 #include <vector>
 #include <new>
@@ -2128,6 +2129,8 @@ namespace {
     shaderProgram_s dispProgram;
     int locProj = -1;
     C3D_Tex maskTex;
+    uint8_t maskLast[256 * 192];   // design 38: the native mask whose conversion maskTex holds (valid once maskValid is set)
+    bool maskValid = false;
     struct DVtx { float x, y, z, u0, v0, u1, v1; };   // 28 bytes: float3, float2, float2
     DVtx *dquad = nullptr;
     bool dispReady = false, dispTried = false;
@@ -2160,15 +2163,15 @@ void Pica3D::drawHiRes(uint32_t id, const uint8_t *mask, float x, float y, float
     displayInit();
     C3D_Tex *img = Pica3D::image(id);
     if (!img || !dispReady) return;
-    // Mask: A8, 255 where the composited native pixel came from the 3D layer (F4), Morton order, row y at texture row y
-    uint8_t *dst = (uint8_t *)maskTex.data;
-    for (int yy = 0; yy < 192; yy++)
-        for (int xx = 0; xx < 256; xx++) {
-            int tile = (yy >> 3) * 32 + (xx >> 3), ix = xx & 7, iy = yy & 7;
-            int morton = (ix & 1) | ((iy & 1) << 1) | ((ix & 2) << 1) | ((iy & 2) << 2) | ((ix & 4) << 2) | ((iy & 4) << 3);
-            dst[tile * 64 + morton] = mask[yy * 256 + xx] ? 255 : 0;
-        }
-    C3D_TexFlush(&maskTex);
+    // Mask: A8, 255 where the composited native pixel came from the 3D layer (F4), Morton order, row y at texture row y.
+    // Design 38: converted tile by tile, and only when the native mask differs from the one last converted (the texture then
+    // already holds exactly this conversion)
+    if (!maskValid || memcmp(maskLast, mask, sizeof maskLast)) {
+        MaskMorton::convert((uint8_t *)maskTex.data, mask);
+        memcpy(maskLast, mask, sizeof maskLast);
+        maskValid = true;
+        C3D_TexFlush(&maskTex);
+    }
     // Quad: the 256 x 192 frame at (x, y) scaled; the 3D image uses rows 0..383 of 512, the mask rows 0..191 of 256 (v = 1 is row 0)
     float w = 256 * scale, h = 192 * scale;
     DVtx q[4] = {

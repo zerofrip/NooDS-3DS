@@ -2657,3 +2657,34 @@ Verification: PC traces of 17 scene sets (600 frames each) are identical to desi
 
 The gain is small, as expected: the loops were a minor part of the per-instruction cost. Larger gains need a JIT tuned for the
 ARM11 (M2d, on hold) or a restructured interpreter.
+
+## 38. 3D mask of the GPU merge converted by tiles, only when it changed (2026-12-20)
+
+Background: the JIT (docs/JIT_M3_DESIGN.md section 9 on branch `work/m3`, not merged) and a prototype ARM9 fetch without the pipeline words (`scratch/fx`, +0.7 to
++0.8% in B2/DQ9, below its +3% bar) did not speed up the CPU part; `-O2`/`-Os` instead of `-O3` (hot code 207 -> 155/111 KB) was
+slower in all scenes (`scratch/o2`, -1.3 to -4.3%). The frontend timers (`scratch/fe`) showed that most of "draw+vsync" (B2 1.9 ms
+per loop) was neither `C2D_Prepare`, `C3D_FrameBegin`, the text nor `C3D_FrameEnd`: it was `Pica3D::drawHiRes` converting the
+native 3D mask (256 x 192 bytes) into the Morton-ordered A8 texture pixel by pixel, every drawn loop.
+
+- `src/ui/ctr/mask_morton.h`: `MaskMorton::convert` walks the 8 x 8 tiles with a compile-time table of the 64 source offsets of
+  a tile in Morton order (no per-pixel index arithmetic). The output is byte-identical to the old loop (rows 192..255 untouched).
+- `drawHiRes` keeps a copy of the native mask last converted; when the new mask is equal (`memcmp`, 48 KB) the texture already
+  holds exactly that conversion, so the conversion and its cache flush are skipped.
+- The emulation is unchanged; only the CPU work of the display path changes, and the texture contents are the same.
+
+Test: `tools/masktest` (host): `convert` against the old loop for 200 masks (all zero, all one, ramps, sparse, random; rows
+192..255 checked untouched) and a negative check (one changed source byte changes the output): PASS. A mutation that swaps x and
+y in the offset table fails 198 of 200 cases.
+
+Console (loops/s, 2 rounds, 3ds-port at design 37 vs design 38, PGO):
+
+| Scene | design 37 | design 38 |
+|---|---|---|
+| SM64 | 28.06 / 28.06 | 28.76 / 28.85 (+2.7%) |
+| Transition | 27.04 / 26.66 | 28.05 / 27.95 (+4.3%) |
+| NSMB | 40.54 / 40.66 | 40.99 / 40.80 (+0.7%) |
+| B2 | 22.87 / 22.89 | 23.68 / 23.67 (+3.5%) |
+| DQ9 v2 | 13.07 / 13.10 | 13.44 / 13.44 (+2.7%) |
+
+draw+vsync per loop: SM64 1.22 -> 0.66 ms, transition 1.87 -> 0.98, B2 1.87 -> 0.70, DQ9 v2 1.26 -> 0.62; NSMB (no merged 3D)
+unchanged at 0.99.
