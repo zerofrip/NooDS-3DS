@@ -74,7 +74,8 @@ static int g_p3dProbe = 0;
 void picaStandaloneProbe(FILE *log, const char *tag);
 static int g_renderer3d = 1;   // options.txt renderer3d=0: software 3D instead of the PICA200 (docs/PICA3D_M3_DESIGN.md; default since 2026-11-30)
 static int g_thread2D = 1;     // options.txt thread2d=0: the 2D scanlines on the main thread instead of core 2 of a New 3DS (default 1 since 2026-11-30)
-static int g_vsync = 0;        // options.txt vsync=1: wait for V-blank before each display frame
+static int g_vsync = 0;
+static int g_audio = 0;        // options.txt audio=1: emulate the sound hardware (channel state, capture, mixing; the output is discarded)        // options.txt vsync=1: wait for V-blank before each display frame
 // The transfer engine's tiling of a linear RGBA8 screen into a 256 x 256 texture (rows 0..191)
 static const u32 kUploadFlags = GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) |
     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO);
@@ -124,6 +125,7 @@ static void readOptions() {
         else if (sscanf(line, "jittest=%d", &v) == 1) g_jitTest = v;
         else if (sscanf(line, "renderer3d=%d", &v) == 1) g_renderer3d = v;
         else if (sscanf(line, "thread2d=%d", &v) == 1) g_thread2D = v;
+        else if (sscanf(line, "audio=%d", &v) == 1) g_audio = v;
         else if (sscanf(line, "lag2d=%d", &v) == 1) g_lag2D = v < 0 ? 0 : (v > 191 ? 191 : v);
         else if (sscanf(line, "vsync=%d", &v) == 1) g_vsync = v;
         else if (sscanf(line, "merge=%d", &v) == 1) g_gpuMerge = v;
@@ -353,7 +355,7 @@ int main() {
     Settings::threaded2D = g_thread2D;
     if (g_thread2D == 2) logf("core 1 for the app: %s\n", R_SUCCEEDED(APT_SetAppCpuTimeLimit(80)) ? "80 %" : "refused");
     Settings::threaded3D = 0;
-    Settings::emulateAudio = 0;
+    Settings::emulateAudio = g_audio;
     Settings::skipStatic2D = g_skip2D;
     Settings::lag2D = g_lag2D;
     if (g_lag2D && g_thread2D == 1) logf("2D worker lag: up to %d lines\n", g_lag2D);
