@@ -331,7 +331,8 @@ namespace Audio {
 //   0 gaps: every filler is played (original pitch and tempo, silent gaps)
 //   1 pitch: fillers are dropped and the playback rate follows the rate the samples arrive at (no gaps, lower pitch)
 //   2 repeat: a filler is replaced by the last real buffer played again (no gaps, original pitch, stutters)
-// A short ramp removes the step between two buffers that do not join (modes 1 and 2)
+// Mode 2 fades the step at the joins of a replayed block (into it, and into the next block) out over kRamp samples; consecutive
+// blocks of the emulation join and are queued unchanged
 constexpr int kChunk = 1024, kBufs = 4, kRamp = 64;
 static Core *core = nullptr;
 static int mode = 1;
@@ -372,6 +373,7 @@ static void loop(void *) {
     const double ticksPerS = SYSCLOCK_ARM11;
     uint64_t lastReal = svcGetSystemTick();
     float est = 32768.0f;
+    bool replayed = false;   // mode 2: the last queued block was a replay, so the next real block does not join it
     while (run) {
         uint64_t t0 = svcGetSystemTick();
         uint32_t *in = core->spu.getSamples(kChunk);
@@ -383,7 +385,7 @@ static void loop(void *) {
             queue(next, in, prevL, prevR, false);
         }
         else if (!filler) {
-            if (mode == 1) {   // the arrival rate of real buffers, smoothed; more than 2 buffers waiting raise it to drain them
+            if (mode == 1) {   // the arrival rate of real buffers, smoothed; 2 or more buffers waiting raise it to drain them
                 double dt = (t1 - lastReal) / ticksPerS;
                 if (dt > 0.0) est = est * 0.8f + 0.2f * (float)(kChunk / dt);
                 int waiting = 0;
@@ -395,19 +397,22 @@ static void loop(void *) {
             }
             lastReal = t1;
             if (mode == 2) { memcpy(last, in, sizeof(last)); haveLast = true; }
-            queue(next, in, prevL, prevR, true);
+            queue(next, in, prevL, prevR, replayed);
+            replayed = false;
         }
         else if (mode == 2 && haveLast) {
             queue(next, last, prevL, prevR, true);
+            replayed = true;
         }
         delete[] in;
     }
 }
 
-static bool start(Core *c, bool core1, int syncMode) {
-    if (R_FAILED(ndspInit())) return false;
+// Returns the core the playback thread runs on, or -1 without sound output
+static int start(Core *c, bool core1, int syncMode) {
+    if (R_FAILED(ndspInit())) return -1;
     pcm = (uint32_t *)linearAlloc(kChunk * 4 * kBufs);
-    if (!pcm) { ndspExit(); return false; }
+    if (!pcm) { ndspExit(); return -1; }
     memset(pcm, 0, kChunk * 4 * kBufs);
     mode = syncMode;
     ndspSetOutputMode(NDSP_OUTPUT_STEREO);
@@ -424,9 +429,10 @@ static bool start(Core *c, bool core1, int syncMode) {
     core = c; run = true;
     // Core 1 (the system core, one app thread with APT_SetAppCpuTimeLimit) keeps the copy off the emulation core
     thread = core1 ? threadCreate(loop, nullptr, 16384, 0x18, 1, false) : nullptr;
-    if (!thread) thread = threadCreate(loop, nullptr, 16384, 0x18, 0, false);
-    if (!thread) { run = false; linearFree(pcm); pcm = nullptr; ndspExit(); return false; }
-    return true;
+    if (thread) return 1;
+    thread = threadCreate(loop, nullptr, 16384, 0x18, 0, false);
+    if (!thread) { run = false; linearFree(pcm); pcm = nullptr; ndspExit(); return -1; }
+    return 0;
 }
 
 static void stop() {
@@ -538,10 +544,6 @@ int main() {
         C2D_Fini(); C3D_Fini(); gfxExit();
         return 0;
     }
-    if (g_audio) {   // design 40
-        bool core1 = g_thread2D != 2 && R_SUCCEEDED(APT_SetAppCpuTimeLimit(30));
-        logf("audio: %s\n", Audio::start(core, core1, g_audioSync) ? (core1 ? "on (core 1)" : "on (core 0)") : "no DSP (dspfirm.cdc missing?), emulated without output");
-    }
     // Byte-swapped frame for the GPU upload. Design 39: two buffers used in turn, switched after each loop that queues an upload,
     // so getFrameNative never writes a buffer whose transfer may still be queued (the buffer it writes was last transferred
     // before the C3D_FrameBegin of the last uploading loop, which waited for the GPU queue to drain). Without the second
@@ -602,6 +604,11 @@ int main() {
         if (g_log) fclose(g_log);
         C2D_Fini(); C3D_Fini(); gfxExit();
         return 0;
+    }
+    if (g_audio) {   // design 40 (after the jittest exit, which deletes the core)
+        bool core1 = g_thread2D != 2 && R_SUCCEEDED(APT_SetAppCpuTimeLimit(30));
+        int on = Audio::start(core, core1, g_audioSync);
+        logf("audio: %s\n", on == 1 ? "on (core 1)" : on == 0 ? "on (core 0)" : "no DSP (dspfirm.cdc missing?), emulated without output");
     }
 
     C3D_RenderTarget *topTarget = g_top, *botTarget = g_bot;

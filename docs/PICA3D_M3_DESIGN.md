@@ -2734,18 +2734,20 @@ emulation thread; only the playback moves elsewhere.
 
 - `src/ui/ctr/main_3ds.cpp`: options.txt `audio=1` sets `Settings::emulateAudio` (default 0: unchanged behaviour and speed).
   When the DSP starts (`ndspInit`, needs `sdmc:/3ds/dspfirm.cdc`) a thread on core 1 (`APT_SetAppCpuTimeLimit(30)`; core 0
-  if that fails or `thread2d=2` uses core 1) takes 1024-sample blocks with `Spu::getSamples` and queues them on DSP channel 0
+  if that fails or `thread2d=2` uses core 1; the log names the core used) takes 1024-sample blocks with `Spu::getSamples` and queues them on DSP channel 0
   (stereo PCM16, 32768 Hz, four wave buffers). Without the DSP firmware the sound is emulated and not played.
 - `getSamples` waits up to 1/60 s; when the emulation is slower than real time it times out and returns a filler (the last
   sample repeated). options.txt `audiosync=N` chooses what a slow emulation sounds like: 0 plays the fillers (original pitch,
   silent gaps), 1 drops them and sets the playback rate to the smoothed arrival rate of real blocks (no gaps, lower pitch;
   10 % faster while two or more blocks wait), 2 replaces a filler by the last real block (no gaps, original pitch, stutter).
-  Modes 1 and 2 fade the step between two blocks that do not join out over 64 samples. A filler is a block that came after
-  the timeout and has equal samples at 0, 1/4, 1/2 and the end.
+  Mode 2 fades the step at the joins of a replayed block (into it and into the next real block) out over 64 samples;
+  consecutive blocks of the emulation join and are queued unchanged. A filler is a block that `getSamples` returned after
+  1/70 s or more (its timeout is 1/60 s) with equal samples at 0, 1/4, 1/2 and the end.
 - `src/core/io/spu.cpp`: the channel loop of `runSample` visits only the enabled channels (`__builtin_ctz`; the loop clears at
   most the bit of the current channel) and mixes in 32-bit arithmetic: `(data << 7) * mul / 128` is `data * mul` exactly,
   a channel value stays below 2^27 and the mixer below 2^31; only the pan product (34 bits) uses a 64-bit multiply, with
   `(x / 128) >> 3` (division rounded toward zero) computed as `(x + (x < 0 ? 127 : 0)) >> 10`.
+- `audio=1` starts the playback after the `jittest` self-test exit, which deletes the core.
 - A state saved with `audio=0` has no running channels; games that play through the capture path (NSMB, SM64) stay silent
   after loading it until they start new sounds, which a fresh boot or a state saved with `audio=1` does.
 
@@ -2757,9 +2759,9 @@ Console (loops/s, same binary `audio=0` vs `audio=1`, 2 rounds, before the `runS
 
 | Scene | audio=0 | audio=1 |
 |---|---|---|
-| SM64 | 29.02 / 29.70 | 27.93 / 27.95 (-4.9%) |
-| Transition | 28.24 / 28.10 | 26.36 / 26.04 (-6.6%) |
-| NSMB | 42.24 / 41.74 | 39.19 / 39.48 (-6.4%) |
+| SM64 | 29.02 / 29.70 | 27.93 / 27.95 (-4.8%) |
+| Transition | 28.24 / 28.10 | 26.36 / 26.04 (-7.0%) |
+| NSMB | 42.24 / 41.74 | 39.19 / 39.48 (-6.3%) |
 | B2 | 23.75 / 23.72 | 20.10 / 20.12 (-15.3%) |
 | DQ9 v2 | 13.62 / 13.63 | 12.22 / 12.20 (-10.4%) |
 
