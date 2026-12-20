@@ -75,6 +75,9 @@ void picaStandaloneProbe(FILE *log, const char *tag);
 static int g_renderer3d = 1;   // options.txt renderer3d=0: software 3D instead of the PICA200 (docs/PICA3D_M3_DESIGN.md; default since 2026-11-30)
 static int g_thread2D = 1;     // options.txt thread2d=0: the 2D scanlines on the main thread instead of core 2 of a New 3DS (default 1 since 2026-11-30)
 static int g_vsync = 0;        // options.txt vsync=1: wait for V-blank before each display frame
+// The transfer engine's tiling of a linear RGBA8 screen into a 256 x 256 texture (rows 0..191)
+static const u32 kUploadFlags = GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) |
+    GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO);
 static int g_gpuUpload = 1;   // options.txt gpuupload=0: the CPU swizzle for the screen textures instead of the transfer engine
 // options.txt view=N: a diagnostic view of the 3D layer (owner A/B test of the 3D noise report, 2026-11-30; ZR cycled it
 // until 2026-12-01): 0 normal, 1 V-blank wait, 2 CPU merge, 3 native 3D only (no high-resolution image), 4 high-resolution
@@ -410,7 +413,13 @@ int main() {
         C2D_Fini(); C3D_Fini(); gfxExit();
         return 0;
     }
-    static uint32_t *frameLin = (uint32_t *)linearAlloc(256 * 192 * 2 * 4);   // byte-swapped frame for the GPU upload
+    // Byte-swapped frame for the GPU upload. Design 39: two buffers used in turn, switched after each loop that queues an upload,
+    // so getFrameNative never writes a buffer whose transfer may still be queued (the buffer it writes was last transferred
+    // before the C3D_FrameBegin of the last uploading loop, which waited for the GPU queue to drain). Without the second
+    // buffer the uploads stay synchronous
+    static uint32_t *frameLinBuf[2] = { (uint32_t *)linearAlloc(256 * 192 * 2 * 4), (uint32_t *)linearAlloc(256 * 192 * 2 * 4) };
+    uint32_t *frameLin = frameLinBuf[0];
+    const bool asyncUpload = frameLinBuf[1] != nullptr;
     static uint8_t mask3D[256 * 192 * 2];
     uint32_t id3D = 0;
     bool top3D = true;
@@ -488,6 +497,7 @@ int main() {
     int skippedDraws = 0;    // design 22: draws skipped in this second
     uint32_t prevId3D = 0;   // design 22: the 3D image id of the last fetched frame
     uint64_t getFrameTicks = 0, runCoreCalls = 0;
+    int pendingUpload = 0;   // design 39: screens (bit 0 top, bit 1 bottom) whose transfer is queued in the next drawn frame
     int halvesChanged = 3;   // getFrameNative: bit 0 top, bit 1 bottom changed (the software 3D path converts both)
     char fpsText[64] = "";
 
@@ -631,14 +641,16 @@ int main() {
         if (gotFrame) {
             if (skipDraw) {}
             else if (Settings::renderer3D && g_gpuUpload) {
-                // The transfer engine tiles the linear byte-swapped copy into the textures (rows 0..191 of 256 x 256)
+                // The transfer engine tiles the linear byte-swapped copy into the textures (rows 0..191 of 256 x 256).
+                // Design 39: the cache is flushed here, the transfers are queued after C3D_FrameBegin below (inside the frame
+                // citro3d queues them ahead of the draw without waiting; outside a frame each one waited for the whole GPU
+                // queue to drain and then for the transfer itself)
                 for (int sc = 0; sc < 2; sc++) {
                     if (!(halvesChanged & (1 << sc))) continue;
                     GSPGPU_FlushDataCache(&frameLin[sc * 256 * 192], 256 * 192 * 4);
-                    C3D_SyncDisplayTransfer(&frameLin[sc * 256 * 192], GX_BUFFER_DIM(256, 192), (u32 *)tex[sc].data, GX_BUFFER_DIM(256, 192),
-                        GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
-                        GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+                    if (!asyncUpload) C3D_SyncDisplayTransfer(&frameLin[sc * 256 * 192], GX_BUFFER_DIM(256, 192), (u32 *)tex[sc].data, GX_BUFFER_DIM(256, 192), kUploadFlags);
                 }
+                if (asyncUpload) pendingUpload = halvesChanged & 3;
             }
             else {
                 uploadScreen(&tex[0], &frame[0]);
@@ -778,6 +790,13 @@ int main() {
         // Without C3D_FRAME_SYNCDRAW the loop does not wait for V-blank (up to 16 ms per frame at 10 frames per second); the
         // screens are still swapped at V-blank by citro3d. options.txt vsync=1 restores the wait.
         C3D_FrameBegin((g_vsync || g_view == 1) ? C3D_FRAME_SYNCDRAW : 0);
+        if (pendingUpload) {   // design 39: the screen uploads of this loop, ahead of the draw in the GPU queue (queued, not waited for)
+            for (int sc = 0; sc < 2; sc++)
+                if (pendingUpload & (1 << sc))
+                    C3D_SyncDisplayTransfer(&frameLin[sc * 256 * 192], GX_BUFFER_DIM(256, 192), (u32 *)tex[sc].data, GX_BUFFER_DIM(256, 192), kUploadFlags);
+            pendingUpload = 0;
+            frameLin = frameLin == frameLinBuf[0] ? frameLinBuf[1] : frameLinBuf[0];
+        }
         C2D_TargetClear(topTarget, 0xFF000000);
         C2D_TargetClear(botTarget, 0xFF000000);
         C2D_SceneBegin(topTarget);
