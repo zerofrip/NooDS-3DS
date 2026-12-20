@@ -74,8 +74,9 @@ static int g_p3dProbe = 0;
 void picaStandaloneProbe(FILE *log, const char *tag);
 static int g_renderer3d = 1;   // options.txt renderer3d=0: software 3D instead of the PICA200 (docs/PICA3D_M3_DESIGN.md; default since 2026-11-30)
 static int g_thread2D = 1;     // options.txt thread2d=0: the 2D scanlines on the main thread instead of core 2 of a New 3DS (default 1 since 2026-11-30)
-static int g_vsync = 0;
-static int g_audio = 0;        // options.txt audio=1: emulate the sound hardware (channel state, capture, mixing; the output is discarded)        // options.txt vsync=1: wait for V-blank before each display frame
+static int g_vsync = 0;        // options.txt vsync=1: wait for V-blank before each display frame
+static int g_audio = 0;        // options.txt audio=1: emulate the sound hardware and play it through the DSP (design 40)
+static int g_audioSync = 1;    // options.txt audiosync=N: what a slower-than-real-time emulation sounds like (Audio namespace)
 // The transfer engine's tiling of a linear RGBA8 screen into a 256 x 256 texture (rows 0..191)
 static const u32 kUploadFlags = GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) |
     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO);
@@ -125,6 +126,7 @@ static void readOptions() {
         else if (sscanf(line, "jittest=%d", &v) == 1) g_jitTest = v;
         else if (sscanf(line, "renderer3d=%d", &v) == 1) g_renderer3d = v;
         else if (sscanf(line, "thread2d=%d", &v) == 1) g_thread2D = v;
+        else if (sscanf(line, "audiosync=%d", &v) == 1) g_audioSync = v;
         else if (sscanf(line, "audio=%d", &v) == 1) g_audio = v;
         else if (sscanf(line, "lag2d=%d", &v) == 1) g_lag2D = v < 0 ? 0 : (v > 191 ? 191 : v);
         else if (sscanf(line, "vsync=%d", &v) == 1) g_vsync = v;
@@ -318,6 +320,127 @@ static void watchdog(void *) {
     }
 }
 
+// Design 40: sound output (options.txt audio=1). The core's SPU mixes on the emulation thread (exact: games read the
+// captured mixer output, so the mix cannot move to another thread without changing the emulation); this thread takes
+// the SPU's 1024-sample buffers (Spu::getSamples: the last sample repeated when the emulation has not produced a new
+// buffer within 1/60 s, so a slow emulation gives gaps at the original pitch) and queues them to the DSP at 32768 Hz.
+namespace Audio {
+// Design 40: the emulated SPU's samples (32768 Hz stereo) played through the DSP. getSamples waits up to 1/60 s for the next
+// 1024 samples; when the emulation is slower than real time it times out and returns a filler (the last sample repeated).
+// options.txt audiosync=N decides what a slow emulation sounds like:
+//   0 gaps: every filler is played (original pitch and tempo, silent gaps)
+//   1 pitch: fillers are dropped and the playback rate follows the rate the samples arrive at (no gaps, lower pitch)
+//   2 repeat: a filler is replaced by the last real buffer played again (no gaps, original pitch, stutters)
+// A short ramp removes the step between two buffers that do not join (modes 1 and 2)
+constexpr int kChunk = 1024, kBufs = 4, kRamp = 64;
+static Core *core = nullptr;
+static int mode = 1;
+static volatile bool run = false;
+static Thread thread = nullptr;
+static ndspWaveBuf waveBufs[kBufs];
+static uint32_t *pcm = nullptr;
+static uint32_t last[kChunk];        // the last real buffer (mode 2)
+static bool haveLast = false;
+static volatile uint32_t chunks = 0, fillers = 0;   // per log second: buffers received, of them fillers
+static volatile float rate = 32768.0f;              // mode 1: the playback rate (logged)
+
+static void queue(int &next, const uint32_t *in, int32_t &prevL, int32_t &prevR, bool declick) {
+    ndspWaveBuf &wb = waveBufs[next];
+    while (run && (wb.status == NDSP_WBUF_QUEUED || wb.status == NDSP_WBUF_PLAYING)) svcSleepThread(2000000LL);
+    if (!run) return;
+    uint32_t *out = (uint32_t *)wb.data_pcm16;
+    memcpy(out, in, kChunk * 4);
+    if (declick) {   // fade the step from the previous buffer's last sample out over kRamp samples
+        int32_t dL = prevL - (int16_t)(out[0] & 0xFFFF), dR = prevR - (int16_t)(out[0] >> 16);
+        for (int i = 0; i < kRamp && (dL || dR); i++) {
+            int32_t w = kRamp - i;
+            int32_t l = (int16_t)(out[i] & 0xFFFF) + dL * w / kRamp, r = (int16_t)(out[i] >> 16) + dR * w / kRamp;
+            l = l < -32768 ? -32768 : (l > 32767 ? 32767 : l);
+            r = r < -32768 ? -32768 : (r > 32767 ? 32767 : r);
+            out[i] = ((uint32_t)(uint16_t)r << 16) | (uint16_t)l;
+        }
+    }
+    prevL = (int16_t)(out[kChunk - 1] & 0xFFFF); prevR = (int16_t)(out[kChunk - 1] >> 16);
+    DSP_FlushDataCache(out, kChunk * 4);
+    ndspChnWaveBufAdd(0, &wb);
+    next = (next + 1) % kBufs;
+}
+
+static void loop(void *) {
+    int next = 0;
+    int32_t prevL = 0, prevR = 0;
+    const double ticksPerS = SYSCLOCK_ARM11;
+    uint64_t lastReal = svcGetSystemTick();
+    float est = 32768.0f;
+    while (run) {
+        uint64_t t0 = svcGetSystemTick();
+        uint32_t *in = core->spu.getSamples(kChunk);
+        uint64_t t1 = svcGetSystemTick();
+        // A filler: getSamples timed out (1/60 s) and repeated one sample
+        bool filler = (t1 - t0) >= ticksPerS / 70 && in[0] == in[kChunk - 1] && in[0] == in[kChunk / 2] && in[0] == in[kChunk / 4];
+        chunks++; fillers += filler;
+        if (mode == 0) {
+            queue(next, in, prevL, prevR, false);
+        }
+        else if (!filler) {
+            if (mode == 1) {   // the arrival rate of real buffers, smoothed; more than 2 buffers waiting raise it to drain them
+                double dt = (t1 - lastReal) / ticksPerS;
+                if (dt > 0.0) est = est * 0.8f + 0.2f * (float)(kChunk / dt);
+                int waiting = 0;
+                for (int i = 0; i < kBufs; i++) waiting += waveBufs[i].status == NDSP_WBUF_QUEUED;
+                float r = est * (waiting >= 2 ? 1.1f : 1.0f);
+                r = r < 8192.0f ? 8192.0f : (r > 32768.0f ? 32768.0f : r);
+                ndspChnSetRate(0, r);
+                rate = r;
+            }
+            lastReal = t1;
+            if (mode == 2) { memcpy(last, in, sizeof(last)); haveLast = true; }
+            queue(next, in, prevL, prevR, true);
+        }
+        else if (mode == 2 && haveLast) {
+            queue(next, last, prevL, prevR, true);
+        }
+        delete[] in;
+    }
+}
+
+static bool start(Core *c, bool core1, int syncMode) {
+    if (R_FAILED(ndspInit())) return false;
+    pcm = (uint32_t *)linearAlloc(kChunk * 4 * kBufs);
+    if (!pcm) { ndspExit(); return false; }
+    memset(pcm, 0, kChunk * 4 * kBufs);
+    mode = syncMode;
+    ndspSetOutputMode(NDSP_OUTPUT_STEREO);
+    ndspChnReset(0);
+    ndspChnSetInterp(0, NDSP_INTERP_LINEAR);
+    ndspChnSetRate(0, 32768.0f);
+    ndspChnSetFormat(0, NDSP_FORMAT_STEREO_PCM16);
+    for (int i = 0; i < kBufs; i++) {
+        memset(&waveBufs[i], 0, sizeof(ndspWaveBuf));
+        waveBufs[i].data_pcm16 = (s16 *)&pcm[i * kChunk];
+        waveBufs[i].nsamples = kChunk;
+        waveBufs[i].status = NDSP_WBUF_DONE;
+    }
+    core = c; run = true;
+    // Core 1 (the system core, one app thread with APT_SetAppCpuTimeLimit) keeps the copy off the emulation core
+    thread = core1 ? threadCreate(loop, nullptr, 16384, 0x18, 1, false) : nullptr;
+    if (!thread) thread = threadCreate(loop, nullptr, 16384, 0x18, 0, false);
+    if (!thread) { run = false; linearFree(pcm); pcm = nullptr; ndspExit(); return false; }
+    return true;
+}
+
+static void stop() {
+    if (!thread) return;
+    run = false;
+    threadJoin(thread, 2000000000ULL);
+    threadFree(thread);
+    thread = nullptr;
+    ndspChnReset(0);
+    ndspExit();
+    linearFree(pcm); pcm = nullptr;
+}
+}
+
 int main() {
     gfxInitDefault();
     osSetSpeedupEnable(true);
@@ -414,6 +537,10 @@ int main() {
         if (g_log) fclose(g_log);
         C2D_Fini(); C3D_Fini(); gfxExit();
         return 0;
+    }
+    if (g_audio) {   // design 40
+        bool core1 = g_thread2D != 2 && R_SUCCEEDED(APT_SetAppCpuTimeLimit(30));
+        logf("audio: %s\n", Audio::start(core, core1, g_audioSync) ? (core1 ? "on (core 1)" : "on (core 0)") : "no DSP (dspfirm.cdc missing?), emulated without output");
     }
     // Byte-swapped frame for the GPU upload. Design 39: two buffers used in turn, switched after each loop that queues an upload,
     // so getFrameNative never writes a buffer whose transfer may still be queued (the buffer it writes was last transferred
@@ -780,6 +907,10 @@ int main() {
             logf("display ms per loop: overlay %.2f frame end %.2f | draws skipped %d\n", overlayTicks * msPerTick / frames,
                  endTicks * msPerTick / frames, skippedDraws);
             skippedDraws = 0;
+            if (Audio::thread) {   // design 40: 32 buffers per second at full speed; fillers are the gaps of a slow emulation
+                logf("audio per second: buffers %lu, fillers %lu, rate %.0f\n", (unsigned long)Audio::chunks, (unsigned long)Audio::fillers, (double)Audio::rate);
+                Audio::chunks = Audio::fillers = 0;
+            }
             frames = 0; newFrames = 0; updTop = 0; updBot = 0;
             coreTicks = uploadTicks = drawTicks = overlayTicks = endTicks = 0;
             tLast = now;
@@ -834,6 +965,7 @@ int main() {
 
     g_logSync = true;   // design 34: teardown (PGO dump with the watchdog paused) flushes every line
     logf("exit\n");
+    Audio::stop();   // design 40
     if (Settings::renderer3D) Pica3D::quiesce();   // design 30: no build on the worker during the heap frees below
     // PGO=gen: writing and merging the profile takes longer than the watchdog's 5 s (it killed the process mid-dump on the console)
     if (noodsPgoDump) { g_wdPause = true; noodsPgoDump(); logf("PGO profile written\n"); }

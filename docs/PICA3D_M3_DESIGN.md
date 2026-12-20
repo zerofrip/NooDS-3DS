@@ -2723,3 +2723,52 @@ design 39 binary four more times (two labels, two rounds) and measured 27.76, 28
 Display check: the top-screen captures taken halfway through each run (cc3dsfs) differ between design 38 and design 39 by a
 mean absolute grey level of 0.0 to 1.9 (animation timing; the transition run 1 pair is identical). The bottom screen is not
 captured.
+
+## 40. Sound output through the DSP (2026-12-21)
+
+Background: the 3DS frontend ran with `Settings::emulateAudio = 0`, so no channel ever started and nothing was played. The
+upstream SPU (`Spu::runSample`, every 1024 cycles, 32768 Hz) mixes on the emulation thread and its sound capture writes the
+mixer output into RAM, where the game reads it: with capture writes suppressed the CPU state diverges on the PC in 12 of 43
+runs (Yoshi, NSMB, the Mario Kart states, the NSMB and SM64 states). An exact implementation therefore keeps the mixing on the
+emulation thread; only the playback moves elsewhere.
+
+- `src/ui/ctr/main_3ds.cpp`: options.txt `audio=1` sets `Settings::emulateAudio` (default 0: unchanged behaviour and speed).
+  When the DSP starts (`ndspInit`, needs `sdmc:/3ds/dspfirm.cdc`) a thread on core 1 (`APT_SetAppCpuTimeLimit(30)`; core 0
+  if that fails or `thread2d=2` uses core 1) takes 1024-sample blocks with `Spu::getSamples` and queues them on DSP channel 0
+  (stereo PCM16, 32768 Hz, four wave buffers). Without the DSP firmware the sound is emulated and not played.
+- `getSamples` waits up to 1/60 s; when the emulation is slower than real time it times out and returns a filler (the last
+  sample repeated). options.txt `audiosync=N` chooses what a slow emulation sounds like: 0 plays the fillers (original pitch,
+  silent gaps), 1 drops them and sets the playback rate to the smoothed arrival rate of real blocks (no gaps, lower pitch;
+  10 % faster while two or more blocks wait), 2 replaces a filler by the last real block (no gaps, original pitch, stutter).
+  Modes 1 and 2 fade the step between two blocks that do not join out over 64 samples. A filler is a block that came after
+  the timeout and has equal samples at 0, 1/4, 1/2 and the end.
+- `src/core/io/spu.cpp`: the channel loop of `runSample` visits only the enabled channels (`__builtin_ctz`; the loop clears at
+  most the bit of the current channel) and mixes in 32-bit arithmetic: `(data << 7) * mul / 128` is `data * mul` exactly,
+  a channel value stays below 2^27 and the mixer below 2^31; only the pan product (34 bits) uses a 64-bit multiply, with
+  `(x / 128) >> 3` (division rounded toward zero) computed as `(x + (x < 0 ? 127 : 0)) >> 10`.
+- A state saved with `audio=0` has no running channels; games that play through the capture path (NSMB, SM64) stay silent
+  after loading it until they start new sounds, which a fresh boot or a state saved with `audio=1` does.
+
+Verification (PC, `keep/eq`): upstream 4cb1439 and this branch, `AUDIO=1 PCMHASH=1`, 43 runs of 600 frames (16 games and
+the test ROMs, 26 states): CPU trace and the hash of the mixed samples identical in 43 of 43, before and after the
+`runSample` change.
+
+Console (loops/s, same binary `audio=0` vs `audio=1`, 2 rounds, before the `runSample` change):
+
+| Scene | audio=0 | audio=1 |
+|---|---|---|
+| SM64 | 29.02 / 29.70 | 27.93 / 27.95 (-4.9%) |
+| Transition | 28.24 / 28.10 | 26.36 / 26.04 (-6.6%) |
+| NSMB | 42.24 / 41.74 | 39.19 / 39.48 (-6.4%) |
+| B2 | 23.75 / 23.72 | 20.10 / 20.12 (-15.3%) |
+| DQ9 v2 | 13.62 / 13.63 | 12.22 / 12.20 (-10.4%) |
+
+Where the cost is (PC gprof, B2 scene): emulated instructions +9 % (the game's ARM7 sound driver works on running channels,
+and the ARM9 and ARM7 run together longer: `runCoreNds` loops +54 %), `runSample` about a third. Console PMU, B2, per loop:
+cycles 32.3 M -> 38.9 M, instructions 15.3 M -> 18.3 M. The emulated driver work is part of an exact emulation and stays.
+
+`runSample` change on the console (`audio=1`, loops/s, 2 rounds, same session): B2 19.50 / 19.48 -> 19.80 / 19.81 (+1.6%),
+transition 30.33 / 30.39 -> 30.83 / 30.80 (+1.5%), SM64 27.50 / 27.53 -> 27.63 / 27.61 (+0.4%).
+
+`audiosync` on the console (NSMB from boot, 17.6 loops/s, about 29 % of real time; log seconds 10, 20, 30): all modes start
+on core 1 and exit cleanly. Mode 0 and 2: 32-34 blocks per second, 23-28 of them fillers. Mode 1: playback rate 8192-10034 Hz.
