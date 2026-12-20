@@ -497,7 +497,7 @@ int main() {
     int skippedDraws = 0;    // design 22: draws skipped in this second
     uint32_t prevId3D = 0;   // design 22: the 3D image id of the last fetched frame
     uint64_t getFrameTicks = 0, runCoreCalls = 0;
-    int pendingUpload = 0;   // design 39: screens (bit 0 top, bit 1 bottom) whose transfer is queued in the next drawn frame
+    int pendingUpload = 0;   // design 39: screens (bit 0 top, bit 1 bottom) whose transfer is queued in this loop's drawn frame
     int halvesChanged = 3;   // getFrameNative: bit 0 top, bit 1 bottom changed (the software 3D path converts both)
     char fpsText[64] = "";
 
