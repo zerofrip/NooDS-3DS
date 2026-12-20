@@ -431,13 +431,14 @@ void Spu::runSample() {
     if (!Settings::emulateAudio) return pushSample(0, 0);
 
     // Mix the sound channels
-    int64_t mixerLeft = 0, mixerRight = 0;
-    int64_t channelsLeft[2] = {}, channelsRight[2] = {};
-    for (int i = 0; enabled >> i; i++) {
-        // Skip disabled channels
-        if (!(enabled & BIT(i))) continue;
+    // Design 40: 32-bit arithmetic (exact: a channel's value stays below 2^27 and the mixer below 2^31), and only the
+    // enabled channels are visited (the loop clears at most the bit of the current channel)
+    int32_t mixerLeft = 0, mixerRight = 0;
+    int32_t channelsLeft[2] = {}, channelsRight[2] = {};
+    for (uint32_t pending = enabled; pending; pending &= pending - 1) {
+        int i = __builtin_ctz(pending);
         uint8_t format = (soundCnt[i] >> 29) & 0x3;
-        int64_t data = 0;
+        int32_t data = 0;
 
         // Read the sample data
         switch (format) {
@@ -565,20 +566,22 @@ void Spu::runSample() {
         // The sample now has 4 fractional bits
         int divShift = (soundCnt[i] & 0x00000300) >> 8;
         if (divShift == 3) divShift++;
-        data <<= 4 - divShift;
+        data *= 16 >> divShift;   // = data << (4 - divShift); |data| <= 2^19
 
         // Apply the volume factor
         // The sample now has 11 fractional bits
         int mulFactor = (soundCnt[i] & 0x0000007F);
         if (mulFactor == 127) mulFactor++;
-        data = (data << 7) * mulFactor / 128;
+        data *= mulFactor;   // = (data << 7) * mulFactor / 128 (the division is exact); |data| <= 2^26
 
         // Apply panning
         // The samples are now rounded to 8 fractional bits
         int panValue = (soundCnt[i] & 0x007F0000) >> 16;
         if (panValue == 127) panValue++;
-        int64_t dataLeft = (data * (128 - panValue) / 128) >> 3;
-        int64_t dataRight = (data * panValue / 128) >> 3;
+        // (x / 128) >> 3 with x / 128 rounded toward zero = (x + (x < 0 ? 127 : 0)) >> 10; x needs 34 bits
+        int64_t xLeft = (int64_t)data * (128 - panValue), xRight = (int64_t)data * panValue;
+        int32_t dataLeft = (int32_t)((xLeft + (xLeft < 0 ? 127 : 0)) >> 10);
+        int32_t dataRight = (int32_t)((xRight + (xRight < 0 ? 127 : 0)) >> 10);
 
         // Redirect channels 1 and 3 if enabled
         if (i == 1 || i == 3) {
@@ -610,7 +613,7 @@ void Spu::runSample() {
             overflow = (sndCapTimers[i] < soundTmr[1 + (i << 1)]);
 
             // Get a sample from the mixer, clamped to be within range
-            int64_t sample = ((i == 0) ? mixerLeft : mixerRight);
+            int32_t sample = ((i == 0) ? mixerLeft : mixerRight);
             if (sample > 0x7FFFFF) sample = 0x7FFFFF;
             if (sample < -0x800000) sample = -0x800000;
 
