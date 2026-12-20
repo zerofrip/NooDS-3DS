@@ -2688,3 +2688,38 @@ Console (loops/s, 2 rounds, 3ds-port at design 37 vs design 38, PGO):
 
 draw+vsync per loop: SM64 1.22 -> 0.66 ms, transition 1.87 -> 0.98, B2 1.87 -> 0.70, DQ9 v2 1.26 -> 0.62; NSMB (no merged 3D)
 unchanged at 0.99.
+
+## 39. Screen uploads queued inside the display frame (2026-12-20)
+
+Background: after design 38, NSMB (no merged 3D) still spent 1.23 ms per loop in "hash+upload" and 0.99 ms in "draw+vsync".
+The hash (`quickHash`) is statistics only and cheap; the cost was the two `C3D_SyncDisplayTransfer` calls of the screen uploads,
+made outside a citro3d frame. Outside a frame citro3d waits for the whole GPU queue to drain and then for the transfer itself
+(`C3Di_SafeDisplayTransfer`); inside a frame it splits the command list and queues the transfer without waiting.
+
+- `src/ui/ctr/main_3ds.cpp`: the upload branch flushes the data cache of each changed half and only records the halves
+  (`pendingUpload`); right after `C3D_FrameBegin` of the same loop the transfers are queued ahead of the draw. The transfer
+  flags are one constant (`kUploadFlags`).
+- The byte-swapped upload copy (`frameLin`) has two buffers used in turn, switched after each loop that queued an upload, so
+  `getFrameNative` never writes a buffer whose transfer may still be queued: the buffer it writes was last transferred before
+  the `C3D_FrameBegin` (blocking) of the last uploading loop, which waited for the GPU queue. `getFrameNative` decides "changed"
+  against its own copy of the previous raw frame (`fetchPrev`), not against the buffer, and a changed half is written in full,
+  so alternating buffers cannot upload a stale half. If the second buffer cannot be allocated the uploads stay synchronous.
+- The emulation is unchanged; only the order and the waiting of the GPU work of the display path change.
+
+Console (loops/s, 2 rounds, 3ds-port at design 38 vs design 39, PGO, same session):
+
+| Scene | design 38 | design 39 |
+|---|---|---|
+| SM64 | 28.76 / 28.79 | 29.17 / 29.07 (+1.2%) |
+| Transition | 28.06 / 28.04 | 27.73 / 27.68 (-1.2%, noise, see below) |
+| NSMB | 40.82 / 40.56 | 41.56 / 41.72 (+2.3%) |
+| B2 | 23.70 / 23.71 | 23.74 / 23.75 (+0.2%) |
+| DQ9 v2 | 13.44 / 13.44 | 13.49 / 13.50 (+0.4%) |
+
+NSMB per loop: hash+upload 1.23 -> 0.55 ms, draw+vsync 0.99 -> 0.30 ms; draw+vsync also SM64 0.67 -> 0.31, transition
+0.98 -> 0.49, DQ9 v2 0.66 -> 0.30. The transition result is within that scene's run-to-run spread: a later session ran the
+design 39 binary four more times (two labels, two rounds) and measured 27.76, 28.26, 28.28 and 28.25.
+
+Display check: the top-screen captures taken halfway through each run (cc3dsfs) differ between design 38 and design 39 by a
+mean absolute grey level of 0.0 to 1.9 (animation timing; the transition run 1 pair is identical). The bottom screen is not
+captured.
